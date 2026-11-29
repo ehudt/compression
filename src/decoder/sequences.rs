@@ -12,20 +12,29 @@ use crate::tables::sequences::{
 };
 use std::sync::OnceLock;
 
-/// Reference to either a cached static predefined table or a block-owned FSE table.
-enum TableRef {
+/// Saved FSE decode table for cross-block Repeat mode (mode 3).
+#[derive(Clone)]
+pub enum SavedFseTable {
     Static(&'static FseDecodeTable),
     Owned(FseDecodeTable),
 }
 
-impl TableRef {
+impl SavedFseTable {
     #[inline(always)]
     fn as_ref(&self) -> &FseDecodeTable {
         match self {
-            TableRef::Static(t) => t,
-            TableRef::Owned(t) => t,
+            SavedFseTable::Static(t) => t,
+            SavedFseTable::Owned(t) => t,
         }
     }
+}
+
+/// Frame-scoped previous sequence FSE decode tables (for Repeat mode = 3).
+#[derive(Default)]
+pub struct DecoderFseTables {
+    pub ll: Option<SavedFseTable>,
+    pub of: Option<SavedFseTable>,
+    pub ml: Option<SavedFseTable>,
 }
 
 fn predefined_ll_table() -> &'static FseDecodeTable {
@@ -80,6 +89,16 @@ pub fn decode_sequences_with_offsets(
     data: &[u8],
     repeat_offsets: &mut [usize; 3],
 ) -> Result<(Vec<Sequence>, usize)> {
+    let mut fse_tables = DecoderFseTables::default();
+    decode_sequences_with_state(data, repeat_offsets, &mut fse_tables)
+}
+
+/// Decode sequences with both repeat-offset state and cross-block FSE table state.
+pub fn decode_sequences_with_state(
+    data: &[u8],
+    repeat_offsets: &mut [usize; 3],
+    prev_tables: &mut DecoderFseTables,
+) -> Result<(Vec<Sequence>, usize)> {
     if data.is_empty() {
         return Ok((vec![], 0));
     }
@@ -101,19 +120,23 @@ pub fn decode_sequences_with_offsets(
     let of_mode = (mode_byte >> 4) & 0x3;
     let ml_mode = (mode_byte >> 2) & 0x3;
 
-    // Build decode tables for each symbol type (cached for predefined mode)
-    let (ll_table, of_table, ml_table, tables_size) =
-        read_sequence_tables(&data[offset..], ll_mode, of_mode, ml_mode)?;
+    // Build/update decode tables for each symbol type (supporting Repeat mode 3)
+    let tables_size =
+        resolve_sequence_tables(&data[offset..], ll_mode, of_mode, ml_mode, prev_tables)?;
     offset += tables_size;
+
+    let ll_tbl = prev_tables.ll.as_ref().unwrap().as_ref();
+    let of_tbl = prev_tables.of.as_ref().unwrap().as_ref();
+    let ml_tbl = prev_tables.ml.as_ref().unwrap().as_ref();
 
     // Remaining bytes form the FSE bitstream (read backwards)
     let bitstream = &data[offset..];
     let sequences = decode_sequence_bitstream(
         bitstream,
         num_sequences,
-        ll_table.as_ref(),
-        of_table.as_ref(),
-        ml_table.as_ref(),
+        ll_tbl,
+        of_tbl,
+        ml_tbl,
         repeat_offsets,
     )?;
 
@@ -127,6 +150,7 @@ pub fn decode_and_execute_sequences(
     data: &[u8],
     literals: &[u8],
     repeat_offsets: &mut [usize; 3],
+    prev_tables: &mut DecoderFseTables,
     output: &mut Vec<u8>,
 ) -> Result<()> {
     if data.is_empty() {
@@ -150,14 +174,14 @@ pub fn decode_and_execute_sequences(
     let of_mode = (mode_byte >> 4) & 0x3;
     let ml_mode = (mode_byte >> 2) & 0x3;
 
-    let (ll_table, of_table, ml_table, tables_size) =
-        read_sequence_tables(&data[offset..], ll_mode, of_mode, ml_mode)?;
+    let tables_size =
+        resolve_sequence_tables(&data[offset..], ll_mode, of_mode, ml_mode, prev_tables)?;
     offset += tables_size;
 
     let bitstream = &data[offset..];
-    let ll_tbl = ll_table.as_ref();
-    let of_tbl = of_table.as_ref();
-    let ml_tbl = ml_table.as_ref();
+    let ll_tbl = prev_tables.ll.as_ref().unwrap().as_ref();
+    let of_tbl = prev_tables.of.as_ref().unwrap().as_ref();
+    let ml_tbl = prev_tables.ml.as_ref().unwrap().as_ref();
 
     // Reserve at least one full zstd block (128 KiB) if spare capacity is smaller.
     // When frame content_size was known up front, output already has full capacity so this is a no-op.
@@ -345,22 +369,33 @@ fn read_sequence_count(data: &[u8]) -> Result<(usize, usize)> {
     }
 }
 
-fn read_sequence_tables(
+fn resolve_sequence_tables(
     data: &[u8],
     ll_mode: u8,
     of_mode: u8,
     ml_mode: u8,
-) -> Result<(TableRef, TableRef, TableRef, usize)> {
+    prev_tables: &mut DecoderFseTables,
+) -> Result<usize> {
     let mut offset = 0;
 
-    let (ll_table, consumed) = build_mode_table(data, ll_mode, TableType::LiteralLength)?;
+    let consumed = resolve_mode_table(data, ll_mode, TableType::LiteralLength, &mut prev_tables.ll)?;
     offset += consumed;
-    let (of_table, consumed) = build_mode_table(&data[offset..], of_mode, TableType::Offset)?;
+    let consumed = resolve_mode_table(
+        &data[offset..],
+        of_mode,
+        TableType::Offset,
+        &mut prev_tables.of,
+    )?;
     offset += consumed;
-    let (ml_table, consumed) = build_mode_table(&data[offset..], ml_mode, TableType::MatchLength)?;
+    let consumed = resolve_mode_table(
+        &data[offset..],
+        ml_mode,
+        TableType::MatchLength,
+        &mut prev_tables.ml,
+    )?;
     offset += consumed;
 
-    Ok((ll_table, of_table, ml_table, offset))
+    Ok(offset)
 }
 
 #[derive(Clone, Copy)]
@@ -370,7 +405,12 @@ enum TableType {
     MatchLength,
 }
 
-fn build_mode_table(data: &[u8], mode: u8, ty: TableType) -> Result<(TableRef, usize)> {
+fn resolve_mode_table(
+    data: &[u8],
+    mode: u8,
+    ty: TableType,
+    slot: &mut Option<SavedFseTable>,
+) -> Result<usize> {
     match mode {
         0 => {
             // Predefined table (cached statically — zero allocation per block)
@@ -379,7 +419,8 @@ fn build_mode_table(data: &[u8], mode: u8, ty: TableType) -> Result<(TableRef, u
                 TableType::Offset => predefined_of_table(),
                 TableType::MatchLength => predefined_ml_table(),
             };
-            Ok((TableRef::Static(table), 0))
+            *slot = Some(SavedFseTable::Static(table));
+            Ok(0)
         }
         1 => {
             // RLE: single symbol
@@ -387,19 +428,31 @@ fn build_mode_table(data: &[u8], mode: u8, ty: TableType) -> Result<(TableRef, u
                 return Err(ZstdError::UnexpectedEof);
             }
             let sym = data[0];
-            let table = build_rle_table(sym);
-            Ok((TableRef::Owned(table), 1))
+            *slot = Some(SavedFseTable::Owned(build_rle_table(sym)));
+            Ok(1)
         }
         2 => {
             // FSE-compressed table
             let (norm, accuracy, consumed) = read_distribution_table(data)?;
-            Ok((TableRef::Owned(build_decode_table(&norm, accuracy)?), consumed))
+            let max_log = match ty {
+                TableType::LiteralLength => 9,
+                TableType::Offset => 8,
+                TableType::MatchLength => 9,
+            };
+            if accuracy > max_log {
+                return Err(ZstdError::SequenceError("FSE table accuracy_log exceeds max"));
+            }
+            *slot = Some(SavedFseTable::Owned(build_decode_table(&norm, accuracy)?));
+            Ok(consumed)
         }
         3 => {
-            // Repeat: caller must handle; return a sentinel
-            Err(ZstdError::SequenceError(
-                "repeat mode not handled at this level",
-            ))
+            // Repeat: reuse previous compressed block's table
+            if slot.is_none() {
+                return Err(ZstdError::SequenceError(
+                    "repeat mode used without a previous FSE table",
+                ));
+            }
+            Ok(0)
         }
         _ => Err(ZstdError::SequenceError("unknown mode")),
     }

@@ -10,9 +10,14 @@
 //! predefined FSE tables for literal-length, match-length, and offset codes.
 
 use super::lz77::{MatchFinder, ParseSink, parse_ranges};
-use crate::decoder::sequences::{decode_sequences, execute_sequences};
+use crate::decoder::sequences::{
+    DecoderFseTables, SavedFseTable, decode_sequences_with_state, execute_sequences,
+};
 use crate::error::Result;
-use crate::fse::{BitWriter, FseDecodeTable, build_decode_table};
+use crate::fse::{
+    BitWriter, FseCTable, build_decode_table, normalize_counts, optimal_table_log,
+    write_distribution_table,
+};
 use crate::huffman::{HuffmanTable, MAX_SYMBOLS, write_huffman_header};
 use crate::tables::sequences::{
     LITERALS_LENGTH_DEFAULT_ACCURACY, LITERALS_LENGTH_DEFAULT_NORM, LITERALS_LENGTH_EXTRA,
@@ -21,12 +26,37 @@ use crate::tables::sequences::{
 };
 use std::sync::OnceLock;
 
-#[derive(Debug)]
-struct PredefinedFseEncoder {
-    accuracy_log: u8,
-    initial_state_by_symbol: Vec<u16>,
-    transitions: Vec<Option<(u16, u16, u8)>>,
-    table_size: usize,
+/// Saved encoder FSE table for cross-block Repeat mode (mode 3).
+#[derive(Clone)]
+pub enum SavedEncoderFseTable {
+    Static(&'static FseCTable),
+    Owned(FseCTable),
+}
+
+impl SavedEncoderFseTable {
+    #[inline(always)]
+    fn as_ref(&self) -> &FseCTable {
+        match self {
+            SavedEncoderFseTable::Static(t) => t,
+            SavedEncoderFseTable::Owned(t) => t,
+        }
+    }
+}
+
+/// Frame-scoped previous sequence FSE tables for Repeat mode (mode 3).
+#[derive(Default, Clone)]
+pub struct EncoderFseTables {
+    pub ll: Option<SavedEncoderFseTable>,
+    pub of: Option<SavedEncoderFseTable>,
+    pub ml: Option<SavedEncoderFseTable>,
+}
+
+/// Output of encoding a single compressed block.
+pub struct EncodedBlock {
+    pub payload: Vec<u8>,
+    pub repeat_offsets: [usize; 3],
+    /// Updated FSE tables if this block emitted >0 sequences (None if 0 sequences).
+    pub fse_tables: Option<EncoderFseTables>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -94,8 +124,7 @@ impl ParseSink for SequenceCollector<'_> {
 ///
 /// `full_data` is the entire frame input; `start..end` is the current block range.
 /// `finder` is the frame-scoped match finder (carries cross-block history).
-///
-/// Returns the compressed bytes (without block header).
+/// `prev_fse` holds the previous emitted compressed block's FSE sequence tables.
 pub fn encode_block(
     full_data: &[u8],
     start: usize,
@@ -103,35 +132,73 @@ pub fn encode_block(
     finder: &mut MatchFinder,
     repeat_offsets: [usize; 3],
     use_repeat_offsets: bool,
-) -> Result<(Vec<u8>, [usize; 3])> {
+    prev_fse: &EncoderFseTables,
+) -> Result<EncodedBlock> {
     if start == end {
         // One-byte "0 raw literals" + one-byte "0 sequences"
-        return Ok((vec![0x00, 0x00], repeat_offsets));
+        return Ok(EncodedBlock {
+            payload: vec![0x00, 0x00],
+            repeat_offsets,
+            fse_tables: None,
+        });
     }
 
     let block_data = &full_data[start..end];
-    let (mut literals, mut sequences, repeat_offsets) =
+    let (mut literals, mut sequences, mut next_repeat_offsets) =
         collect_sequences(full_data, start, end, finder, repeat_offsets, use_repeat_offsets);
-    let mut seq_section = encode_sequences(&sequences);
+    let (mut seq_section, mut next_fse) = encode_sequences(&sequences, prev_fse);
     if should_validate_sequences() && !sequences.is_empty() {
         // Prior history: up to one window worth of bytes preceding this block.
         let prior_start = start.saturating_sub(finder.window_size());
         let prior = &full_data[prior_start..start];
-        if !validate_sequences(block_data, prior, &literals, &seq_section) {
+        if !validate_sequences(
+            block_data,
+            prior,
+            &literals,
+            &seq_section,
+            repeat_offsets,
+            prev_fse,
+        ) {
             literals = block_data.to_vec();
             sequences.clear();
-            seq_section = encode_sequences(&sequences);
+            let (empty_seq, _) = encode_sequences(&sequences, prev_fse);
+            seq_section = empty_seq;
+            next_repeat_offsets = repeat_offsets;
+            next_fse = None;
         }
     }
 
     let mut out = encode_literals(&literals)?;
     out.extend_from_slice(&seq_section);
-    Ok((out, repeat_offsets))
+    Ok(EncodedBlock {
+        payload: out,
+        repeat_offsets: next_repeat_offsets,
+        fse_tables: next_fse,
+    })
 }
 
 #[inline]
 fn should_validate_sequences() -> bool {
     cfg!(debug_assertions)
+}
+
+fn saved_encoder_to_decoder(t: &SavedEncoderFseTable) -> Option<SavedFseTable> {
+    let ct = t.as_ref();
+    if let Some(sym) = ct.rle_symbol {
+        Some(SavedFseTable::Owned(crate::fse::FseDecodeTable {
+            accuracy_log: 0,
+            table: vec![crate::fse::FseDecodeEntry {
+                symbol: sym,
+                num_bits: 0,
+                base_line: 0,
+                next_state: 0,
+            }],
+        }))
+    } else {
+        build_decode_table(&ct.norm, ct.accuracy_log)
+            .ok()
+            .map(SavedFseTable::Owned)
+    }
 }
 
 /// Validate that `seq_section` + `literals` reconstructs `original` when applied
@@ -141,9 +208,18 @@ fn validate_sequences(
     prior: &[u8],
     literals: &[u8],
     seq_section: &[u8],
+    initial_repeat_offsets: [usize; 3],
+    prev_fse: &EncoderFseTables,
 ) -> bool {
     std::panic::catch_unwind(|| {
-        let Ok((decoded, _)) = decode_sequences(seq_section) else {
+        let mut rep = initial_repeat_offsets;
+        let mut dec_fse = DecoderFseTables {
+            ll: prev_fse.ll.as_ref().and_then(saved_encoder_to_decoder),
+            of: prev_fse.of.as_ref().and_then(saved_encoder_to_decoder),
+            ml: prev_fse.ml.as_ref().and_then(saved_encoder_to_decoder),
+        };
+        let Ok((decoded, _)) = decode_sequences_with_state(seq_section, &mut rep, &mut dec_fse)
+        else {
             return false;
         };
         // Seed the output buffer with prior history so cross-block offsets resolve.
@@ -290,53 +366,165 @@ fn build_length_code_table(table: &[(u32, u8)]) -> Vec<(u8, u32)> {
 }
 
 
-fn encode_sequences(sequences: &[EncodedSequence]) -> Vec<u8> {
-    if sequences.is_empty() {
-        return vec![0x00];
+struct ChosenFseMode {
+    mode: u8,
+    header: Vec<u8>,
+    table: SavedEncoderFseTable,
+}
+
+fn select_fse_mode(
+    counts: &[u32],
+    total: usize,
+    max_log: u8,
+    predefined: &'static FseCTable,
+    prev: Option<&SavedEncoderFseTable>,
+) -> ChosenFseMode {
+    let mut distinct = 0usize;
+    let mut single_sym = 0u8;
+    let mut max_sym = 0usize;
+    for (s, &c) in counts.iter().enumerate() {
+        if c > 0 {
+            distinct += 1;
+            single_sym = s as u8;
+            max_sym = s;
+        }
     }
 
-    let ll_table = literal_length_encoder();
-    let of_table = offset_encoder();
-    let ml_table = match_length_encoder();
-    let last = sequences[sequences.len() - 1];
-    let mut ll_state = ll_table.initial_state(last.ll_code);
-    let mut of_state = of_table.initial_state(last.of_code);
-    let mut ml_state = ml_table.initial_state(last.ml_code);
+    // Mode 1: RLE (single symbol — 1 byte header, 0 bits per sequence)
+    if distinct == 1 {
+        return ChosenFseMode {
+            mode: 1,
+            header: vec![single_sym],
+            table: SavedEncoderFseTable::Owned(FseCTable::rle(single_sym)),
+        };
+    }
 
-    let mut out = Vec::new();
+    // Candidate A: Predefined (mode 0) if it covers all present symbols
+    let mut best_bits = u64::MAX;
+    let mut best_mode: Option<ChosenFseMode> = None;
+
+    if predefined.covers(counts) {
+        best_bits = predefined.estimate_bits(counts);
+        best_mode = Some(ChosenFseMode {
+            mode: 0,
+            header: Vec::new(),
+            table: SavedEncoderFseTable::Static(predefined),
+        });
+    }
+
+    // Candidate B: Repeat previous block's table (mode 3) — 0 header bytes
+    if let Some(prev_tbl) = prev {
+        if prev_tbl.as_ref().covers(counts) {
+            let repeat_bits = prev_tbl.as_ref().estimate_bits(counts);
+            if repeat_bits < best_bits {
+                best_bits = repeat_bits;
+                best_mode = Some(ChosenFseMode {
+                    mode: 3,
+                    header: Vec::new(),
+                    table: prev_tbl.clone(),
+                });
+            }
+        }
+    }
+
+    // Candidate C: Custom FSE table (mode 2) when enough sequences to amortize header
+    if total >= 16 || best_mode.is_none() {
+        let table_log = optimal_table_log(max_log, total, max_sym);
+        if let Ok(norm) = normalize_counts(&counts[..=max_sym], total as u32, table_log) {
+            if let (Ok(ctable), Ok(header)) = (
+                FseCTable::from_norm(&norm, table_log),
+                write_distribution_table(&norm, table_log),
+            ) {
+                let custom_bits = ctable.estimate_bits(counts) + (header.len() as u64) * 8;
+                if custom_bits + 16 < best_bits || best_mode.is_none() {
+                    best_mode = Some(ChosenFseMode {
+                        mode: 2,
+                        header,
+                        table: SavedEncoderFseTable::Owned(ctable),
+                    });
+                }
+            }
+        }
+    }
+
+    best_mode.unwrap_or_else(|| ChosenFseMode {
+        mode: 0,
+        header: Vec::new(),
+        table: SavedEncoderFseTable::Static(predefined),
+    })
+}
+
+fn encode_sequences(
+    sequences: &[EncodedSequence],
+    prev_fse: &EncoderFseTables,
+) -> (Vec<u8>, Option<EncoderFseTables>) {
+    if sequences.is_empty() {
+        return (vec![0x00], None);
+    }
+
+    let mut ll_counts = [0u32; LITERALS_LENGTH_EXTRA.len()];
+    let mut of_counts = [0u32; 32];
+    let mut ml_counts = [0u32; MATCH_LENGTH_EXTRA.len()];
+
+    for seq in sequences {
+        ll_counts[seq.ll_code] += 1;
+        of_counts[seq.of_code] += 1;
+        ml_counts[seq.ml_code] += 1;
+    }
+
+    let ll_choice = select_fse_mode(
+        &ll_counts,
+        sequences.len(),
+        9,
+        predefined_ll_ctable(),
+        prev_fse.ll.as_ref(),
+    );
+    let of_choice = select_fse_mode(
+        &of_counts,
+        sequences.len(),
+        8,
+        predefined_of_ctable(),
+        prev_fse.of.as_ref(),
+    );
+    let ml_choice = select_fse_mode(
+        &ml_counts,
+        sequences.len(),
+        9,
+        predefined_ml_ctable(),
+        prev_fse.ml.as_ref(),
+    );
+
+    let ll_table = ll_choice.table.as_ref();
+    let of_table = of_choice.table.as_ref();
+    let ml_table = ml_choice.table.as_ref();
+
+    let mut out = Vec::with_capacity(
+        4 + ll_choice.header.len() + of_choice.header.len() + ml_choice.header.len() + sequences.len() * 4,
+    );
     write_sequence_count(&mut out, sequences.len());
-    out.push(0x00); // predefined tables for LL/OF/ML
+    let mode_byte = (ll_choice.mode << 6) | (of_choice.mode << 4) | (ml_choice.mode << 2);
+    out.push(mode_byte);
+    out.extend_from_slice(&ll_choice.header);
+    out.extend_from_slice(&of_choice.header);
+    out.extend_from_slice(&ml_choice.header);
+
+    let last = sequences[sequences.len() - 1];
+    let mut ll_state = ll_table.init_state(last.ll_code);
+    let mut of_state = of_table.init_state(last.of_code);
+    let mut ml_state = ml_table.init_state(last.ml_code);
 
     // Encode sequences in reverse order (last sequence → lowest bits, first → highest).
-    // Within each sequence block, extra bits go first (lower) and state transitions
-    // go after (higher), so the decoder reading MSB-first sees transitions before extras.
-    // Initial states are written last (highest bits); decoder reads them first.
+    // Within each sequence block: state transitions (OF, ML, LL) go lower, extra bits
+    // (LL, ML, OF) go higher, so decoder reading MSB-first sees OF/ML/LL extras then LL/ML/OF transitions.
     let mut bits = BitWriter::new();
 
     for i in (0..sequences.len()).rev() {
         let seq = sequences[i];
-        // State transitions come before extras in the low bits, so the decoder
-        // (reading MSB-first) sees extras before transitions for each sequence.
-        // Transition write order (lowest→highest): OF, ML, LL → decoder reads LL, ML, OF.
         if i + 1 < sequences.len() {
-            let (next_of_state, of_bits, of_nb) = of_table
-                .transition(seq.of_code, of_state)
-                .expect("no inverse transition found");
-            bits.write_bits(of_bits as u64, of_nb as u32);
-            let (next_ml_state, ml_bits, ml_nb) = ml_table
-                .transition(seq.ml_code, ml_state)
-                .expect("no inverse transition found");
-            bits.write_bits(ml_bits as u64, ml_nb as u32);
-            let (next_ll_state, ll_bits, ll_nb) = ll_table
-                .transition(seq.ll_code, ll_state)
-                .expect("no inverse transition found");
-            bits.write_bits(ll_bits as u64, ll_nb as u32);
-            of_state = next_of_state;
-            ml_state = next_ml_state;
-            ll_state = next_ll_state;
+            of_table.encode_symbol(&mut of_state, seq.of_code, &mut bits);
+            ml_table.encode_symbol(&mut ml_state, seq.ml_code, &mut bits);
+            ll_table.encode_symbol(&mut ll_state, seq.ll_code, &mut bits);
         }
-        // Extra bits come above transitions (highest within seq group).
-        // Write order (lowest→highest): LL, ML, OF → decoder reads OF, ML, LL.
         bits.write_bits(
             seq.ll_extra as u64,
             LITERALS_LENGTH_EXTRA[seq.ll_code].1 as u32,
@@ -348,13 +536,18 @@ fn encode_sequences(sequences: &[EncodedSequence]) -> Vec<u8> {
         bits.write_bits(seq.of_extra as u64, seq.of_code as u32);
     }
 
-    // Initial states: ML (lowest), OF, LL (highest) so decoder reads LL first.
-    bits.write_bits(ml_state as u64, ml_table.accuracy_log as u32);
-    bits.write_bits(of_state as u64, of_table.accuracy_log as u32);
-    bits.write_bits(ll_state as u64, ll_table.accuracy_log as u32);
+    // Initial states: ML (lowest), OF, LL (highest) so decoder reads LL, OF, ML.
+    ml_table.flush_state(ml_state, &mut bits);
+    of_table.flush_state(of_state, &mut bits);
+    ll_table.flush_state(ll_state, &mut bits);
 
     out.extend_from_slice(&bits.finish());
-    out
+    let next_fse = EncoderFseTables {
+        ll: Some(ll_choice.table),
+        of: Some(of_choice.table),
+        ml: Some(ml_choice.table),
+    };
+    (out, Some(next_fse))
 }
 
 fn write_sequence_count(out: &mut Vec<u8>, count: usize) {
@@ -371,73 +564,30 @@ fn write_sequence_count(out: &mut Vec<u8>, count: usize) {
     }
 }
 
-impl PredefinedFseEncoder {
-    fn from_decode_table(table: &FseDecodeTable, symbol_count: usize) -> Self {
-        let table_size = table.table.len();
-        let mut initial_state_by_symbol = vec![u16::MAX; symbol_count];
-        let mut transitions = vec![None; symbol_count * table_size];
-
-        for (idx, entry) in table.table.iter().enumerate() {
-            let symbol = entry.symbol as usize;
-            if initial_state_by_symbol[symbol] == u16::MAX {
-                initial_state_by_symbol[symbol] = idx as u16;
-            }
-
-            let base = entry.base_line as usize;
-            let span = 1usize << entry.num_bits;
-            for bits in 0..span {
-                let next_state = base + bits;
-                transitions[symbol * table_size + next_state] =
-                    Some((idx as u16, bits as u16, entry.num_bits));
-            }
-        }
-
-        Self {
-            accuracy_log: table.accuracy_log,
-            initial_state_by_symbol,
-            transitions,
-            table_size,
-        }
-    }
-
-    #[inline]
-    fn initial_state(&self, symbol: usize) -> u16 {
-        self.initial_state_by_symbol[symbol]
-    }
-
-    #[inline]
-    fn transition(&self, symbol: usize, next_state: u16) -> Option<(u16, u16, u8)> {
-        self.transitions[symbol * self.table_size + next_state as usize]
-    }
-}
-
-fn literal_length_encoder() -> &'static PredefinedFseEncoder {
-    static TABLE: OnceLock<PredefinedFseEncoder> = OnceLock::new();
+fn predefined_ll_ctable() -> &'static FseCTable {
+    static TABLE: OnceLock<FseCTable> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let decode = build_decode_table(
+        FseCTable::from_norm(
             &LITERALS_LENGTH_DEFAULT_NORM,
             LITERALS_LENGTH_DEFAULT_ACCURACY,
         )
-        .expect("valid predefined LL table");
-        PredefinedFseEncoder::from_decode_table(&decode, LITERALS_LENGTH_EXTRA.len())
+        .expect("valid predefined LL CTable")
     })
 }
 
-fn offset_encoder() -> &'static PredefinedFseEncoder {
-    static TABLE: OnceLock<PredefinedFseEncoder> = OnceLock::new();
+fn predefined_of_ctable() -> &'static FseCTable {
+    static TABLE: OnceLock<FseCTable> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let decode = build_decode_table(&OFFSET_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY)
-            .expect("valid predefined OF table");
-        PredefinedFseEncoder::from_decode_table(&decode, OFFSET_DEFAULT_NORM.len())
+        FseCTable::from_norm(&OFFSET_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY)
+            .expect("valid predefined OF CTable")
     })
 }
 
-fn match_length_encoder() -> &'static PredefinedFseEncoder {
-    static TABLE: OnceLock<PredefinedFseEncoder> = OnceLock::new();
+fn predefined_ml_ctable() -> &'static FseCTable {
+    static TABLE: OnceLock<FseCTable> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let decode = build_decode_table(&MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_DEFAULT_ACCURACY)
-            .expect("valid predefined ML table");
-        PredefinedFseEncoder::from_decode_table(&decode, MATCH_LENGTH_EXTRA.len())
+        FseCTable::from_norm(&MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_DEFAULT_ACCURACY)
+            .expect("valid predefined ML CTable")
     })
 }
 

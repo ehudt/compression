@@ -4,7 +4,7 @@ pub mod literals;
 pub mod sequences;
 
 use self::literals::decode_literals;
-use self::sequences::decode_and_execute_sequences;
+use self::sequences::{DecoderFseTables, decode_and_execute_sequences};
 use crate::error::{Result, ZstdError};
 
 /// Decode a single zstd block.
@@ -21,6 +21,19 @@ pub fn decode_block(
     repeat_offsets: &mut [usize; 3],
     output: &mut Vec<u8>,
 ) -> Result<()> {
+    let mut fse_tables = DecoderFseTables::default();
+    decode_block_with_state(data, block_type, block_size, repeat_offsets, &mut fse_tables, output)
+}
+
+/// Decode a single zstd block with frame-persistent FSE table state.
+pub fn decode_block_with_state(
+    data: &[u8],
+    block_type: u8,
+    block_size: usize,
+    repeat_offsets: &mut [usize; 3],
+    fse_tables: &mut DecoderFseTables,
+    output: &mut Vec<u8>,
+) -> Result<()> {
     match block_type {
         0 => {
             // Raw block: data is already uncompressed
@@ -32,12 +45,12 @@ pub fn decode_block(
             if data.is_empty() {
                 return Err(ZstdError::UnexpectedEof);
             }
-            output.extend(std::iter::repeat(data[0]).take(block_size));
+            output.extend(std::iter::repeat_n(data[0], block_size));
             Ok(())
         }
         2 => {
             // Compressed block
-            decode_compressed_block(data, repeat_offsets, output)
+            decode_compressed_block(data, repeat_offsets, fse_tables, output)
         }
         3 => Err(ZstdError::InvalidBlockType(3)),
         _ => Err(ZstdError::InvalidBlockType(block_type)),
@@ -47,6 +60,7 @@ pub fn decode_block(
 fn decode_compressed_block(
     data: &[u8],
     repeat_offsets: &mut [usize; 3],
+    fse_tables: &mut DecoderFseTables,
     output: &mut Vec<u8>,
 ) -> Result<()> {
     // Decode literals section
@@ -56,5 +70,5 @@ fn decode_compressed_block(
 
     // Decode and execute sequences in a single fused pass
     let seq_data = &data[seq_start..];
-    decode_and_execute_sequences(seq_data, &literals, repeat_offsets, output)
+    decode_and_execute_sequences(seq_data, &literals, repeat_offsets, fse_tables, output)
 }

@@ -41,7 +41,7 @@ pub struct FseDecodeTable {
     pub table: Vec<FseDecodeEntry>,
 }
 
-/// An FSE encode table entry.
+/// An FSE encode table entry (legacy).
 #[derive(Debug, Clone, Copy)]
 pub struct FseEncodeEntry {
     /// Delta to apply to the state.
@@ -52,49 +52,336 @@ pub struct FseEncodeEntry {
     pub find_state_min: u16,
 }
 
-/// An FSE encode table.
+/// An FSE encode table (legacy).
 #[derive(Debug, Clone)]
 pub struct FseEncodeTable {
     pub accuracy_log: u8,
     pub table: Vec<FseEncodeEntry>,
 }
 
+/// Per-symbol transform parameters for O(1) tANS/FSE encoding (`FSE_symbolCompressionTransform`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FseSymbolTT {
+    pub delta_nb_bits: u32,
+    pub delta_find_state: i32,
+}
+
+/// Fast O(table_size) tANS/FSE compression table (supports FSE, predefined, and RLE modes).
+#[derive(Debug, Clone)]
+pub struct FseCTable {
+    pub accuracy_log: u8,
+    pub symbol_tt: Vec<FseSymbolTT>,
+    pub state_table: Vec<u16>,
+    /// Starting index in `state_table` for each symbol (used to pick initial state).
+    pub sym_start: Vec<u16>,
+    /// Normalized counts (empty for RLE mode); used for cost estimation and Repeat checks.
+    pub norm: Vec<i16>,
+    /// For RLE mode (`accuracy_log == 0`), the single symbol.
+    pub rle_symbol: Option<u8>,
+}
+
+impl FseCTable {
+    /// Build a fast FSE compression table from normalized counts (`sum(|norm|) == 1 << accuracy_log`).
+    pub fn from_norm(norm: &[i16], accuracy_log: u8) -> Result<Self> {
+        if accuracy_log == 0 || accuracy_log > FSE_MAX_TABLELOG {
+            return Err(ZstdError::FseError("accuracy_log out of range for FseCTable"));
+        }
+        let table_size = 1usize << accuracy_log;
+        let high_threshold = table_size - 1;
+        let step = (table_size >> 1) + (table_size >> 3) + 3;
+        let mask = table_size - 1;
+
+        let mut cumul = vec![0usize; norm.len() + 1];
+        let mut table_symbol = vec![0u8; table_size];
+        let mut pos = high_threshold;
+        let mut high_count = 0usize;
+
+        for (sym, &n) in norm.iter().enumerate() {
+            if n == -1 {
+                cumul[sym + 1] = cumul[sym] + 1;
+                if high_count >= table_size {
+                    return Err(ZstdError::FseError("too many low-prob symbols"));
+                }
+                table_symbol[pos] = sym as u8;
+                pos = pos.wrapping_sub(1);
+                high_count += 1;
+            } else if n > 0 {
+                cumul[sym + 1] = cumul[sym] + n as usize;
+            } else if n == 0 {
+                cumul[sym + 1] = cumul[sym];
+            } else {
+                return Err(ZstdError::FseError("invalid normalized count"));
+            }
+        }
+
+        if cumul[norm.len()] != table_size {
+            return Err(ZstdError::FseError("normalized counts do not sum to table_size"));
+        }
+
+        let limit = table_size - high_count;
+        let mut spread_pos = 0usize;
+        for (sym, &n) in norm.iter().enumerate() {
+            if n <= 0 {
+                continue;
+            }
+            for _ in 0..n {
+                table_symbol[spread_pos] = sym as u8;
+                spread_pos = (spread_pos + step) & mask;
+                while spread_pos >= limit {
+                    spread_pos = (spread_pos + step) & mask;
+                }
+            }
+        }
+
+        let mut next_idx = cumul[..norm.len()].to_vec();
+        let mut state_table = vec![0u16; table_size];
+        for (i, &sym) in table_symbol.iter().enumerate() {
+            let idx = next_idx[sym as usize];
+            next_idx[sym as usize] += 1;
+            state_table[idx] = (table_size + i) as u16;
+        }
+
+        let mut symbol_tt = vec![FseSymbolTT::default(); norm.len()];
+        let mut sym_start = vec![u16::MAX; norm.len()];
+        for (sym, &n) in norm.iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
+            sym_start[sym] = cumul[sym] as u16;
+            let count = if n == -1 { 1u32 } else { n as u32 };
+            let max_bits_out = accuracy_log as u32 - count.ilog2();
+            let min_state_plus = count << max_bits_out;
+            symbol_tt[sym] = FseSymbolTT {
+                delta_nb_bits: (max_bits_out << 16) - min_state_plus,
+                delta_find_state: cumul[sym] as i32 - count as i32,
+            };
+        }
+
+        Ok(Self {
+            accuracy_log,
+            symbol_tt,
+            state_table,
+            sym_start,
+            norm: norm.to_vec(),
+            rle_symbol: None,
+        })
+    }
+
+    /// Build a trivial RLE compression table for a single symbol (`accuracy_log == 0`).
+    pub fn rle(symbol: u8) -> Self {
+        Self {
+            accuracy_log: 0,
+            symbol_tt: Vec::new(),
+            state_table: Vec::new(),
+            sym_start: Vec::new(),
+            norm: Vec::new(),
+            rle_symbol: Some(symbol),
+        }
+    }
+
+    /// Check if this table can encode every symbol with nonzero frequency in `counts`.
+    pub fn covers(&self, counts: &[u32]) -> bool {
+        if let Some(rle_sym) = self.rle_symbol {
+            return counts
+                .iter()
+                .enumerate()
+                .all(|(s, &c)| c == 0 || s == rle_sym as usize);
+        }
+        for (s, &c) in counts.iter().enumerate() {
+            if c > 0 && (s >= self.norm.len() || self.norm[s] == 0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Estimate encoded bitstream bits (excluding header) for `counts`.
+    pub fn estimate_bits(&self, counts: &[u32]) -> u64 {
+        if self.rle_symbol.is_some() {
+            return 0;
+        }
+        // Scaled fixed-point bit cost: accuracy_log - log2(count), using 8 fractional bits.
+        // Sum(freq[s] * cost_q8[s]) >> 8 + accuracy_log (for initial state).
+        let al_q8 = (self.accuracy_log as u64) << 8;
+        let mut total_q8 = 0u64;
+        for (s, &freq) in counts.iter().enumerate() {
+            if freq == 0 {
+                continue;
+            }
+            let n = self.norm[s];
+            let c = if n <= 0 { 1u32 } else { n as u32 };
+            let log2_floor = c.ilog2() as u64;
+            // Linear interpolation for fractional log2: log2(c) ≈ floor + (c - 2^floor) / 2^floor
+            let frac = (((c as u64) - (1u64 << log2_floor)) << 8) >> log2_floor;
+            let cost_q8 = al_q8.saturating_sub((log2_floor << 8) + frac);
+            total_q8 += (freq as u64) * cost_q8;
+        }
+        (total_q8 >> 8) + self.accuracy_log as u64
+    }
+
+    /// Initial encoded state (for the last symbol in reverse order).
+    #[inline(always)]
+    pub fn init_state(&self, sym: usize) -> u16 {
+        if self.accuracy_log == 0 {
+            return 0;
+        }
+        self.state_table[self.sym_start[sym] as usize]
+    }
+
+    /// Encode one symbol in reverse order, updating `state` and writing transition bits.
+    #[inline(always)]
+    pub fn encode_symbol(&self, state: &mut u16, sym: usize, writer: &mut BitWriter) {
+        if self.accuracy_log == 0 {
+            return;
+        }
+        let tt = unsafe { *self.symbol_tt.get_unchecked(sym) };
+        let s = *state as u32;
+        let nb_bits = (s + tt.delta_nb_bits) >> 16;
+        writer.write_bits((s & ((1u32 << nb_bits) - 1)) as u64, nb_bits);
+        let next_idx = (tt.delta_find_state + (s >> nb_bits) as i32) as usize;
+        *state = unsafe { *self.state_table.get_unchecked(next_idx) };
+    }
+
+    /// Flush the final (= decoder initial) state into `writer`.
+    #[inline(always)]
+    pub fn flush_state(&self, state: u16, writer: &mut BitWriter) {
+        if self.accuracy_log == 0 {
+            return;
+        }
+        let table_size = 1u16 << self.accuracy_log;
+        writer.write_bits((state - table_size) as u64, self.accuracy_log as u32);
+    }
+}
+
+/// Choose an appropriate FSE table log for `total` symbols and `max_symbol`, capped by `max_log`.
+pub fn optimal_table_log(max_log: u8, total: usize, max_symbol: usize) -> u8 {
+    let mut table_log = max_log.min(FSE_MAX_TABLELOG);
+    // Avoid huge tables on small inputs: need enough samples per table cell.
+    if total > 1 {
+        let max_bits_src = (total - 1).ilog2() as u8;
+        let target = max_bits_src.saturating_sub(2);
+        if target < table_log {
+            table_log = target;
+        }
+    }
+    // Must be large enough to hold every active symbol (at least 1 slot each).
+    let min_bits_sym = if max_symbol > 0 {
+        (max_symbol.ilog2() as u8) + 1
+    } else {
+        1
+    };
+    table_log.max(min_bits_sym).clamp(FSE_MIN_TABLELOG, max_log)
+}
+
 /// Normalize symbol frequencies into FSE probabilities summing to `1 << accuracy_log`.
 ///
-/// Returns a vector of normalized counts indexed by symbol value.
+/// Uses `-1` ("less-than-1") probabilities for rare symbols so they consume only 1 table cell
+/// without distorting high-probability symbols.
 pub fn normalize_counts(counts: &[u32], total: u32, accuracy_log: u8) -> Result<Vec<i16>> {
     if accuracy_log < FSE_MIN_TABLELOG || accuracy_log > FSE_MAX_TABLELOG {
         return Err(ZstdError::FseError("accuracy_log out of range"));
     }
-    let table_size = 1u32 << accuracy_log;
+    let table_size = 1i32 << accuracy_log;
+    let active: usize = counts.iter().filter(|&&c| c > 0).count();
+    if active == 0 || total == 0 {
+        return Err(ZstdError::FseError("empty frequency distribution"));
+    }
+    if active > table_size as usize {
+        return Err(ZstdError::FseError("more active symbols than FSE table slots"));
+    }
+
     let mut norm = vec![0i16; counts.len()];
-    let mut sum: i32 = 0;
+    if active == 1 {
+        let sym = counts.iter().position(|&c| c > 0).unwrap();
+        norm[sym] = table_size as i16;
+        return Ok(norm);
+    }
+
+    // Trim trailing zero entries? Keep same length as `counts` for caller convenience.
+    let low_threshold = (total as u64) >> accuracy_log; // counts <= low_threshold get -1
+    let mut still_to_distribute = table_size;
     let mut largest_idx = 0usize;
     let mut largest_count = 0u32;
+    let mut distributed_total = 0u64;
 
+    // Pass 1: assign -1 to very rare symbols and track largest symbol
     for (i, &c) in counts.iter().enumerate() {
         if c == 0 {
-            norm[i] = 0;
             continue;
         }
-        if c == total {
-            // Only one symbol — assign entire table to it
-            norm[i] = table_size as i16;
-            return Ok(norm);
-        }
-        // Scale proportionally, guarantee at least 1
-        let scaled = ((c as u64 * table_size as u64) / total as u64) as i16;
-        norm[i] = scaled.max(1);
-        sum += norm[i] as i32;
         if c > largest_count {
             largest_count = c;
             largest_idx = i;
         }
+        if (c as u64) <= low_threshold {
+            norm[i] = -1;
+            still_to_distribute -= 1;
+        } else {
+            distributed_total += c as u64;
+        }
     }
 
-    // Adjust for rounding error: assign remainder/excess to the most-frequent symbol
-    let remainder = table_size as i32 - sum;
-    norm[largest_idx] = (norm[largest_idx] as i32 + remainder) as i16;
+    // Pass 2: proportionally scale remaining symbols
+    let mut sum_assigned = 0i32;
+    let remaining_slots = still_to_distribute;
+    if distributed_total > 0 {
+        for (i, &c) in counts.iter().enumerate() {
+            if c == 0 || norm[i] == -1 {
+                continue;
+            }
+            let scaled = (((c as u64) * (remaining_slots as u64) + (distributed_total / 2))
+                / distributed_total) as i32;
+            let val = scaled.max(1);
+            norm[i] = val as i16;
+            sum_assigned += val;
+        }
+    }
+
+    // Adjust rounding error so total probability equals `table_size` exactly.
+    let mut diff = remaining_slots - sum_assigned;
+    if diff != 0 {
+        if norm[largest_idx] == -1 {
+            // Promote largest symbol if everything was below threshold
+            norm[largest_idx] = (1 + diff).max(1) as i16;
+            diff = table_size
+                - norm
+                    .iter()
+                    .map(|&n| if n == -1 { 1i32 } else { n as i32 })
+                    .sum::<i32>();
+        }
+        if diff > 0 {
+            norm[largest_idx] = (norm[largest_idx] as i32 + diff) as i16;
+        } else if diff < 0 {
+            let mut excess = -diff;
+            // First try reducing largest_idx while keeping it >= 1
+            let can_take = (norm[largest_idx] as i32 - 1).max(0).min(excess);
+            norm[largest_idx] -= can_take as i16;
+            excess -= can_take;
+            // If still excess, shave from other symbols with norm > 1 (largest first)
+            while excess > 0 {
+                let mut best = None;
+                let mut best_val = 1i16;
+                for (i, &n) in norm.iter().enumerate() {
+                    if n > best_val {
+                        best_val = n;
+                        best = Some(i);
+                    }
+                }
+                let Some(idx) = best else {
+                    return Err(ZstdError::FseError("unable to normalize counts to table_size"));
+                };
+                norm[idx] -= 1;
+                excess -= 1;
+            }
+        }
+    }
+
+    debug_assert_eq!(
+        norm.iter()
+            .map(|&n| if n == -1 { 1i32 } else { n as i32 })
+            .sum::<i32>(),
+        table_size
+    );
 
     Ok(norm)
 }
@@ -115,20 +402,32 @@ pub fn build_decode_table(norm: &[i16], accuracy_log: u8) -> Result<FseDecodeTab
     let mut symbol_next = vec![0u16; norm.len()];
     let mut table_symbol = vec![0u8; table_size];
 
-    // First, place "less-than-1-probability" symbols at the end (high threshold positions)
+    // Validate sum and place "less-than-1-probability" symbols at high threshold positions
     let mut pos = high_threshold;
+    let mut high_count = 0usize;
+    let mut total = 0usize;
     for (sym, &n) in norm.iter().enumerate() {
         if n == -1 {
-            table_symbol[pos] = sym as u8;
-            if pos == 0 {
-                break;
+            if high_count >= table_size {
+                return Err(ZstdError::FseError("too many low-prob symbols"));
             }
-            pos -= 1;
+            table_symbol[pos] = sym as u8;
+            pos = pos.wrapping_sub(1);
+            high_count += 1;
             symbol_next[sym] = 1;
+            total += 1;
+        } else if n > 0 {
+            total += n as usize;
+        } else if n < -1 {
+            return Err(ZstdError::FseError("invalid normalized count"));
         }
+    }
+    if total != table_size {
+        return Err(ZstdError::FseError("normalized counts do not sum to table_size"));
     }
 
     // Spread remaining symbols
+    let limit = table_size - high_count;
     let mut spread_pos = 0usize;
     for (sym, &n) in norm.iter().enumerate() {
         if n <= 0 {
@@ -139,7 +438,7 @@ pub fn build_decode_table(norm: &[i16], accuracy_log: u8) -> Result<FseDecodeTab
             table_symbol[spread_pos] = sym as u8;
             spread_pos = (spread_pos + step) & mask;
             // Skip positions reserved for low-prob symbols
-            while spread_pos > pos {
+            while spread_pos >= limit {
                 spread_pos = (spread_pos + step) & mask;
             }
         }
@@ -214,7 +513,7 @@ pub fn build_encode_table(norm: &[i16], accuracy_log: u8) -> Result<FseEncodeTab
     })
 }
 
-/// Read an FSE distribution table from a bitstream (zstd format).
+/// Read an FSE distribution table (NCount) from a bitstream per RFC 8878 §4.1.1.
 ///
 /// Returns `(norm_counts, accuracy_log, bytes_consumed)`.
 pub fn read_distribution_table(data: &[u8]) -> Result<(Vec<i16>, u8, usize)> {
@@ -230,75 +529,183 @@ pub fn read_distribution_table(data: &[u8]) -> Result<(Vec<i16>, u8, usize)> {
     let table_size = 1i32 << accuracy_log;
     let mut remaining = table_size + 1;
     let mut threshold = table_size;
-    let mut norm: Vec<i16> = Vec::new();
+    let mut nb_bits = accuracy_log as u32 + 1;
+    let mut norm: Vec<i16> = Vec::with_capacity(64);
+    let mut bit_pos: usize = 4; // consumed low 4 bits of data[0]
+    let total_bits = data.len() * 8;
 
-    let mut bits_read = 4u32; // consumed the low 4 bits of first byte
-    let mut bit_buf = (data[0] >> 4) as u64;
-    let mut byte_idx = 1usize;
-
-    let nb_bits_needed = |thresh: i32| -> u32 { (thresh + 1).ilog2() + 1 };
-
-    let fill_buf = |buf: &mut u64, bits: &mut u32, idx: &mut usize| -> Result<()> {
-        while *bits < 16 {
-            if *idx >= data.len() {
-                return Err(ZstdError::UnexpectedEof);
-            }
-            *buf |= (data[*idx] as u64) << *bits;
-            *bits += 8;
-            *idx += 1;
+    let peek_bits = |pos: usize| -> u32 {
+        let byte_idx = pos >> 3;
+        let bit_off = pos & 7;
+        let mut word = 0u64;
+        let avail = data.len().saturating_sub(byte_idx).min(8);
+        for i in 0..avail {
+            word |= (data[byte_idx + i] as u64) << (i * 8);
         }
-        Ok(())
+        (word >> bit_off) as u32
     };
 
-    while remaining > 1 {
-        fill_buf(&mut bit_buf, &mut bits_read, &mut byte_idx)?;
-
-        let nb = nb_bits_needed(threshold);
-        let raw = bit_buf & ((1 << nb) - 1);
-        bit_buf >>= nb;
-        bits_read -= nb;
-
-        let count = raw as i16 - 1;
-        norm.push(count);
-        remaining -= if count == -1 { 1 } else { count as i32 };
-
-        if count == 0 {
-            // Check for repeat-zero run-length encoding (pairs of 2-bit flags)
+    let mut previous0 = false;
+    while remaining > 1 && norm.len() < 256 {
+        if previous0 {
+            // Zero-run RLE: read 2-bit chunks (0..=3) while == 3
             loop {
-                fill_buf(&mut bit_buf, &mut bits_read, &mut byte_idx)?;
-                let repeat = bit_buf & 0x3;
-                bit_buf >>= 2;
-                bits_read -= 2;
+                if bit_pos + 2 > total_bits {
+                    return Err(ZstdError::UnexpectedEof);
+                }
+                let repeat = (peek_bits(bit_pos) & 0x3) as usize;
+                bit_pos += 2;
                 for _ in 0..repeat {
+                    if norm.len() >= 256 {
+                        return Err(ZstdError::FseError("too many symbols in NCount table"));
+                    }
                     norm.push(0);
                 }
                 if repeat != 3 {
                     break;
                 }
             }
+            if norm.len() >= 256 {
+                break;
+            }
         }
 
-        threshold = remaining - 1;
-        if threshold < 1 {
-            break;
+        // Truncated binary decoding per RFC 8878 §4.1.1 / FSE_readNCount
+        let max = (2 * threshold - 1) - remaining;
+        let low_bits = nb_bits - 1;
+        if bit_pos + low_bits as usize > total_bits {
+            return Err(ZstdError::UnexpectedEof);
+        }
+        let bits = peek_bits(bit_pos);
+        let low_mask = (threshold - 1) as u32;
+        let raw = if (bits & low_mask) < max as u32 {
+            bit_pos += low_bits as usize;
+            (bits & low_mask) as i32
+        } else {
+            if bit_pos + nb_bits as usize > total_bits {
+                return Err(ZstdError::UnexpectedEof);
+            }
+            bit_pos += nb_bits as usize;
+            let full = (bits & ((2 * threshold - 1) as u32)) as i32;
+            if full >= threshold {
+                full - max
+            } else {
+                full
+            }
+        };
+
+        let count = raw - 1; // 0 -> -1, 1 -> 0, 2 -> +1, ...
+        norm.push(count as i16);
+        let abs_count = if count < 0 { -count } else { count };
+        remaining -= abs_count;
+        if remaining < 1 {
+            return Err(ZstdError::FseError("FSE NCount probability sum overflow"));
+        }
+        previous0 = count == 0;
+
+        while remaining < threshold {
+            nb_bits -= 1;
+            threshold >>= 1;
         }
     }
 
-    // Last symbol gets all remaining probability
-    if remaining > 1 {
-        norm.push((remaining - 1) as i16);
+    if remaining != 1 {
+        return Err(ZstdError::FseError("incomplete FSE NCount table"));
     }
 
-    // Align to byte boundary
-    bits_read = bits_read % 8;
-    if bits_read > 0 {
-        // partial byte was consumed
-        // byte_idx points one past the last fully consumed byte; the partial
-        // bits are already inside bit_buf, which we discard.
+    let bytes_consumed = (bit_pos + 7) >> 3;
+    if bytes_consumed > data.len() {
+        return Err(ZstdError::UnexpectedEof);
     }
-    // byte_idx is already past the partial byte because we filled by whole bytes.
 
-    Ok((norm, accuracy_log, byte_idx))
+    Ok((norm, accuracy_log, bytes_consumed))
+}
+
+/// Serialize an FSE distribution table (NCount) per RFC 8878 §4.1.1 (`FSE_writeNCount`).
+pub fn write_distribution_table(norm: &[i16], accuracy_log: u8) -> Result<Vec<u8>> {
+    if accuracy_log < FSE_MIN_TABLELOG || accuracy_log > FSE_MAX_TABLELOG {
+        return Err(ZstdError::FseError("accuracy_log out of range"));
+    }
+    let table_size = 1i32 << accuracy_log;
+    let mut out = Vec::with_capacity(norm.len() + 4);
+    let mut bit_buf: u64 = (accuracy_log - 5) as u64;
+    let mut bit_count: u32 = 4;
+
+    let flush_bytes = |buf: &mut u64, count: &mut u32, out: &mut Vec<u8>| {
+        while *count >= 8 {
+            out.push(*buf as u8);
+            *buf >>= 8;
+            *count -= 8;
+        }
+    };
+
+    let mut remaining = table_size + 1;
+    let mut threshold = table_size;
+    let mut nb_bits = accuracy_log as u32 + 1;
+    let mut idx = 0usize;
+
+    while remaining > 1 && idx < norm.len() {
+        let count = norm[idx] as i32;
+        idx += 1;
+
+        let max = (2 * threshold - 1) - remaining;
+        let val = count + 1; // -1 -> 0, 0 -> 1, +1 -> 2, ...
+        if val < 0 || val > remaining {
+            return Err(ZstdError::FseError("norm count out of range during NCount write"));
+        }
+
+        if val < max {
+            bit_buf |= (val as u64) << bit_count;
+            bit_count += nb_bits - 1;
+        } else if val < threshold {
+            bit_buf |= (val as u64) << bit_count;
+            bit_count += nb_bits;
+        } else {
+            bit_buf |= ((val + max) as u64) << bit_count;
+            bit_count += nb_bits;
+        }
+        flush_bytes(&mut bit_buf, &mut bit_count, &mut out);
+
+        let abs_count = if count < 0 { -count } else { count };
+        remaining -= abs_count;
+        if remaining < 1 {
+            return Err(ZstdError::FseError("norm sum exceeded table_size"));
+        }
+
+        while remaining < threshold {
+            nb_bits -= 1;
+            threshold >>= 1;
+        }
+
+        if count == 0 && remaining > 1 {
+            // Count additional consecutive zeros before next non-zero symbol
+            let mut extra_zeros = 0usize;
+            while idx < norm.len() && norm[idx] == 0 {
+                extra_zeros += 1;
+                idx += 1;
+            }
+            let mut z = extra_zeros;
+            while z >= 3 {
+                bit_buf |= 3u64 << bit_count;
+                bit_count += 2;
+                z -= 3;
+                flush_bytes(&mut bit_buf, &mut bit_count, &mut out);
+            }
+            bit_buf |= (z as u64) << bit_count;
+            bit_count += 2;
+            flush_bytes(&mut bit_buf, &mut bit_count, &mut out);
+        }
+    }
+
+    if remaining != 1 {
+        return Err(ZstdError::FseError("norm sum did not reach table_size"));
+    }
+
+    if bit_count > 0 {
+        out.push(bit_buf as u8);
+    }
+
+    Ok(out)
 }
 
 /// A bit-stream reader used during FSE decoding.
@@ -504,5 +911,66 @@ mod tests {
         for entry in &table.table {
             assert!(entry.symbol <= 1);
         }
+    }
+
+    #[test]
+    fn test_ncount_roundtrip_predefined_and_sparse() {
+        use crate::tables::sequences::{
+            LITERALS_LENGTH_DEFAULT_ACCURACY, LITERALS_LENGTH_DEFAULT_NORM,
+            MATCH_LENGTH_DEFAULT_ACCURACY, MATCH_LENGTH_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY,
+            OFFSET_DEFAULT_NORM,
+        };
+
+        let cases: &[(&[i16], u8)] = &[
+            (&LITERALS_LENGTH_DEFAULT_NORM, LITERALS_LENGTH_DEFAULT_ACCURACY),
+            (&MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_DEFAULT_ACCURACY),
+            (&OFFSET_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY),
+            (&[10, 0, 0, 0, 0, 0, 12, -1, 0, -1, 8], 5),
+            (&[0, 0, 0, 0, 0, 0, 0, 16, 15, -1], 5),
+        ];
+
+        for &(norm, al) in cases {
+            let encoded = write_distribution_table(norm, al).unwrap();
+            let (decoded, dec_al, consumed) = read_distribution_table(&encoded).unwrap();
+            assert_eq!(dec_al, al);
+            assert_eq!(consumed, encoded.len());
+            // Compare trimmed (trailing zeros are implicit)
+            let mut trimmed = norm.to_vec();
+            while trimmed.last() == Some(&0) {
+                trimmed.pop();
+            }
+            assert_eq!(decoded, trimmed);
+        }
+    }
+
+    #[test]
+    fn test_fse_ctable_decode_roundtrip() {
+        let counts = [40u32, 0, 15, 25, 1, 0, 0, 19, 2];
+        let total: u32 = counts.iter().sum();
+        let norm = normalize_counts(&counts, total, 6).unwrap();
+        let ctable = FseCTable::from_norm(&norm, 6).unwrap();
+        let dtable = build_decode_table(&norm, 6).unwrap();
+
+        let symbols: Vec<usize> = vec![0, 3, 2, 7, 4, 0, 8, 0, 3, 7, 2, 0, 0, 3];
+        let mut writer = BitWriter::new();
+        let mut state = ctable.init_state(*symbols.last().unwrap());
+        for &sym in symbols[..symbols.len() - 1].iter().rev() {
+            ctable.encode_symbol(&mut state, sym, &mut writer);
+        }
+        ctable.flush_state(state, &mut writer);
+        let bytes = writer.finish();
+
+        let mut reader = BitReader::new(&bytes);
+        let mut dstate = reader.read_bits(dtable.accuracy_log as u32) as usize;
+        let mut decoded = Vec::with_capacity(symbols.len());
+        for i in 0..symbols.len() {
+            let entry = dtable.table[dstate];
+            decoded.push(entry.symbol as usize);
+            if i + 1 < symbols.len() {
+                let extra = reader.read_bits(entry.num_bits as u32) as usize;
+                dstate = entry.base_line as usize + extra;
+            }
+        }
+        assert_eq!(decoded, symbols);
     }
 }
