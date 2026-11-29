@@ -9,7 +9,7 @@
 //! The block encoder parses LZ77 events and emits sequence commands using the
 //! predefined FSE tables for literal-length, match-length, and offset codes.
 
-use super::lz77::{MatchFinder, ParseSink, parse_ranges};
+use super::lz77::{MatchFinder, ParseSink, parse_ranges_with_rep};
 use crate::decoder::sequences::{
     DecoderFseTables, SavedFseTable, decode_sequences_with_state, execute_sequences,
 };
@@ -219,6 +219,23 @@ pub fn encode_block_with_scratch(
         &mut scratch.literals,
         &mut scratch.sequences,
     );
+    if finder.uses_optimal_prices() && !scratch.sequences.is_empty() {
+        let mut ll_counts = [0u32; 36];
+        let mut ml_counts = [0u32; 53];
+        let mut of_counts = [0u32; 32];
+        for seq in &scratch.sequences {
+            ll_counts[seq.ll_code] += 1;
+            ml_counts[seq.ml_code] += 1;
+            of_counts[seq.of_code] += 1;
+        }
+        finder.update_opt_prices(
+            &scratch.literals,
+            &ll_counts,
+            &ml_counts,
+            &of_counts,
+            scratch.sequences.len(),
+        );
+    }
     let mut next_fse = encode_sequences_into(&scratch.sequences, prev_fse, &mut scratch.seq_section);
     if should_validate_sequences() && !scratch.sequences.is_empty() {
         let prior_start = start.saturating_sub(finder.window_size());
@@ -342,7 +359,7 @@ fn collect_sequences_into(
         use_repeat_offsets,
         invalid: false,
     };
-    parse_ranges(full_data, start, end, finder, &mut collector);
+    parse_ranges_with_rep(full_data, start, end, finder, repeat_offsets, &mut collector);
 
     if collector.invalid {
         collector.literals.clear();
@@ -398,7 +415,7 @@ const ML_SMALL_CODE: [u8; 128] = {
 };
 
 #[inline(always)]
-fn literal_length_code(value: usize) -> Option<(usize, u32)> {
+pub(crate) fn literal_length_code(value: usize) -> Option<(usize, u32)> {
     if value < 16 {
         return Some((value, 0));
     }
@@ -416,7 +433,7 @@ fn literal_length_code(value: usize) -> Option<(usize, u32)> {
 }
 
 #[inline(always)]
-fn match_length_code(value: usize) -> Option<(usize, u32)> {
+pub(crate) fn match_length_code(value: usize) -> Option<(usize, u32)> {
     if value < 3 {
         return None;
     }

@@ -1,8 +1,14 @@
 //! LZ77 match-finding for zstd compression.
 //!
-//! Implements a hash-chain based match finder.  The hash table maps 4-byte
-//! fingerprints to the most recent position where that fingerprint was seen.
-//! Chains allow looking back further for potentially better matches.
+//! Implements Fast/DFast hash tables, NEON/SWAR row-based matchers (Greedy/Lazy/Lazy2),
+//! binary-tree match finders (BtLazy2), and a dynamic-entropy-priced Optimal DP parser.
+
+use crate::encoder::block::{literal_length_code, match_length_code};
+use crate::tables::sequences::{
+    LITERALS_LENGTH_DEFAULT_ACCURACY, LITERALS_LENGTH_DEFAULT_NORM, LITERALS_LENGTH_EXTRA,
+    MATCH_LENGTH_DEFAULT_ACCURACY, MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_EXTRA,
+    OFFSET_DEFAULT_ACCURACY, OFFSET_DEFAULT_NORM,
+};
 
 /// A parsed LZ77 match.
 #[derive(Debug, Clone, Copy)]
@@ -158,6 +164,189 @@ impl Default for Row32 {
     }
 }
 
+/// Quarter-bit (`4 * log2(total / count)`) entropy price clamped to `[min_q2, max_q2]`.
+#[inline(always)]
+fn freq_to_q2(count: u32, total: u64, min_q2: u32, max_q2: u32) -> u32 {
+    let f = count.max(1) as u64;
+    let scaled = ((total << 4) / f).max(1);
+    let log2_floor = scaled.ilog2();
+    let base_bits = log2_floor.saturating_sub(4);
+    let frac = ((scaled >> log2_floor.saturating_sub(2)) & 0x3) as u32;
+    (base_bits * 4 + frac).clamp(min_q2, max_q2)
+}
+
+/// Dynamic per-block entropy price tables (in quarter-bits) for Optimal BT parsing.
+#[derive(Clone)]
+struct OptPrices {
+    lit_cost: [u32; 256],
+    ll_cost: [u32; 36],
+    ml_cost: [u32; 53],
+    of_cost: [u32; 32],
+    has_dynamic_lits: bool,
+    has_dynamic_seqs: bool,
+}
+
+impl Default for OptPrices {
+    fn default() -> Self {
+        let mut p = Self {
+            lit_cost: [32; 256],
+            ll_cost: [16; 36],
+            ml_cost: [16; 53],
+            of_cost: [16; 32],
+            has_dynamic_lits: false,
+            has_dynamic_seqs: false,
+        };
+        p.reset();
+        p
+    }
+}
+
+impl OptPrices {
+    fn reset(&mut self) {
+        self.lit_cost.fill(32);
+        let ll_total = 1u64 << LITERALS_LENGTH_DEFAULT_ACCURACY;
+        for (i, &n) in LITERALS_LENGTH_DEFAULT_NORM.iter().enumerate() {
+            self.ll_cost[i] = freq_to_q2(n.unsigned_abs().max(1) as u32, ll_total, 1, 40);
+        }
+        let ml_total = 1u64 << MATCH_LENGTH_DEFAULT_ACCURACY;
+        for (i, &n) in MATCH_LENGTH_DEFAULT_NORM.iter().enumerate() {
+            self.ml_cost[i] = freq_to_q2(n.unsigned_abs().max(1) as u32, ml_total, 1, 40);
+        }
+        let of_total = 1u64 << OFFSET_DEFAULT_ACCURACY;
+        for (i, &n) in OFFSET_DEFAULT_NORM.iter().enumerate() {
+            self.of_cost[i] = freq_to_q2(n.unsigned_abs().max(1) as u32, of_total, 1, 40);
+        }
+        for c in &mut self.of_cost[OFFSET_DEFAULT_NORM.len()..] {
+            *c = 36;
+        }
+        self.has_dynamic_lits = false;
+        self.has_dynamic_seqs = false;
+    }
+
+    fn seed_lits_from_block(&mut self, block_data: &[u8]) {
+        let mut freqs = [0u32; 256];
+        for &b in block_data {
+            freqs[b as usize] += 1;
+        }
+        let total = block_data.len().max(1) as u64;
+        for b in 0..256 {
+            self.lit_cost[b] = freq_to_q2(freqs[b], total, 4, 44);
+        }
+    }
+
+    fn update(
+        &mut self,
+        literals: &[u8],
+        ll_counts: &[u32; 36],
+        ml_counts: &[u32; 53],
+        of_counts: &[u32; 32],
+        num_seqs: usize,
+    ) {
+        if literals.len() >= 64 {
+            let mut freqs = [0u32; 256];
+            for &b in literals {
+                freqs[b as usize] += 1;
+            }
+            let total = literals.len() as u64;
+            if self.has_dynamic_lits {
+                for b in 0..256 {
+                    let cur = freq_to_q2(freqs[b], total, 4, 44);
+                    self.lit_cost[b] = (self.lit_cost[b] + 3 * cur + 2) >> 2;
+                }
+            } else {
+                for b in 0..256 {
+                    self.lit_cost[b] = freq_to_q2(freqs[b], total, 4, 44);
+                }
+                self.has_dynamic_lits = true;
+            }
+        }
+        if num_seqs >= 32 {
+            let total = num_seqs as u64;
+            if self.has_dynamic_seqs {
+                for i in 0..36 {
+                    let cur = freq_to_q2(ll_counts[i], total, 1, 44);
+                    self.ll_cost[i] = (self.ll_cost[i] + 3 * cur + 2) >> 2;
+                }
+                for i in 0..53 {
+                    let cur = freq_to_q2(ml_counts[i], total, 1, 44);
+                    self.ml_cost[i] = (self.ml_cost[i] + 3 * cur + 2) >> 2;
+                }
+                for i in 0..32 {
+                    let cur = freq_to_q2(of_counts[i], total, 1, 44);
+                    self.of_cost[i] = (self.of_cost[i] + 3 * cur + 2) >> 2;
+                }
+            } else {
+                for i in 0..36 {
+                    self.ll_cost[i] = freq_to_q2(ll_counts[i], total, 1, 44);
+                }
+                for i in 0..53 {
+                    self.ml_cost[i] = freq_to_q2(ml_counts[i], total, 1, 44);
+                }
+                for i in 0..32 {
+                    self.of_cost[i] = freq_to_q2(of_counts[i], total, 1, 44);
+                }
+                self.has_dynamic_seqs = true;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn ll_price(&self, ll: usize) -> u32 {
+        let code = literal_length_code(ll).map_or(35, |(c, _)| c);
+        self.ll_cost[code] + (LITERALS_LENGTH_EXTRA[code].1 as u32) * 4
+    }
+
+    #[inline(always)]
+    fn ml_price(&self, ml: usize) -> u32 {
+        let code = match_length_code(ml).map_or(52, |(c, _)| c);
+        self.ml_cost[code] + (MATCH_LENGTH_EXTRA[code].1 as u32) * 4
+    }
+
+    #[inline(always)]
+    fn of_price(&self, offset: usize, rep_code: u8) -> u32 {
+        let of_code = if rep_code != 0 {
+            // rep1 => off_val=1 => code 0 (0 extra bits); rep2/rep3 => off_val=2/3 => code 1 (1 extra bit)
+            if rep_code == 1 { 0 } else { 1 }
+        } else {
+            let off_val = offset + 3;
+            ((usize::BITS - 1 - off_val.leading_zeros()) as usize).min(31)
+        };
+        self.of_cost[of_code] + (of_code as u32) * 4
+    }
+}
+
+/// Compact DP node for Optimal BT parsing (28 bytes, cache-friendly).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DpNode {
+    price: u32,
+    len: u32,
+    off: u32,
+    lits: u32,
+    rep: [u32; 3],
+}
+
+impl Default for DpNode {
+    fn default() -> Self {
+        Self {
+            price: u32::MAX / 2,
+            len: 0,
+            off: 0,
+            lits: 0,
+            rep: [1, 4, 8],
+        }
+    }
+}
+
+/// Reusable scratch buffers for Optimal BT parsing (zero per-block allocations).
+#[derive(Default)]
+struct OptScratch {
+    cand_buf: Vec<Match>,
+    cand_ranges: Vec<(u32, u32)>,
+    dp: Vec<DpNode>,
+    path: Vec<(usize, usize, usize)>,
+}
+
 pub struct MatchFinder {
     cfg: MatchConfig,
     /// Hash table: most-recent absolute position (Fast/DFast/BT).
@@ -176,6 +365,10 @@ pub struct MatchFinder {
     chain_mask: usize,
     /// `1 << cfg.window_log` — maximum match offset allowed.
     window_size: usize,
+    /// Dynamic per-block entropy prices for Optimal BT parsing.
+    opt_prices: OptPrices,
+    /// Reused Optimal BT DP scratch buffers.
+    opt_scratch: OptScratch,
 }
 
 const HASH_PRIME: u64 = 0x9E3779B1_9E3779B1;
@@ -204,9 +397,33 @@ impl MatchFinder {
             row_width_log: 4,
             chain_mask: 0,
             window_size: 0,
+            opt_prices: OptPrices::default(),
+            opt_scratch: OptScratch::default(),
         };
         finder.reset(cfg);
         finder
+    }
+
+    /// Returns true if this finder uses dynamic per-block Optimal BT pricing.
+    #[inline]
+    pub fn uses_optimal_prices(&self) -> bool {
+        matches!(
+            self.cfg.strategy,
+            Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
+        )
+    }
+
+    /// Update dynamic per-block entropy prices from the just-encoded block's literals & sequences.
+    pub fn update_opt_prices(
+        &mut self,
+        literals: &[u8],
+        ll_counts: &[u32; 36],
+        ml_counts: &[u32; 53],
+        of_counts: &[u32; 32],
+        num_seqs: usize,
+    ) {
+        self.opt_prices
+            .update(literals, ll_counts, ml_counts, of_counts, num_seqs);
     }
 
     /// Reset and reconfigure this `MatchFinder` for a new frame, reusing its heap allocations.
@@ -230,6 +447,12 @@ impl MatchFinder {
 
         self.cfg = effective.clone();
         self.window_size = 1usize << cfg.window_log;
+        if matches!(
+            effective.strategy,
+            Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
+        ) {
+            self.opt_prices.reset();
+        }
 
         if matches!(
             effective.strategy,
@@ -425,6 +648,7 @@ impl MatchFinder {
 
         let max_offset = self.window_size.min(self.chain_mask);
         let max_len = (block_end - pos).min(self.cfg.max_match);
+        let nice_len = self.cfg.target_length.max(64).min(max_len);
         let cmp_limit = full_data.len() - pos;
         let mask = self.chain_mask;
         let mut searches = self.cfg.search_depth();
@@ -453,19 +677,27 @@ impl MatchFinder {
             let block_common = common.min(max_len);
 
             if block_common > best_len {
-                best_len = block_common;
-                best_off = pos - cand;
-                if best_len >= max_len {
-                    self.chain[smaller_write] = u32::MAX;
-                    self.chain[larger_write] = u32::MAX;
-                    return if best_len >= self.cfg.min_match {
-                        Some(Match {
-                            offset: best_off,
-                            length: best_len,
-                        })
-                    } else {
-                        None
-                    };
+                let off = pos - cand;
+                if best_len == 0
+                    || prefer_match(
+                        Match { offset: off, length: block_common },
+                        Match { offset: best_off, length: best_len },
+                    )
+                {
+                    best_len = block_common;
+                    best_off = off;
+                    if best_len >= nice_len {
+                        self.chain[smaller_write] = u32::MAX;
+                        self.chain[larger_write] = u32::MAX;
+                        return if best_len >= self.cfg.min_match {
+                            Some(Match {
+                                offset: best_off,
+                                length: best_len,
+                            })
+                        } else {
+                            None
+                        };
+                    }
                 }
             }
 
@@ -500,9 +732,113 @@ impl MatchFinder {
         }
     }
 
+    /// Lightweight binary-tree insertion without match tracking (keeps BT dense across skipped runs).
+    #[inline]
+    fn bt_insert_only(&mut self, full_data: &[u8], pos: usize, max_searches: usize) {
+        if pos + 4 > full_data.len() {
+            return;
+        }
+        let h = self.hash_mml(full_data, pos);
+        let root = self.hash_table[h];
+        self.hash_table[h] = pos as u32;
+
+        let max_offset = self.window_size.min(self.chain_mask);
+        let cmp_limit = (full_data.len() - pos).min(128);
+        let mask = self.chain_mask;
+        let mut searches = max_searches;
+
+        let pos_slot = pos & mask;
+        let mut smaller_write = 2 * pos_slot;
+        let mut larger_write = 2 * pos_slot + 1;
+        let mut match_len_smaller = 0usize;
+        let mut match_len_larger = 0usize;
+        let mut match_idx = if root == u32::MAX { usize::MAX } else { root as usize };
+
+        while searches > 0 && match_idx != usize::MAX {
+            searches -= 1;
+            let cand = match_idx;
+            if cand >= pos || pos - cand > max_offset {
+                break;
+            }
+            let cand_slot = cand & mask;
+            let start_common = match_len_smaller.min(match_len_larger).min(cmp_limit);
+            let common = match_length_from(full_data, cand, pos, start_common, cmp_limit);
+            if common >= cmp_limit {
+                break;
+            }
+            let go_left = full_data[cand + common] >= full_data[pos + common];
+            if go_left {
+                self.chain[larger_write] = cand as u32;
+                larger_write = 2 * cand_slot;
+                match_len_larger = common;
+                let next = self.chain[2 * cand_slot];
+                match_idx = if next == u32::MAX { usize::MAX } else { next as usize };
+            } else {
+                self.chain[smaller_write] = cand as u32;
+                smaller_write = 2 * cand_slot + 1;
+                match_len_smaller = common;
+                let next = self.chain[2 * cand_slot + 1];
+                match_idx = if next == u32::MAX { usize::MAX } else { next as usize };
+            }
+        }
+
+        self.chain[smaller_write] = u32::MAX;
+        self.chain[larger_write] = u32::MAX;
+    }
+
+    /// Populate skipped interior match positions into the binary tree with bounded search depth.
+    fn bt_skip(
+        &mut self,
+        full_data: &[u8],
+        pos: usize,
+        length: usize,
+        dense: usize,
+        max_searches: usize,
+    ) {
+        let Some(valid_len) = full_data.len().checked_sub(pos + 4).map(|tail| tail + 1) else {
+            return;
+        };
+        let limit = length.min(valid_len);
+        let sparse_step = if dense <= 2 {
+            match length {
+                0..=32 => 2,
+                33..=128 => 4,
+                _ => 8,
+            }
+        } else if dense <= 3 {
+            match length {
+                0..=48 => 2,
+                49..=160 => 4,
+                _ => 8,
+            }
+        } else {
+            match length {
+                0..=24 => 1,
+                25..=96 => 2,
+                97..=256 => 4,
+                _ => 8,
+            }
+        };
+        let prefix_end = dense.min(limit);
+        for i in 0..prefix_end {
+            self.bt_insert_only(full_data, pos + i, max_searches);
+        }
+        let middle_end = length.saturating_sub(dense).min(limit);
+        if prefix_end < middle_end {
+            let middle_start = prefix_end.next_multiple_of(sparse_step);
+            for i in (middle_start..middle_end).step_by(sparse_step) {
+                self.bt_insert_only(full_data, pos + i, max_searches);
+            }
+        }
+        for i in middle_end.max(prefix_end)..limit {
+            self.bt_insert_only(full_data, pos + i, max_searches);
+        }
+    }
+
     /// Binary-tree match finder for Optimal DP: inserts `pos` into the DUBT and appends
     /// all Pareto-optimal `(length, offset)` matches (strictly increasing length) to `out`.
     ///
+    /// Stops early once `best_len >= sufficient_len` (`cfg.target_length`), mirroring `ZSTD_BtGetAllMatches`.
     /// Returns the longest match length found (or 0 if none >= `min_match`).
     fn bt_get_all_matches(
         &mut self,
@@ -521,6 +857,11 @@ impl MatchFinder {
 
         let max_offset = self.window_size.min(self.chain_mask);
         let max_len = (block_end - pos).min(self.cfg.max_match);
+        let sufficient_len = if self.cfg.target_length > 0 {
+            self.cfg.target_length.min(max_len)
+        } else {
+            max_len
+        };
         let cmp_limit = full_data.len() - pos;
         let min_match = self.cfg.min_match;
         let mask = self.chain_mask;
@@ -554,7 +895,7 @@ impl MatchFinder {
                     offset: pos - cand,
                     length: block_common,
                 });
-                if best_len >= max_len {
+                if best_len >= sufficient_len {
                     self.chain[smaller_write] = u32::MAX;
                     self.chain[larger_write] = u32::MAX;
                     return best_len;
@@ -981,27 +1322,39 @@ pub fn parse_ranges(
     finder: &mut MatchFinder,
     sink: impl ParseSink,
 ) {
+    parse_ranges_with_rep(full_data, start, end, finder, [1, 4, 8], sink);
+}
+
+/// Run LZ77 on `[start, end)` of `full_data` seeded with the frame's current repeat offsets.
+pub fn parse_ranges_with_rep(
+    full_data: &[u8],
+    start: usize,
+    end: usize,
+    finder: &mut MatchFinder,
+    initial_rep: [usize; 3],
+    sink: impl ParseSink,
+) {
     match finder.cfg.strategy {
         Strategy::Fast => {
-            parse_ranges_fast(full_data, start, end, finder, sink);
+            parse_ranges_fast(full_data, start, end, finder, initial_rep[0], sink);
         }
         Strategy::DFast => {
-            parse_ranges_dfast(full_data, start, end, finder, sink);
+            parse_ranges_dfast(full_data, start, end, finder, initial_rep[0], sink);
         }
         Strategy::Greedy => {
-            parse_ranges_greedy(full_data, start, end, finder, sink);
+            parse_ranges_greedy(full_data, start, end, finder, initial_rep, sink);
         }
         Strategy::Lazy => {
-            parse_ranges_lazy(full_data, start, end, finder, sink, 1);
+            parse_ranges_lazy(full_data, start, end, finder, initial_rep, sink, 1);
         }
         Strategy::Lazy2 => {
-            parse_ranges_lazy(full_data, start, end, finder, sink, 2);
+            parse_ranges_lazy(full_data, start, end, finder, initial_rep, sink, 2);
         }
         Strategy::BtLazy2 => {
-            parse_ranges_bt_lazy2(full_data, start, end, finder, sink);
+            parse_ranges_bt_lazy2(full_data, start, end, finder, initial_rep, sink);
         }
         Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
-            parse_ranges_optimal(full_data, start, end, finder, sink);
+            parse_ranges_optimal(full_data, start, end, finder, initial_rep, sink);
         }
     }
 }
@@ -1099,6 +1452,7 @@ fn parse_ranges_greedy(
     start: usize,
     end: usize,
     finder: &mut MatchFinder,
+    initial_rep: [usize; 3],
     mut sink: impl ParseSink,
 ) {
     // Expose only data up to `end` so `data.len()` naturally bounds match lengths
@@ -1108,7 +1462,7 @@ fn parse_ranges_greedy(
     let max_match = finder.cfg.max_match;
     let mut pos = start;
     let mut lit_start = start;
-    let mut rep = [1usize, 4, 8];
+    let mut rep = initial_rep;
 
     while pos < end {
         if pos + 4 > end {
@@ -1185,6 +1539,7 @@ fn parse_ranges_fast(
     start: usize,
     end: usize,
     finder: &mut MatchFinder,
+    initial_rep0: usize,
     mut sink: impl ParseSink,
 ) {
     let data = &full_data[..end];
@@ -1194,7 +1549,7 @@ fn parse_ranges_fast(
     let min_match = finder.cfg.min_match;
     let mut pos = start;
     let mut lit_start = start;
-    let mut rep0 = 1usize;
+    let mut rep0 = initial_rep0;
 
     let hash_table = finder.hash_table.as_mut_slice();
     debug_assert_eq!(hash_table.len(), 1usize << hash_log);
@@ -1293,6 +1648,7 @@ fn parse_ranges_dfast(
     start: usize,
     end: usize,
     finder: &mut MatchFinder,
+    initial_rep0: usize,
     mut sink: impl ParseSink,
 ) {
     let data = &full_data[..end];
@@ -1303,7 +1659,7 @@ fn parse_ranges_dfast(
     let min_match = finder.cfg.min_match;
     let mut pos = start;
     let mut lit_start = start;
-    let mut rep0 = 1usize;
+    let mut rep0 = initial_rep0;
 
     let hash_table = finder.hash_table.as_mut_slice();
     let long_table = finder.chain.as_mut_slice();
@@ -1465,6 +1821,7 @@ fn parse_ranges_lazy(
     start: usize,
     end: usize,
     finder: &mut MatchFinder,
+    initial_rep: [usize; 3],
     mut sink: impl ParseSink,
     max_lookahead: usize,
 ) {
@@ -1473,7 +1830,7 @@ fn parse_ranges_lazy(
     let max_match = finder.cfg.max_match;
     let mut pos = start;
     let mut lit_start = start;
-    let mut rep = [1usize, 4, 8];
+    let mut rep = initial_rep;
 
     while pos < end {
         if pos + 4 > end {
@@ -1555,71 +1912,103 @@ fn parse_ranges_lazy(
     }
 }
 
-/// BT + lazy2: binary-tree match finding with 2-position lookahead.
-///
-/// Same control flow as `parse_ranges_lazy(max_lookahead=2)` but uses
-/// `bt_find_insert` instead of `find_match`. The BT simultaneously inserts and
-/// searches, providing better match quality than a hash chain for the same
-/// search depth. Interior match positions are not inserted (speed trade-off).
+/// BT + lazy2: binary-tree match finding with cascading 2-position lookahead,
+/// repeat-offset probing, backward extension, and bounded interior BT inserts.
 fn parse_ranges_bt_lazy2(
     full_data: &[u8],
     start: usize,
     end: usize,
     finder: &mut MatchFinder,
+    initial_rep: [usize; 3],
     mut sink: impl ParseSink,
 ) {
-    let target_length = finder.cfg.target_length;
+    let data = &full_data[..end];
+    let early_accept = finder.cfg.target_length.max(64);
+    let max_match = finder.cfg.max_match;
+    let (skip_dense, skip_searches) = match finder.cfg.search_log {
+        0..=4 => (4usize, 8usize),
+        5 => (5usize, 10usize),
+        _ => (6usize, 12usize),
+    };
     let mut pos = start;
     let mut lit_start = start;
+    let mut rep = initial_rep;
 
     while pos < end {
         if pos + 4 > end {
             break;
         }
 
-        let Some(m0) = finder.bt_find_insert_bounded(full_data, end, pos) else {
+        let active_rep = if pos > lit_start { rep[0] } else { rep[1] };
+        let rep0_m = probe_rep_offset(data, pos, end, active_rep, max_match);
+        let bt0_m = finder.bt_find_insert_bounded(full_data, end, pos);
+        let Some((mut best, mut best_is_rep)) = pick_best_candidate(bt0_m, rep0_m) else {
             pos += 1;
             continue;
         };
 
-        // Early accept: match long enough to skip lookahead.
-        if target_length > 0 && m0.length >= target_length {
-            if lit_start < pos {
-                sink.literals(lit_start, pos);
-            }
-            sink.matched(pos, m0.offset, m0.length);
-            pos += m0.length;
-            lit_start = pos;
-            continue;
-        }
-
-        let mut best = m0;
         let mut best_pos = pos;
+        let mut last_inserted = pos;
 
-        'lookahead: for la in 1..=2usize {
-            let la_pos = pos + la;
-            if la_pos + 4 > end {
+        while best.length < early_accept {
+            let mut improved = false;
+            for la in 1..=2usize {
+                let cand_pos = best_pos + la;
+                if cand_pos + 4 > end {
+                    break;
+                }
+                let bt_m = finder.bt_find_insert_bounded(full_data, end, cand_pos);
+                last_inserted = cand_pos;
+                let rep_m = probe_rep_offset(data, cand_pos, end, rep[0], max_match);
+                if let Some((cand, cand_is_rep)) = pick_best_candidate(bt_m, rep_m) {
+                    if prefer_match_rep(cand, cand_is_rep, best, best_is_rep) {
+                        best = cand;
+                        best_pos = cand_pos;
+                        best_is_rep = cand_is_rep;
+                        improved = true;
+                        break;
+                    }
+                }
+            }
+            if !improved {
                 break;
             }
-            if let Some(m) = finder.bt_find_insert_bounded(full_data, end, la_pos) {
-                if target_length > 0 && m.length >= target_length {
-                    best = m;
-                    best_pos = la_pos;
-                    break 'lookahead;
-                }
-                if prefer_match(m, best) {
-                    best = m;
-                    best_pos = la_pos;
-                }
-            }
         }
 
-        if lit_start < best_pos {
+        while best_pos > lit_start
+            && best_pos > best.offset
+            && best.length < max_match
+            && unsafe {
+                *data.get_unchecked(best_pos - 1)
+                    == *data.get_unchecked(best_pos - best.offset - 1)
+            }
+        {
+            if best_is_rep && best_pos - 1 == lit_start {
+                break;
+            }
+            best_pos -= 1;
+            best.length += 1;
+        }
+
+        let has_lits = lit_start < best_pos;
+        if has_lits {
             sink.literals(lit_start, best_pos);
         }
         sink.matched(best_pos, best.offset, best.length);
+        update_repcodes(&mut rep, best.offset, has_lits);
 
-        pos = best_pos + best.length;
+        let skip_start = (last_inserted + 1).max(best_pos + 1);
+        let match_end = best_pos + best.length;
+        if skip_start < match_end {
+            finder.bt_skip(
+                full_data,
+                skip_start,
+                match_end - skip_start,
+                skip_dense,
+                skip_searches,
+            );
+        }
+        pos = match_end;
         lit_start = pos;
     }
 
@@ -1631,114 +2020,71 @@ fn parse_ranges_bt_lazy2(
 /// Chunk size for the optimal parser's DP window.
 const OPT_CHUNK_SIZE: usize = 512;
 
-/// Estimated match cost in quarter-bits (scale = 4): sequence overhead + offset + ML bits.
-#[inline]
-fn match_cost_q2(offset: usize, length: usize, is_rep: bool) -> u32 {
-    // Sequence base FSE overhead (~6.5 bits = 26 q2); repcode offset ~2 bits (8 q2) vs log2(offset+3)*4.
-    const SEQ_BASE_Q2: u32 = 26;
-    let off_q2 = if is_rep {
-        8
-    } else {
-        (offset_code_bits(offset) as u32) * 4
-    };
-    SEQ_BASE_Q2 + off_q2 + match_length_extra_bits(length) * 4
-}
-
-/// Number of extra bits for the match-length FSE code (approximation).
-#[inline]
-fn match_length_extra_bits(length: usize) -> u32 {
-    if length <= 34 {
-        0
-    } else if length <= 66 {
-        1
-    } else if length <= 130 {
-        2
-    } else if length <= 258 {
-        3
-    } else {
-        4
-    }
-}
-
 /// Update repeat-offset history for an emitted match (mirrors zstd sequence state machine).
-#[inline]
-fn advance_rep(rep: [usize; 3], offset: usize, lit_len: usize) -> ([usize; 3], bool) {
+///
+/// Returns `(next_rep, rep_code)` where `rep_code` is `1..=3` for repeat offsets or `0` for normal.
+#[inline(always)]
+fn advance_rep_with_code(rep: [u32; 3], offset: u32, lit_len: u32) -> ([u32; 3], u8) {
     if lit_len == 0 {
         if offset == rep[1] {
-            return ([rep[1], rep[0], rep[2]], true);
+            return ([rep[1], rep[0], rep[2]], 1);
         }
         if offset == rep[2] {
-            return ([rep[2], rep[0], rep[1]], true);
+            return ([rep[2], rep[0], rep[1]], 2);
         }
         if offset + 1 == rep[0] && rep[0] > 1 {
-            return ([rep[0] - 1, rep[0], rep[1]], true);
+            return ([rep[0] - 1, rep[0], rep[1]], 3);
         }
     } else {
         if offset == rep[0] {
-            return (rep, true);
+            return (rep, 1);
         }
         if offset == rep[1] {
-            return ([rep[1], rep[0], rep[2]], true);
+            return ([rep[1], rep[0], rep[2]], 2);
         }
         if offset == rep[2] {
-            return ([rep[2], rep[0], rep[1]], true);
+            return ([rep[2], rep[0], rep[1]], 3);
         }
     }
-    ([offset, rep[0], rep[1]], false)
+    ([offset, rep[0], rep[1]], 0)
 }
 
-/// Compute approximate per-byte literal costs in quarter-bits from block byte frequencies.
-fn build_block_lit_costs_q2(block_data: &[u8]) -> [u32; 256] {
-    let mut freqs = [0u32; 256];
-    for &b in block_data {
-        freqs[b as usize] += 1;
-    }
-    let total = block_data.len().max(1) as u64;
-    let mut costs = [32u32; 256];
-    for b in 0..256 {
-        let f = freqs[b].max(1) as u64;
-        // Quarter-bits estimate: 4 * log2(total / f), clamped to [4, 44] (= 1..11 bits).
-        let scaled = (total << 4) / f; // 16 * (total / f)
-        let log2_floor = scaled.max(1).ilog2();
-        // log2(16 * r) = 4 + log2(r); multiply by 4 for q2, using rough linear fraction
-        let base_bits = log2_floor.saturating_sub(4);
-        let frac = ((scaled >> log2_floor.saturating_sub(2)) & 0x3) as u32;
-        costs[b] = (base_bits * 4 + frac).clamp(4, 44);
-    }
-    costs
-}
-
-/// Cost-based optimal parser: Pareto-optimal BT candidates + per-byte literal entropy
-/// + repeat-offset state tracking in a 512-position forward DP.
+/// Cost-based optimal parser: Pareto-optimal BT candidates + dynamic per-block entropy
+/// pricing (LL, ML, OF, and literal Huffman costs) + repeat-offset tracking in a forward DP.
 fn parse_ranges_optimal(
     full_data: &[u8],
     start: usize,
     end: usize,
     finder: &mut MatchFinder,
+    initial_rep: [usize; 3],
     mut sink: impl ParseSink,
 ) {
     let data = &full_data[..end];
-    let min_match = finder.cfg.min_match;
     let target_length = finder.cfg.target_length;
     let window_size = finder.window_size;
     let max_match = finder.cfg.max_match;
-    let lit_costs = build_block_lit_costs_q2(&full_data[start..end]);
+
+    if !finder.opt_prices.has_dynamic_lits {
+        finder.opt_prices.seed_lits_from_block(&full_data[start..end]);
+    }
+    let prices = finder.opt_prices.clone();
+
+    let mut scratch = std::mem::take(&mut finder.opt_scratch);
+    scratch.cand_buf.clear();
+    scratch.cand_ranges.clear();
+    if scratch.dp.len() < OPT_CHUNK_SIZE + 1 {
+        scratch.dp.resize(OPT_CHUNK_SIZE + 1, DpNode::default());
+    }
+    scratch.path.clear();
 
     let mut pos = start;
     let mut lit_start = start;
-    let mut chunk_rep = [1usize, 4, 8];
-
-    // Flat Pareto candidate buffer reused across chunks (zero per-position allocations).
-    let mut cand_buf: Vec<Match> = Vec::with_capacity(OPT_CHUNK_SIZE * 4);
-    let mut cand_ranges: Vec<(u32, u32)> = Vec::with_capacity(OPT_CHUNK_SIZE);
+    let mut chunk_rep = [
+        initial_rep[0] as u32,
+        initial_rep[1] as u32,
+        initial_rep[2] as u32,
+    ];
     let mut chunk_abs_start = start;
-
-    let mut price = vec![0u32; OPT_CHUNK_SIZE + 1];
-    let mut from_len = vec![0usize; OPT_CHUNK_SIZE + 1];
-    let mut from_off = vec![0usize; OPT_CHUNK_SIZE + 1];
-    let mut dp_rep = vec![[1usize, 4, 8]; OPT_CHUNK_SIZE + 1];
-    let mut dp_lits = vec![0usize; OPT_CHUNK_SIZE + 1];
-    let mut path: Vec<(usize, usize, usize)> = Vec::with_capacity(OPT_CHUNK_SIZE);
 
     #[allow(clippy::too_many_arguments)]
     fn flush_chunk(
@@ -1746,18 +2092,13 @@ fn parse_ranges_optimal(
         cand_buf: &[Match],
         cand_ranges: &[(u32, u32)],
         chunk_abs_start: usize,
-        min_match: usize,
         window_size: usize,
         max_match: usize,
-        lit_costs: &[u32; 256],
-        chunk_rep: &mut [usize; 3],
+        prices: &OptPrices,
+        chunk_rep: &mut [u32; 3],
         lit_start: &mut usize,
         sink: &mut impl ParseSink,
-        price: &mut [u32],
-        from_len: &mut [usize],
-        from_off: &mut [usize],
-        dp_rep: &mut [[usize; 3]],
-        dp_lits: &mut [usize],
+        dp: &mut [DpNode],
         path: &mut Vec<(usize, usize, usize)>,
     ) {
         let chunk_len = cand_ranges.len();
@@ -1766,86 +2107,112 @@ fn parse_ranges_optimal(
         }
         const INF: u32 = u32::MAX / 2;
         let slots = chunk_len + 1;
-        price[..slots].fill(INF);
-        from_len[..slots].fill(0);
-        from_off[..slots].fill(0);
-        price[0] = 0;
-        dp_rep[0] = *chunk_rep;
-        dp_lits[0] = chunk_abs_start.saturating_sub(*lit_start);
+        for node in &mut dp[..slots] {
+            node.price = INF;
+            node.len = 0;
+            node.off = 0;
+        }
+        dp[0] = DpNode {
+            price: 0,
+            len: 0,
+            off: 0,
+            lits: chunk_abs_start.saturating_sub(*lit_start) as u32,
+            rep: *chunk_rep,
+        };
 
         for i in 0..chunk_len {
-            let p = price[i];
+            let cur = dp[i];
+            let p = cur.price;
             if p == INF {
                 continue;
             }
             let abs_pos = chunk_abs_start + i;
-            let rep_i = dp_rep[i];
-            let lits_i = dp_lits[i];
+            let rep_i = cur.rep;
+            let lits_i = cur.lits;
 
-            // 1. Literal transition (true per-byte entropy cost in quarter-bits)
-            let lp = p + lit_costs[data[abs_pos] as usize];
-            if lp < price[i + 1] {
-                price[i + 1] = lp;
-                from_len[i + 1] = 0;
-                from_off[i + 1] = 0;
-                dp_rep[i + 1] = rep_i;
-                dp_lits[i + 1] = lits_i + 1;
+            // 1. Literal transition (dynamic per-byte Huffman entropy cost in quarter-bits)
+            let lp = p + prices.lit_cost[unsafe { *data.get_unchecked(abs_pos) } as usize];
+            if lp < dp[i + 1].price {
+                dp[i + 1] = DpNode {
+                    price: lp,
+                    len: 0,
+                    off: 0,
+                    lits: lits_i + 1,
+                    rep: rep_i,
+                };
             }
 
             let rem = (chunk_len - i).min(max_match);
-            if rem < min_match {
+            if rem < 3 {
                 continue;
             }
 
-            // 2. Explicit repcode match probes at position i
-            let rep_candidates: [usize; 3] = if lits_i == 0 {
-                [rep_i[1], rep_i[2], rep_i[0].saturating_sub(1)]
+            let base_ll_price = p + prices.ll_price(lits_i as usize);
+
+            // 2. Explicit repcode match probes at position i (zstd allows 3-byte repcode matches at any level)
+            let rep_candidates: [(u32, u8); 3] = if lits_i == 0 {
+                [(rep_i[1], 1), (rep_i[2], 2), (rep_i[0].saturating_sub(1), 3)]
             } else {
-                rep_i
+                [(rep_i[0], 1), (rep_i[1], 2), (rep_i[2], 3)]
             };
-            for &rep_off in &rep_candidates {
+            for &(rep_off_u32, rep_code) in &rep_candidates {
+                let rep_off = rep_off_u32 as usize;
                 if rep_off == 0 || rep_off > abs_pos || rep_off > window_size {
                     continue;
                 }
                 let cand_pos = abs_pos - rep_off;
-                let rlen = match_length_from(data, cand_pos, abs_pos, 0, rem);
-                if rlen >= min_match {
-                    let (next_rep, _) = advance_rep(rep_i, rep_off, lits_i);
-                    for len in min_match..=rlen {
-                        let mp = p + match_cost_q2(rep_off, len, true);
-                        if mp < price[i + len] {
-                            price[i + len] = mp;
-                            from_len[i + len] = len;
-                            from_off[i + len] = rep_off;
-                            dp_rep[i + len] = next_rep;
-                            dp_lits[i + len] = 0;
-                        }
+                if unsafe {
+                    *data.get_unchecked(cand_pos) != *data.get_unchecked(abs_pos)
+                        || *data.get_unchecked(cand_pos + 1) != *data.get_unchecked(abs_pos + 1)
+                        || *data.get_unchecked(cand_pos + 2) != *data.get_unchecked(abs_pos + 2)
+                } {
+                    continue;
+                }
+                let rlen = match_length_from(data, cand_pos, abs_pos, 3, rem);
+                let (next_rep, _) = advance_rep_with_code(rep_i, rep_off_u32, lits_i);
+                let fixed_cost = base_ll_price + prices.of_price(rep_off, rep_code);
+                for len in 3..=rlen {
+                    let mp = fixed_cost + prices.ml_price(len);
+                    let dst = &mut dp[i + len];
+                    if mp < dst.price {
+                        *dst = DpNode {
+                            price: mp,
+                            len: len as u32,
+                            off: rep_off_u32,
+                            lits: 0,
+                            rep: next_rep,
+                        };
                     }
                 }
             }
 
-            // 3. Pareto-optimal BT candidates at position i (strictly increasing length)
+            // 3. Pareto-optimal BT candidates at position i (strictly increasing length; allow splitting down to 3)
             let (c_start, c_end) = cand_ranges[i];
-            let mut prev_len = min_match.saturating_sub(1);
+            let mut prev_len = 2usize;
             for m in &cand_buf[c_start as usize..c_end as usize] {
                 let capped = m.length.min(rem);
-                if capped < min_match {
+                if capped < 3 {
                     continue;
                 }
-                let (next_rep, is_rep) = advance_rep(rep_i, m.offset, lits_i);
-                let len_lo = if is_rep {
-                    min_match
+                let off_u32 = m.offset as u32;
+                let (next_rep, rep_code) = advance_rep_with_code(rep_i, off_u32, lits_i);
+                let len_lo = if rep_code != 0 {
+                    3
                 } else {
-                    (prev_len + 1).max(min_match)
+                    (prev_len + 1).max(3)
                 };
+                let fixed_cost = base_ll_price + prices.of_price(m.offset, rep_code);
                 for len in len_lo..=capped {
-                    let mp = p + match_cost_q2(m.offset, len, is_rep);
-                    if mp < price[i + len] {
-                        price[i + len] = mp;
-                        from_len[i + len] = len;
-                        from_off[i + len] = m.offset;
-                        dp_rep[i + len] = next_rep;
-                        dp_lits[i + len] = 0;
+                    let mp = fixed_cost + prices.ml_price(len);
+                    let dst = &mut dp[i + len];
+                    if mp < dst.price {
+                        *dst = DpNode {
+                            price: mp,
+                            len: len as u32,
+                            off: off_u32,
+                            lits: 0,
+                            rep: next_rep,
+                        };
                     }
                 }
                 if capped > prev_len {
@@ -1854,13 +2221,13 @@ fn parse_ranges_optimal(
             }
         }
 
-        *chunk_rep = dp_rep[chunk_len];
+        *chunk_rep = dp[chunk_len].rep;
 
         path.clear();
         let mut cur = chunk_len;
         while cur > 0 {
-            let len = from_len[cur];
-            let off = from_off[cur];
+            let len = dp[cur].len as usize;
+            let off = dp[cur].off as usize;
             if len == 0 {
                 path.push((cur - 1, 0, 0));
                 cur -= 1;
@@ -1888,75 +2255,70 @@ fn parse_ranges_optimal(
             break;
         }
 
-        let c_start = cand_buf.len() as u32;
-        let best_len = finder.bt_get_all_matches(full_data, end, pos, &mut cand_buf);
-        let c_end = cand_buf.len() as u32;
+        let c_start = scratch.cand_buf.len() as u32;
+        let best_len = finder.bt_get_all_matches(full_data, end, pos, &mut scratch.cand_buf);
+        let c_end = scratch.cand_buf.len() as u32;
 
         // Early accept: long matches bypass the DP entirely.
         if target_length > 0 && best_len >= target_length {
-            let long_match = *cand_buf.last().unwrap();
-            cand_buf.truncate(c_start as usize);
+            let long_match = *scratch.cand_buf.last().unwrap();
+            scratch.cand_buf.truncate(c_start as usize);
 
             flush_chunk(
                 data,
-                &cand_buf,
-                &cand_ranges,
+                &scratch.cand_buf,
+                &scratch.cand_ranges,
                 chunk_abs_start,
-                min_match,
                 window_size,
                 max_match,
-                &lit_costs,
+                &prices,
                 &mut chunk_rep,
                 &mut lit_start,
                 &mut sink,
-                &mut price,
-                &mut from_len,
-                &mut from_off,
-                &mut dp_rep,
-                &mut dp_lits,
-                &mut path,
+                &mut scratch.dp,
+                &mut scratch.path,
             );
-            cand_buf.clear();
-            cand_ranges.clear();
+            scratch.cand_buf.clear();
+            scratch.cand_ranges.clear();
 
-            let pending_lits = pos.saturating_sub(lit_start);
+            let pending_lits = pos.saturating_sub(lit_start) as u32;
             if lit_start < pos {
                 sink.literals(lit_start, pos);
             }
             sink.matched(pos, long_match.offset, long_match.length);
-            let (next_rep, _) = advance_rep(chunk_rep, long_match.offset, pending_lits);
+            let (next_rep, _) =
+                advance_rep_with_code(chunk_rep, long_match.offset as u32, pending_lits);
             chunk_rep = next_rep;
+
+            if long_match.length > 1 {
+                finder.bt_skip(full_data, pos + 1, long_match.length - 1, 3, 6);
+            }
             pos += long_match.length;
             lit_start = pos;
             chunk_abs_start = pos;
             continue;
         }
 
-        cand_ranges.push((c_start, c_end));
+        scratch.cand_ranges.push((c_start, c_end));
         pos += 1;
 
-        if cand_ranges.len() >= OPT_CHUNK_SIZE {
+        if scratch.cand_ranges.len() >= OPT_CHUNK_SIZE {
             flush_chunk(
                 data,
-                &cand_buf,
-                &cand_ranges,
+                &scratch.cand_buf,
+                &scratch.cand_ranges,
                 chunk_abs_start,
-                min_match,
                 window_size,
                 max_match,
-                &lit_costs,
+                &prices,
                 &mut chunk_rep,
                 &mut lit_start,
                 &mut sink,
-                &mut price,
-                &mut from_len,
-                &mut from_off,
-                &mut dp_rep,
-                &mut dp_lits,
-                &mut path,
+                &mut scratch.dp,
+                &mut scratch.path,
             );
-            cand_buf.clear();
-            cand_ranges.clear();
+            scratch.cand_buf.clear();
+            scratch.cand_ranges.clear();
             chunk_abs_start = pos;
         }
     }
@@ -1964,23 +2326,20 @@ fn parse_ranges_optimal(
     // Flush remaining partial chunk.
     flush_chunk(
         data,
-        &cand_buf,
-        &cand_ranges,
+        &scratch.cand_buf,
+        &scratch.cand_ranges,
         chunk_abs_start,
-        min_match,
         window_size,
         max_match,
-        &lit_costs,
+        &prices,
         &mut chunk_rep,
         &mut lit_start,
         &mut sink,
-        &mut price,
-        &mut from_len,
-        &mut from_off,
-        &mut dp_rep,
-        &mut dp_lits,
-        &mut path,
+        &mut scratch.dp,
+        &mut scratch.path,
     );
+
+    finder.opt_scratch = scratch;
 
     if lit_start < end {
         sink.literals(lit_start, end);
