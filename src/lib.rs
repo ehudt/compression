@@ -46,6 +46,7 @@ pub mod tables;
 pub mod xxhash;
 
 use crate::error::Result;
+pub use crate::frame::{Compressor, Decompressor};
 
 /// Compress `data` at the given level (1–22).
 ///

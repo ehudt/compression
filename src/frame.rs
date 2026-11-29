@@ -16,6 +16,7 @@ use crate::encoder::lz77::MatchFinder;
 use crate::error::{Result, ZstdError};
 use crate::huffman::{HuffmanDecodeTable, HuffmanTable};
 use crate::xxhash::xxhash32;
+use std::cell::RefCell;
 
 /// Magic number identifying a zstd frame.
 pub const MAGIC: u32 = 0xFD2F_B528;
@@ -23,9 +24,211 @@ pub const MAGIC: u32 = 0xFD2F_B528;
 /// Maximum block size (128 KiB).
 const MAX_BLOCK_SIZE: usize = 128 * 1024;
 
+/// Reusable zstd frame compressor that keeps match-finder tables allocated across calls.
+pub struct Compressor {
+    finder: Option<MatchFinder>,
+}
+
+impl Compressor {
+    /// Create a new reusable compressor with lazy table allocation.
+    pub fn new() -> Self {
+        Self { finder: None }
+    }
+
+    /// Compress `input` into a new `Vec<u8>` at `level` (1-22).
+    pub fn compress(&mut self, input: &[u8], level: i32) -> Result<Vec<u8>> {
+        if !(1..=22).contains(&level) {
+            return Err(ZstdError::InvalidLevel(level));
+        }
+        let cfg = MatchConfig::for_level(level);
+        self.compress_with_config(input, &cfg, true)
+    }
+
+    /// Compress `input` at `level` (1-22), writing the zstd frame into `out` (cleared first).
+    pub fn compress_into(&mut self, input: &[u8], level: i32, out: &mut Vec<u8>) -> Result<()> {
+        if !(1..=22).contains(&level) {
+            return Err(ZstdError::InvalidLevel(level));
+        }
+        let cfg = MatchConfig::for_level(level);
+        out.clear();
+        self.compress_with_config_into(input, &cfg, true, out)
+    }
+
+    /// Compress using an explicit `MatchConfig`, reusing this compressor's match-finder buffers.
+    pub fn compress_with_config(
+        &mut self,
+        input: &[u8],
+        cfg: &MatchConfig,
+        content_checksum: bool,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(input.len() / 2 + 64);
+        self.compress_with_config_into(input, cfg, content_checksum, &mut out)?;
+        Ok(out)
+    }
+
+    fn compress_with_config_into(
+        &mut self,
+        input: &[u8],
+        cfg: &MatchConfig,
+        content_checksum: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        out.reserve(input.len() / 2 + 64);
+
+        // Magic
+        out.extend_from_slice(&MAGIC.to_le_bytes());
+
+        // Frame Header Descriptor (FHD)
+        let content_size = input.len() as u64;
+        let checksum_flag: u8 = if content_checksum { 1 } else { 0 };
+        let fhd: u8 = (2u8 << 6) | (checksum_flag << 2);
+        out.push(fhd);
+
+        // Window descriptor
+        let window_byte = ((cfg.window_log - 10) as u8) << 3;
+        out.push(window_byte);
+
+        // Content size (4 bytes, FCS_flag=2)
+        out.extend_from_slice(&(content_size as u32).to_le_bytes());
+
+        // Reuse or allocate frame-scoped MatchFinder.
+        let finder = match &mut self.finder {
+            Some(f) => {
+                f.reset(cfg);
+                f
+            }
+            None => self.finder.insert(MatchFinder::new(cfg)),
+        };
+
+        let mut repeat_offsets = [1usize, 4, 8];
+        let mut prev_fse = EncoderFseTables::default();
+        let mut prev_huff: Option<HuffmanTable> = None;
+        let use_repeat_offsets = true;
+
+        // Encode blocks
+        let mut pos = 0usize;
+        while pos < input.len() {
+            let block_end = (pos + MAX_BLOCK_SIZE).min(input.len());
+            let block_data = &input[pos..block_end];
+            let is_last = block_end == input.len();
+
+            let repeated_byte = repeated_byte(block_data);
+            let compressed = if repeated_byte.is_none() {
+                Some(encode_block(
+                    input,
+                    pos,
+                    block_end,
+                    finder,
+                    repeat_offsets,
+                    use_repeat_offsets,
+                    &prev_fse,
+                    prev_huff.as_ref(),
+                )?)
+            } else {
+                None
+            };
+
+            let use_rle = repeated_byte.is_some();
+            let use_compressed = !use_rle
+                && compressed
+                    .as_ref()
+                    .is_some_and(|blk| blk.payload.len() < block_data.len());
+            let block_type = if use_rle {
+                1
+            } else if use_compressed {
+                2
+            } else {
+                0
+            };
+            let block_size = if use_rle {
+                block_data.len()
+            } else if use_compressed {
+                compressed.as_ref().unwrap().payload.len()
+            } else {
+                block_data.len()
+            };
+            let header_val: u32 =
+                (is_last as u32) | ((block_type as u32) << 1) | ((block_size as u32) << 3);
+            out.extend_from_slice(&header_val.to_le_bytes()[..3]);
+            if let Some(byte) = repeated_byte {
+                out.push(byte);
+            } else if use_compressed {
+                let blk = compressed.unwrap();
+                out.extend_from_slice(&blk.payload);
+                repeat_offsets = blk.repeat_offsets;
+                if let Some(next_fse) = blk.fse_tables {
+                    prev_fse = next_fse;
+                }
+                if let Some(new_huff) = blk.huff_table {
+                    prev_huff = Some(new_huff);
+                }
+            } else {
+                out.extend_from_slice(block_data);
+            }
+
+            pos = block_end;
+        }
+
+        // Handle empty input: emit a single empty last block
+        if input.is_empty() {
+            let header_val: u32 = 1; // last=1, type=0, size=0
+            out.extend_from_slice(&header_val.to_le_bytes()[..3]);
+        }
+
+        // Content checksum
+        if content_checksum {
+            let checksum = xxhash32(input, 0);
+            out.extend_from_slice(&checksum.to_le_bytes());
+        }
+
+        Ok(())
+    }
+}
+
+impl Default for Compressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Reusable zstd frame decompressor.
+#[derive(Default)]
+pub struct Decompressor {
+    fse_tables: DecoderFseTables,
+    prev_huff: Option<HuffmanDecodeTable>,
+}
+
+impl Decompressor {
+    /// Create a new reusable decompressor.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Decompress a zstd frame into a newly allocated `Vec<u8>`.
+    pub fn decompress(&mut self, input: &[u8]) -> Result<Vec<u8>> {
+        let mut output = Vec::new();
+        self.decompress_into(input, &mut output)?;
+        Ok(output)
+    }
+
+    /// Decompress a zstd frame into `output` (cleared first, preserving its heap allocation).
+    pub fn decompress_into(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<()> {
+        output.clear();
+        self.fse_tables = DecoderFseTables::default();
+        self.prev_huff = None;
+        decompress_into_with_state(input, &mut self.fse_tables, &mut self.prev_huff, output)
+    }
+}
+
+thread_local! {
+    static TLS_COMPRESSOR: RefCell<Compressor> = RefCell::new(Compressor::new());
+}
+
 /// Compress `input` into a zstd frame using the given compression level (1-22).
+///
+/// Reuses a thread-local [`Compressor`] context to avoid per-call hash/chain reallocation.
 pub fn compress(input: &[u8], level: i32) -> Result<Vec<u8>> {
-    if level < 1 || level > 22 {
+    if !(1..=22).contains(&level) {
         return Err(ZstdError::InvalidLevel(level));
     }
     let cfg = MatchConfig::for_level(level);
@@ -38,115 +241,13 @@ pub fn compress_with_config(
     cfg: &MatchConfig,
     content_checksum: bool,
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() / 2 + 64);
-
-    // Magic
-    out.extend_from_slice(&MAGIC.to_le_bytes());
-
-    // Frame Header Descriptor (FHD)
-    // Bits: [FCS_flag:2][single_segment:1][unused:1][checksum:1][dict_id_flag:2][reserved:1]
-    // We always use FCS_flag=2 (4-byte content size), single_segment=0, no dict.
-    let content_size = input.len() as u64;
-    let checksum_flag: u8 = if content_checksum { 1 } else { 0 };
-    // FCS_flag=2 → bits [7:6] = 0b10
-    let fhd: u8 = (2u8 << 6) | (checksum_flag << 2);
-    out.push(fhd);
-
-    // Window descriptor (required when single_segment=0).
-    // Format: byte = (exponent << 3) | mantissa, where window = (1 + mantissa/8) << (10 + exponent).
-    // With mantissa=0: window = 1 << (10 + exponent), so exponent = window_log - 10.
-    let window_byte = ((cfg.window_log - 10) as u8) << 3;
-    out.push(window_byte);
-
-    // Content size (4 bytes, FCS_flag=2)
-    out.extend_from_slice(&(content_size as u32).to_le_bytes());
-
-    // Single MatchFinder for the whole frame — persists cross-block history.
-    let mut finder = MatchFinder::new(cfg);
-    let mut repeat_offsets = [1usize, 4, 8];
-    let mut prev_fse = EncoderFseTables::default();
-    let mut prev_huff: Option<HuffmanTable> = None;
-    let use_repeat_offsets = true;
-
-    // Encode blocks
-    let mut pos = 0usize;
-    while pos < input.len() {
-        let block_end = (pos + MAX_BLOCK_SIZE).min(input.len());
-        let block_data = &input[pos..block_end];
-        let is_last = block_end == input.len();
-
-        let repeated_byte = repeated_byte(block_data);
-        let compressed = if repeated_byte.is_none() {
-            Some(encode_block(
-                input,
-                pos,
-                block_end,
-                &mut finder,
-                repeat_offsets,
-                use_repeat_offsets,
-                &prev_fse,
-                prev_huff.as_ref(),
-            )?)
+    TLS_COMPRESSOR.with(|cell| {
+        if let Ok(mut comp) = cell.try_borrow_mut() {
+            comp.compress_with_config(input, cfg, content_checksum)
         } else {
-            None
-        };
-
-        let use_rle = repeated_byte.is_some();
-        let use_compressed = !use_rle
-            && compressed
-                .as_ref()
-                .is_some_and(|blk| blk.payload.len() < block_data.len());
-        let block_type = if use_rle {
-            1
-        } else if use_compressed {
-            2
-        } else {
-            0
-        };
-        let block_size = if use_rle {
-            block_data.len()
-        } else if use_compressed {
-            compressed.as_ref().unwrap().payload.len()
-        } else {
-            block_data.len()
-        };
-        // Block header: 3 bytes, little-endian
-        // [last:1][type:2][size:21]
-        let header_val: u32 =
-            (is_last as u32) | ((block_type as u32) << 1) | ((block_size as u32) << 3);
-        out.extend_from_slice(&header_val.to_le_bytes()[..3]);
-        if let Some(byte) = repeated_byte {
-            out.push(byte);
-        } else if use_compressed {
-            let blk = compressed.unwrap();
-            out.extend_from_slice(&blk.payload);
-            repeat_offsets = blk.repeat_offsets;
-            if let Some(next_fse) = blk.fse_tables {
-                prev_fse = next_fse;
-            }
-            if let Some(new_huff) = blk.huff_table {
-                prev_huff = Some(new_huff);
-            }
-        } else {
-            out.extend_from_slice(block_data);
+            Compressor::new().compress_with_config(input, cfg, content_checksum)
         }
-
-        pos = block_end;
-    }
-
-    // Handle empty input: emit a single empty last block
-    if input.is_empty() {
-        let header_val: u32 = 1 | (0 << 1) | (0 << 3); // last=1, type=0, size=0
-        out.extend_from_slice(&header_val.to_le_bytes()[..3]);
-    }
-
-    // Content checksum
-    if content_checksum {
-        let checksum = xxhash32(input, 0);
-        out.extend_from_slice(&checksum.to_le_bytes());
-    }
-
-    Ok(out)
+    })
 }
 
 fn repeated_byte(data: &[u8]) -> Option<u8> {
@@ -169,6 +270,19 @@ fn repeated_byte(data: &[u8]) -> Option<u8> {
 
 /// Decompress a zstd frame from `input`.
 pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut fse_tables = DecoderFseTables::default();
+    let mut prev_huff: Option<HuffmanDecodeTable> = None;
+    decompress_into_with_state(input, &mut fse_tables, &mut prev_huff, &mut output)?;
+    Ok(output)
+}
+
+fn decompress_into_with_state(
+    input: &[u8],
+    fse_tables: &mut DecoderFseTables,
+    prev_huff: &mut Option<HuffmanDecodeTable>,
+    output: &mut Vec<u8>,
+) -> Result<()> {
     let mut pos = 0usize;
 
     // Magic
@@ -256,10 +370,8 @@ pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
     };
 
     // Decode blocks
-    let mut output: Vec<u8> = Vec::with_capacity(content_size.unwrap_or(4096) as usize);
+    output.reserve(content_size.unwrap_or(4096) as usize);
     let mut repeat_offsets = [1usize, 4, 8];
-    let mut fse_tables = DecoderFseTables::default();
-    let mut prev_huff: Option<HuffmanDecodeTable> = None;
     loop {
         if pos + 3 > input.len() {
             return Err(ZstdError::UnexpectedEof);
@@ -286,9 +398,9 @@ pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
             block_type,
             block_size,
             &mut repeat_offsets,
-            &mut fse_tables,
-            &mut prev_huff,
-            &mut output,
+            fse_tables,
+            prev_huff,
+            output,
         )?;
 
         if last_block {
@@ -302,7 +414,7 @@ pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
             return Err(ZstdError::UnexpectedEof);
         }
         let stored = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap());
-        let computed = xxhash32(&output, 0);
+        let computed = xxhash32(output, 0);
         if stored != computed {
             return Err(ZstdError::ChecksumMismatch {
                 expected: stored,
@@ -311,7 +423,7 @@ pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
         }
     }
 
-    Ok(output)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -427,5 +539,28 @@ mod tests {
             "expected > 10x compression on repetitive text, got {}",
             data.len() as f64 / compressed.len() as f64
         );
+    }
+
+    #[test]
+    fn test_reusable_compressor_and_decompressor() {
+        let mut comp = Compressor::new();
+        let mut decomp = Decompressor::new();
+        let mut cbuf = Vec::new();
+        let mut dbuf = Vec::new();
+
+        let inputs: &[&[u8]] = &[
+            b"",
+            b"short test",
+            &b"the quick brown fox jumps over the lazy dog. ".repeat(400),
+            &(0..=255u8).cycle().take(16_384).collect::<Vec<_>>(),
+        ];
+
+        for &level in &[1, 3, 5, 9, 16] {
+            for &data in inputs {
+                comp.compress_into(data, level, &mut cbuf).unwrap();
+                decomp.decompress_into(&cbuf, &mut dbuf).unwrap();
+                assert_eq!(dbuf.as_slice(), data, "mismatch at level {level}");
+            }
+        }
     }
 }
