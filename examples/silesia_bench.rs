@@ -29,7 +29,13 @@ fn run() -> Result<(), String> {
         download_silesia_corpus(&config.corpus_dir)?;
     }
 
-    let corpus = load_corpus(&config.corpus_dir)?;
+    let mut corpus = load_corpus(&config.corpus_dir)?;
+    if !config.file_filter.is_empty() {
+        corpus
+            .files
+            .retain(|file| config.file_filter.iter().any(|wanted| wanted == &file.name));
+        corpus.total_bytes = corpus.files.iter().map(|file| file.bytes.len()).sum();
+    }
     if corpus.files.is_empty() {
         return Err(format!(
             "no corpus files found under {}",
@@ -127,6 +133,7 @@ struct Config {
     corpus_dir: PathBuf,
     output_dir: PathBuf,
     levels: Vec<i32>,
+    file_filter: Vec<String>,
     min_bench_time: Duration,
     warmup_iterations: usize,
     measure_iterations: usize,
@@ -139,6 +146,7 @@ impl Config {
         let mut corpus_dir = expand_tilde(DEFAULT_CORPUS_DIR);
         let mut output_dir = PathBuf::from(DEFAULT_OUTPUT_DIR);
         let mut levels = DEFAULT_LEVELS.to_vec();
+        let mut file_filter: Vec<String> = Vec::new();
         let mut min_bench_ms = DEFAULT_MIN_BENCH_MS;
         let mut warmup_iterations = DEFAULT_WARMUP_ITERATIONS;
         let mut measure_iterations = DEFAULT_MEASURE_ITERATIONS;
@@ -166,6 +174,17 @@ impl Config {
                         .ok_or_else(|| "--levels requires a comma-separated list".to_string())?;
                     levels = parse_levels(&value)?;
                 }
+                "--files" => {
+                    let value = args
+                        .next()
+                        .ok_or_else(|| "--files requires a comma-separated list of file names".to_string())?;
+                    file_filter = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                }
                 "--min-bench-ms" => {
                     let value = args
                         .next()
@@ -178,7 +197,9 @@ impl Config {
                     let value = args
                         .next()
                         .ok_or_else(|| "--warmup-iterations requires a number".to_string())?;
-                    warmup_iterations = parse_positive_usize("--warmup-iterations", &value)?;
+                    warmup_iterations = value
+                        .parse::<usize>()
+                        .map_err(|_| format!("--warmup-iterations must be a non-negative integer: {value}"))?;
                 }
                 "--measure-iterations" => {
                     let value = args
@@ -213,6 +234,7 @@ impl Config {
             corpus_dir,
             output_dir,
             levels,
+            file_filter,
             min_bench_time: Duration::from_millis(min_bench_ms),
             warmup_iterations,
             measure_iterations,
@@ -259,6 +281,7 @@ fn print_usage() {
            --output-dir <path>          Output directory for table/json/svg (default: {DEFAULT_OUTPUT_DIR})\n\
            --implementation <mode>      Which implementation(s) to benchmark: ours, official, both (default: both)\n\
            --levels <csv>               Compression levels to benchmark (default: 1,3,9,19)\n\
+           --files <csv>                Optional subset of Silesia file names (e.g. dickens,ooffice,x-ray)\n\
            --min-bench-ms <ms>          Minimum time per timed benchmark (default: {DEFAULT_MIN_BENCH_MS})\n\
            --warmup-iterations <n>      Warmup iterations before timing (default: {DEFAULT_WARMUP_ITERATIONS})\n\
            --measure-iterations <n>     Minimum timed iterations before stopping (default: {DEFAULT_MEASURE_ITERATIONS})\n\

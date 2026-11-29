@@ -4,9 +4,11 @@ Pure-Rust [Zstandard](https://facebook.github.io/zstd/) compression library
 (`src/`, crate `zstd_rs`). Public API in `src/lib.rs`:
 
 ```rust
-compress(data: &[u8], level: i32) -> Result<Vec<u8>>   // level 1-22
+compress(data: &[u8], level: i32) -> Result<Vec<u8>>   // level 1-22 (reuses thread-local buffers)
 decompress(data: &[u8])            -> Result<Vec<u8>>
 compress_bound(data_len: usize)    -> usize              // worst-case output size
+Compressor::new()                                        // reusable compression context
+Decompressor::new()                                      // reusable decompression context
 ```
 
 ---
