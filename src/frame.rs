@@ -11,7 +11,7 @@
 use crate::decoder::decode_block_with_state;
 use crate::decoder::sequences::DecoderFseTables;
 use crate::encoder::MatchConfig;
-use crate::encoder::block::{EncoderFseTables, encode_block};
+use crate::encoder::block::{BlockScratch, EncoderFseTables, encode_block_with_scratch};
 use crate::encoder::lz77::MatchFinder;
 use crate::error::{Result, ZstdError};
 use crate::huffman::{HuffmanDecodeTable, HuffmanTable};
@@ -24,15 +24,19 @@ pub const MAGIC: u32 = 0xFD2F_B528;
 /// Maximum block size (128 KiB).
 const MAX_BLOCK_SIZE: usize = 128 * 1024;
 
-/// Reusable zstd frame compressor that keeps match-finder tables allocated across calls.
+/// Reusable zstd frame compressor that keeps match-finder tables and block scratch buffers allocated across calls.
 pub struct Compressor {
     finder: Option<MatchFinder>,
+    scratch: BlockScratch,
 }
 
 impl Compressor {
     /// Create a new reusable compressor with lazy table allocation.
     pub fn new() -> Self {
-        Self { finder: None }
+        Self {
+            finder: None,
+            scratch: BlockScratch::new(),
+        }
     }
 
     /// Compress `input` into a new `Vec<u8>` at `level` (1-22).
@@ -91,13 +95,19 @@ impl Compressor {
         // Content size (4 bytes, FCS_flag=2)
         out.extend_from_slice(&(content_size as u32).to_le_bytes());
 
-        // Reuse or allocate frame-scoped MatchFinder.
+        // Reuse or allocate frame-scoped MatchFinder (clamping table sizes for small inputs).
         let finder = match &mut self.finder {
             Some(f) => {
-                f.reset(cfg);
+                f.reset_for_size(cfg, input.len());
                 f
             }
-            None => self.finder.insert(MatchFinder::new(cfg)),
+            None => {
+                let mut f = MatchFinder::new(cfg);
+                if input.len() < (1 << 18) {
+                    f.reset_for_size(cfg, input.len());
+                }
+                self.finder.insert(f)
+            }
         };
 
         let mut repeat_offsets = [1usize, 4, 8];
@@ -113,8 +123,8 @@ impl Compressor {
             let is_last = block_end == input.len();
 
             let repeated_byte = repeated_byte(block_data);
-            let compressed = if repeated_byte.is_none() {
-                Some(encode_block(
+            let meta = if repeated_byte.is_none() {
+                Some(encode_block_with_scratch(
                     input,
                     pos,
                     block_end,
@@ -123,16 +133,15 @@ impl Compressor {
                     use_repeat_offsets,
                     &prev_fse,
                     prev_huff.as_ref(),
+                    &mut self.scratch,
                 )?)
             } else {
                 None
             };
 
             let use_rle = repeated_byte.is_some();
-            let use_compressed = !use_rle
-                && compressed
-                    .as_ref()
-                    .is_some_and(|blk| blk.payload.len() < block_data.len());
+            let use_compressed =
+                !use_rle && meta.is_some() && self.scratch.payload().len() < block_data.len();
             let block_type = if use_rle {
                 1
             } else if use_compressed {
@@ -143,7 +152,7 @@ impl Compressor {
             let block_size = if use_rle {
                 block_data.len()
             } else if use_compressed {
-                compressed.as_ref().unwrap().payload.len()
+                self.scratch.payload().len()
             } else {
                 block_data.len()
             };
@@ -153,13 +162,13 @@ impl Compressor {
             if let Some(byte) = repeated_byte {
                 out.push(byte);
             } else if use_compressed {
-                let blk = compressed.unwrap();
-                out.extend_from_slice(&blk.payload);
-                repeat_offsets = blk.repeat_offsets;
-                if let Some(next_fse) = blk.fse_tables {
+                let meta = meta.unwrap();
+                out.extend_from_slice(self.scratch.payload());
+                repeat_offsets = meta.repeat_offsets;
+                if let Some(next_fse) = meta.fse_tables {
                     prev_fse = next_fse;
                 }
-                if let Some(new_huff) = blk.huff_table {
+                if let Some(new_huff) = meta.huff_table {
                     prev_huff = Some(new_huff);
                 }
             } else {

@@ -161,16 +161,33 @@ impl MatchFinder {
 
     /// Reset and reconfigure this `MatchFinder` for a new frame, reusing its heap allocations.
     pub fn reset(&mut self, cfg: &MatchConfig) {
-        let table_size = 1usize << cfg.hash_log;
-        let chain_slots = 1usize << cfg.chain_log;
-        let chain_size = match cfg.strategy {
+        self.reset_for_size(cfg, usize::MAX);
+    }
+
+    /// Reset and reconfigure this `MatchFinder`, optionally clamping hash/chain sizes for
+    /// small inputs (`< 256 KiB`) to avoid zero-filling multi-megabyte tables for tiny files.
+    pub fn reset_for_size(&mut self, cfg: &MatchConfig, input_len: usize) {
+        let mut effective = cfg.clone();
+        if input_len < (1 << 18) {
+            let size_log = if input_len <= 1 {
+                12
+            } else {
+                ((input_len - 1).ilog2() as usize + 2).clamp(12, 18)
+            };
+            effective.hash_log = effective.hash_log.min(size_log);
+            effective.chain_log = effective.chain_log.min(size_log);
+        }
+
+        let table_size = 1usize << effective.hash_log;
+        let chain_slots = 1usize << effective.chain_log;
+        let chain_size = match effective.strategy {
             Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
                 2 * chain_slots
             }
             _ => chain_slots,
         };
 
-        self.cfg = cfg.clone();
+        self.cfg = effective;
         self.chain_mask = chain_slots - 1;
         self.window_size = 1usize << cfg.window_log;
 
@@ -595,20 +612,6 @@ impl MatchFinder {
             self.insert(data, pos + i);
         }
     }
-
-    #[inline]
-    fn insert_dfast_position(&mut self, data: &[u8], pos: usize) {
-        if pos + 8 <= data.len() {
-            let word = load_u64(data, pos);
-            let h_short = self.hash_mml_word(word);
-            let h_long = self.hash8_value(word);
-            self.hash_table[h_short] = pos as u32;
-            self.chain[h_long] = pos as u32;
-        } else if pos + 4 <= data.len() {
-            let h_short = self.hash4_value(load_u32(data, pos));
-            self.hash_table[h_short] = pos as u32;
-        }
-    }
 }
 
 #[inline]
@@ -828,15 +831,32 @@ fn parse_ranges_fast(
     let data = &full_data[..end];
     let window_size = finder.window_size;
     let max_match = finder.cfg.max_match;
+    let hash_log = finder.cfg.hash_log;
+    let min_match = finder.cfg.min_match;
     let mut pos = start;
     let mut lit_start = start;
     let mut rep0 = 1usize;
 
+    let hash_table = finder.hash_table.as_mut_slice();
+    debug_assert_eq!(hash_table.len(), 1usize << hash_log);
+
+    #[inline(always)]
+    fn hash_fast(word: u64, min_match: usize, hash_log: usize) -> usize {
+        let shift = 64 - hash_log;
+        match min_match {
+            0..=4 => ((word as u32 as u64).wrapping_mul(HASH_PRIME) >> shift) as usize,
+            5 => (((word << 24).wrapping_mul(PRIME5BYTES)) >> shift) as usize,
+            6 => (((word << 16).wrapping_mul(PRIME6BYTES)) >> shift) as usize,
+            7 => (((word << 8).wrapping_mul(PRIME7BYTES)) >> shift) as usize,
+            _ => (word.wrapping_mul(PRIME8BYTES) >> shift) as usize,
+        }
+    }
+
     while pos + 8 <= end {
         let word = load_u64(data, pos);
-        let h = finder.hash_mml_word(word);
-        let prev = finder.hash_table[h];
-        finder.hash_table[h] = pos as u32;
+        let h = hash_fast(word, min_match, hash_log);
+        let prev = unsafe { *hash_table.get_unchecked(h) };
+        unsafe { *hash_table.get_unchecked_mut(h) = pos as u32 };
 
         // Check repeat offset 0 at pos + 1 (guarantees lit_len >= 1).
         let rep_pos = pos + 1;
@@ -851,8 +871,8 @@ fn parse_ranges_fast(
             sink.matched(rep_pos, rep0, len);
             let match_end = rep_pos + len;
             if match_end >= 2 && match_end - 2 + 8 <= end && len >= 6 {
-                let h_end = finder.hash_mml_word(load_u64(data, match_end - 2));
-                finder.hash_table[h_end] = (match_end - 2) as u32;
+                let h_end = hash_fast(load_u64(data, match_end - 2), min_match, hash_log);
+                unsafe { *hash_table.get_unchecked_mut(h_end) = (match_end - 2) as u32 };
             }
             pos = match_end;
             lit_start = pos;
@@ -867,8 +887,10 @@ fn parse_ranges_fast(
         {
             let mut m_pos = pos;
             let mut m_cand = cand;
-            // Extend backward up to lit_start (recovers bytes jumped over when step > 1).
-            while m_pos > lit_start && m_cand > 0 && data[m_pos - 1] == data[m_cand - 1] {
+            while m_pos > lit_start
+                && m_cand > 0
+                && unsafe { *data.get_unchecked(m_pos - 1) == *data.get_unchecked(m_cand - 1) }
+            {
                 m_pos -= 1;
                 m_cand -= 1;
             }
@@ -882,16 +904,15 @@ fn parse_ranges_fast(
             rep0 = offset;
 
             let match_end = m_pos + len;
-            // Light boundary hash seeding (matches reference zstd fast strategy).
             if m_pos + 2 + 8 <= end && len >= 4 {
                 let p1 = m_pos + 2;
-                let h1 = finder.hash_mml_word(load_u64(data, p1));
-                finder.hash_table[h1] = p1 as u32;
+                let h1 = hash_fast(load_u64(data, p1), min_match, hash_log);
+                unsafe { *hash_table.get_unchecked_mut(h1) = p1 as u32 };
             }
             if match_end >= 2 && match_end - 2 > m_pos + 2 && match_end - 2 + 8 <= end {
                 let p2 = match_end - 2;
-                let h2 = finder.hash_mml_word(load_u64(data, p2));
-                finder.hash_table[h2] = p2 as u32;
+                let h2 = hash_fast(load_u64(data, p2), min_match, hash_log);
+                unsafe { *hash_table.get_unchecked_mut(h2) = p2 as u32 };
             }
             pos = match_end;
             lit_start = pos;
@@ -908,12 +929,6 @@ fn parse_ranges_fast(
 }
 
 /// Double-fast LZ77: 8-byte long hash + `min_match`-byte short hash + `pos+1` long lookahead.
-///
-/// Mirrors reference zstd's `ZSTD_compressBlock_doubleFast_generic`:
-/// - `chain` holds the 8-byte long hash table; `hash_table` holds the 5-byte short hash table.
-/// - Checks `rep0` at `pos + 1`, then long table at `pos`, then short table at `pos` with
-///   a one-position long-table lookahead at `pos + 1`.
-/// - Extends matches backward up to `lit_start` and seeds match boundaries lightly.
 fn parse_ranges_dfast(
     full_data: &[u8],
     start: usize,
@@ -924,18 +939,43 @@ fn parse_ranges_dfast(
     let data = &full_data[..end];
     let window_size = finder.window_size;
     let max_match = finder.cfg.max_match;
+    let hash_log = finder.cfg.hash_log;
+    let chain_log = finder.cfg.chain_log;
+    let min_match = finder.cfg.min_match;
     let mut pos = start;
     let mut lit_start = start;
     let mut rep0 = 1usize;
 
+    let hash_table = finder.hash_table.as_mut_slice();
+    let long_table = finder.chain.as_mut_slice();
+    debug_assert_eq!(hash_table.len(), 1usize << hash_log);
+    debug_assert_eq!(long_table.len(), 1usize << chain_log);
+
+    #[inline(always)]
+    fn hash_short(word: u64, min_match: usize, hash_log: usize) -> usize {
+        let shift = 64 - hash_log;
+        if min_match == 5 {
+            (((word << 24).wrapping_mul(PRIME5BYTES)) >> shift) as usize
+        } else {
+            ((word as u32 as u64).wrapping_mul(HASH_PRIME) >> shift) as usize
+        }
+    }
+
+    #[inline(always)]
+    fn hash_long(word: u64, chain_log: usize) -> usize {
+        (word.wrapping_mul(PRIME8BYTES) >> (64 - chain_log)) as usize
+    }
+
     while pos + 9 <= end {
         let word = load_u64(data, pos);
-        let h_long = finder.hash8_value(word);
-        let h_short = finder.hash_mml_word(word);
-        let prev_long = finder.chain[h_long];
-        let prev_short = finder.hash_table[h_short];
-        finder.chain[h_long] = pos as u32;
-        finder.hash_table[h_short] = pos as u32;
+        let h_long = hash_long(word, chain_log);
+        let h_short = hash_short(word, min_match, hash_log);
+        let prev_long = unsafe { *long_table.get_unchecked(h_long) };
+        let prev_short = unsafe { *hash_table.get_unchecked(h_short) };
+        unsafe {
+            *long_table.get_unchecked_mut(h_long) = pos as u32;
+            *hash_table.get_unchecked_mut(h_short) = pos as u32;
+        }
 
         // 1. Check repeat offset 0 at pos + 1.
         let rep_pos = pos + 1;
@@ -949,7 +989,12 @@ fn parse_ranges_dfast(
             sink.matched(rep_pos, rep0, len);
             let match_end = rep_pos + len;
             if match_end >= 2 && match_end - 2 + 8 <= end {
-                finder.insert_dfast_position(data, match_end - 2);
+                let p = match_end - 2;
+                let w = load_u64(data, p);
+                unsafe {
+                    *hash_table.get_unchecked_mut(hash_short(w, min_match, hash_log)) = p as u32;
+                    *long_table.get_unchecked_mut(hash_long(w, chain_log)) = p as u32;
+                }
             }
             pos = match_end;
             lit_start = pos;
@@ -973,12 +1018,11 @@ fn parse_ranges_dfast(
                 && pos - cand_short <= window_size
                 && load_u32(data, cand_short) == word as u32
             {
-                // One-position long-table lookahead at pos + 1 (reference zstd DFast).
                 let pos1 = pos + 1;
                 let word1 = load_u64(data, pos1);
-                let h_long1 = finder.hash8_value(word1);
-                let prev_long1 = finder.chain[h_long1];
-                finder.chain[h_long1] = pos1 as u32;
+                let h_long1 = hash_long(word1, chain_log);
+                let prev_long1 = unsafe { *long_table.get_unchecked(h_long1) };
+                unsafe { *long_table.get_unchecked_mut(h_long1) = pos1 as u32 };
                 let cand_long1 = prev_long1 as usize;
                 if prev_long1 != u32::MAX
                     && cand_long1 < pos1
@@ -993,7 +1037,10 @@ fn parse_ranges_dfast(
         }
 
         if let Some((mut m_pos, mut m_cand)) = chosen {
-            while m_pos > lit_start && m_cand > 0 && data[m_pos - 1] == data[m_cand - 1] {
+            while m_pos > lit_start
+                && m_cand > 0
+                && unsafe { *data.get_unchecked(m_pos - 1) == *data.get_unchecked(m_cand - 1) }
+            {
                 m_pos -= 1;
                 m_cand -= 1;
             }
@@ -1007,12 +1054,21 @@ fn parse_ranges_dfast(
             rep0 = offset;
 
             let match_end = m_pos + len;
-            // Seed boundaries into both hash tables (fast, matches zstd DFast).
             if m_pos + 2 < match_end && m_pos + 2 + 8 <= end {
-                finder.insert_dfast_position(data, m_pos + 2);
+                let p = m_pos + 2;
+                let w = load_u64(data, p);
+                unsafe {
+                    *hash_table.get_unchecked_mut(hash_short(w, min_match, hash_log)) = p as u32;
+                    *long_table.get_unchecked_mut(hash_long(w, chain_log)) = p as u32;
+                }
             }
             if match_end >= 2 && match_end - 2 > m_pos + 2 && match_end - 2 + 8 <= end {
-                finder.insert_dfast_position(data, match_end - 2);
+                let p = match_end - 2;
+                let w = load_u64(data, p);
+                unsafe {
+                    *hash_table.get_unchecked_mut(hash_short(w, min_match, hash_log)) = p as u32;
+                    *long_table.get_unchecked_mut(hash_long(w, chain_log)) = p as u32;
+                }
             }
             pos = match_end;
             lit_start = pos;

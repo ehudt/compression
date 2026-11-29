@@ -439,47 +439,131 @@ impl HuffmanTable {
 
     /// Encode `data` as a single RFC 8878 backward Huffman bitstream.
     pub fn encode(&self, data: &[u8]) -> Result<Vec<u8>> {
-        let mut writer = BitWriter::with_capacity(data.len());
+        let mut out = Vec::with_capacity(data.len() + 16);
+        self.encode_stream_into(data, &mut out)?;
+        Ok(out)
+    }
+
+    /// Encode `data` as a single RFC 8878 backward Huffman bitstream, appending directly to `out`.
+    ///
+    /// Uses 4-symbol unrolled branchless `u64` flushing with zero intermediate allocations.
+    pub fn encode_stream_into(&self, data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        // Worst case: 11 bits/symbol + sentinel + 8-byte unaligned flush slop.
+        out.reserve(data.len() * 2 + 16);
+        let start_len = out.len();
+        let dst = unsafe { out.as_mut_ptr().add(start_len) };
         let lengths = &self.lengths;
         let codes = &self.codes;
-        for &sym in data.iter().rev() {
-            let len = lengths[sym as usize];
-            if len == 0 {
+
+        let mut pending: u64 = 0;
+        let mut pending_bits: u32 = 0;
+        let mut written = 0usize;
+        let mut i = data.len();
+
+        while i >= 4 {
+            let s0 = unsafe { *data.get_unchecked(i - 1) } as usize;
+            let s1 = unsafe { *data.get_unchecked(i - 2) } as usize;
+            let s2 = unsafe { *data.get_unchecked(i - 3) } as usize;
+            let s3 = unsafe { *data.get_unchecked(i - 4) } as usize;
+            i -= 4;
+
+            let l0 = lengths[s0];
+            let l1 = lengths[s1];
+            let l2 = lengths[s2];
+            let l3 = lengths[s3];
+            if (l0 == 0) | (l1 == 0) | (l2 == 0) | (l3 == 0) {
                 return Err(ZstdError::HuffmanError("symbol not in table"));
             }
-            writer.write_bits(codes[sym as usize] as u64, len as u32);
+
+            // pending_bits <= 7 before loop; 7 + 4*11 = 51 <= 64 bits.
+            pending |= (codes[s0] as u64) << pending_bits;
+            pending_bits += l0 as u32;
+            pending |= (codes[s1] as u64) << pending_bits;
+            pending_bits += l1 as u32;
+            pending |= (codes[s2] as u64) << pending_bits;
+            pending_bits += l2 as u32;
+            pending |= (codes[s3] as u64) << pending_bits;
+            pending_bits += l3 as u32;
+
+            let n_bytes = (pending_bits >> 3) as usize;
+            unsafe {
+                dst.add(written)
+                    .cast::<u64>()
+                    .write_unaligned(pending.to_le());
+            }
+            written += n_bytes;
+            pending >>= (n_bytes << 3) as u32;
+            pending_bits &= 7;
         }
-        Ok(writer.finish())
+
+        while i > 0 {
+            i -= 1;
+            let s = unsafe { *data.get_unchecked(i) } as usize;
+            let l = lengths[s];
+            if l == 0 {
+                return Err(ZstdError::HuffmanError("symbol not in table"));
+            }
+            pending |= (codes[s] as u64) << pending_bits;
+            pending_bits += l as u32;
+        }
+
+        // Write sentinel '1' bit and flush remaining bytes (pending_bits <= 7 + 33 + 1 = 41 <= 64).
+        pending |= 1u64 << pending_bits;
+        pending_bits += 1;
+        let rem_bytes = pending_bits.div_ceil(8) as usize;
+        unsafe {
+            dst.add(written)
+                .cast::<u64>()
+                .write_unaligned(pending.to_le());
+            out.set_len(start_len + written + rem_bytes);
+        }
+        Ok(())
     }
 
     /// Encode `data` as 4 RFC 8878 interleaved backward Huffman streams with a 6-byte jump table.
     pub fn encode_four_streams(&self, data: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(data.len() + 32);
+        self.encode_four_streams_into(data, &mut out)?;
+        Ok(out)
+    }
+
+    /// Encode `data` as 4 RFC 8878 interleaved backward Huffman streams directly into `out`.
+    pub fn encode_four_streams_into(&self, data: &[u8], out: &mut Vec<u8>) -> Result<()> {
         let per = data.len().div_ceil(4);
         let s1_end = per.min(data.len());
         let s2_end = (2 * per).min(data.len());
         let s3_end = (3 * per).min(data.len());
 
-        let c1 = self.encode(&data[..s1_end])?;
-        let c2 = self.encode(&data[s1_end..s2_end])?;
-        let c3 = self.encode(&data[s2_end..s3_end])?;
-        let c4 = self.encode(&data[s3_end..])?;
+        let base = out.len();
+        out.reserve(data.len() * 2 + 64);
+        out.extend_from_slice(&[0u8; 6]); // placeholder jump table
 
-        if c1.len() > u16::MAX as usize
-            || c2.len() > u16::MAX as usize
-            || c3.len() > u16::MAX as usize
+        let p1 = out.len();
+        self.encode_stream_into(&data[..s1_end], out)?;
+        let c1_len = out.len() - p1;
+
+        let p2 = out.len();
+        self.encode_stream_into(&data[s1_end..s2_end], out)?;
+        let c2_len = out.len() - p2;
+
+        let p3 = out.len();
+        self.encode_stream_into(&data[s2_end..s3_end], out)?;
+        let c3_len = out.len() - p3;
+
+        self.encode_stream_into(&data[s3_end..], out)?;
+
+        if c1_len > u16::MAX as usize
+            || c2_len > u16::MAX as usize
+            || c3_len > u16::MAX as usize
         {
+            out.truncate(base);
             return Err(ZstdError::HuffmanError("Huffman sub-stream exceeds 64 KiB"));
         }
 
-        let mut out = Vec::with_capacity(6 + c1.len() + c2.len() + c3.len() + c4.len());
-        out.extend_from_slice(&(c1.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(c2.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(c3.len() as u16).to_le_bytes());
-        out.extend_from_slice(&c1);
-        out.extend_from_slice(&c2);
-        out.extend_from_slice(&c3);
-        out.extend_from_slice(&c4);
-        Ok(out)
+        out[base..base + 2].copy_from_slice(&(c1_len as u16).to_le_bytes());
+        out[base + 2..base + 4].copy_from_slice(&(c2_len as u16).to_le_bytes());
+        out[base + 4..base + 6].copy_from_slice(&(c3_len as u16).to_le_bytes());
+        Ok(())
     }
 
     /// Decode a single backward Huffman bitstream into `max_symbols` symbols.
