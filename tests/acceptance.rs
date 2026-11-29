@@ -308,3 +308,45 @@ fn zstd_to_ours_all_byte_values() {
     let data: Vec<u8> = (0u8..=255).collect::<Vec<_>>().repeat(64);
     check_system_compress_our_decompress(&data, 3);
 }
+
+/// Multi-block skewed 256-symbol data: forces 4-stream Huffman, two-state FSE Huffman
+/// weights, treeless repeat Huffman blocks, and custom/repeat FSE sequence tables.
+fn skewed_multiblock_256(n: usize) -> Vec<u8> {
+    let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        if i % 97 == 0 {
+            out.push((i / 97) as u8);
+        } else {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let r = (state >> 48) as u16;
+            let b = if r < 30000 {
+                b'a' + (r % 8) as u8
+            } else if r < 55000 {
+                b'a' + (r % 26) as u8
+            } else {
+                (r & 0xFF) as u8
+            };
+            out.push(b);
+        }
+    }
+    out
+}
+
+#[test]
+fn ours_to_zstd_skewed_multiblock_256_huffman_and_fse() {
+    let data = skewed_multiblock_256(280_000);
+    for level in [1, 3, 6, 9] {
+        check_our_compress_system_decompress(&data, level);
+    }
+}
+
+#[test]
+fn zstd_to_ours_skewed_multiblock_256_huffman_and_fse() {
+    let data = skewed_multiblock_256(280_000);
+    for level in [1, 3, 9, 15] {
+        check_system_compress_our_decompress(&data, level);
+    }
+}

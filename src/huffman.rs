@@ -1,77 +1,320 @@
-//! Huffman coding for zstd literal compression.
+//! RFC 8878-compliant Huffman coding for zstd literal compression.
 //!
-//! zstd uses a weight-based Huffman representation. Each symbol is assigned
-//! a "weight" w where the code length is `max_bits - w + 1` (weight 0 means
-//! the symbol is absent).
-//!
-//! # References
-//! - <https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md#huffman-tree-description>
+//! zstd uses a weight-based canonical Huffman representation:
+//! - Weight `w == 0` means the symbol is absent.
+//! - For `w > 0`, code length is `max_bits + 1 - w` (`max_bits <= 11`).
+//! - Canonical codes start at `0` for the **longest** codes (weight 1) and grow upward
+//!   toward weight `max_bits` (RFC 8878 §4.2.1.3).
+//! - Both direct (4-bit high-nibble-first) and FSE-compressed (two-state interleaved)
+//!   weight headers omit the final active symbol's weight, which is implied by
+//!   tree completeness (`sum(2^(w-1)) == 2^max_bits`).
+//! - Huffman literal bitstreams are backward bitstreams (identical to FSE: LSB-first
+//!   written in reverse with a trailing `'1'` sentinel bit, read MSB-first).
 
 use crate::error::{Result, ZstdError};
+use crate::fse::{
+    BitReader, BitWriter, FseCTable, build_decode_table, normalize_counts, optimal_table_log,
+    read_distribution_table, write_distribution_table,
+};
 
-/// Maximum number of symbols in a Huffman tree (all byte values + 1).
+/// Maximum number of symbols in a Huffman tree (all 256 byte values).
 pub const MAX_SYMBOLS: usize = 256;
-/// Maximum Huffman code length allowed by zstd.
+/// Maximum Huffman code length allowed by zstd (RFC 8878 §4.2.1).
 pub const MAX_CODE_LEN: u8 = 11;
+/// Maximum FSE accuracy log allowed for Huffman weight compression (RFC 8878 §4.2.1.1).
+const MAX_WEIGHT_FSE_LOG: u8 = 6;
 
-/// A Huffman tree, represented as a table of (code_length, code) pairs.
+/// A canonical zstd Huffman encoding table.
 #[derive(Debug, Clone)]
 pub struct HuffmanTable {
     /// Code length for each symbol (0 = absent).
     pub lengths: [u8; MAX_SYMBOLS],
-    /// Canonical code for each symbol.
+    /// Canonical zstd prefix code for each symbol.
     pub codes: [u16; MAX_SYMBOLS],
-    /// Maximum code length used.
+    /// Maximum code length used (`1..=11`).
     pub max_bits: u8,
 }
 
+/// Fast flat lookup table for Huffman decoding (`2^max_bits` entries).
+///
+/// Built once per Huffman header and reused across all 4 streams and treeless blocks.
+#[derive(Debug, Clone)]
+pub struct HuffmanDecodeTable {
+    pub max_bits: u8,
+    /// Flat lookup indexed by top `max_bits` bits: `(symbol, code_length)`.
+    pub entries: Vec<(u8, u8)>,
+}
+
+impl HuffmanDecodeTable {
+    /// Build a flat decode table from a `HuffmanTable`.
+    pub fn from_huffman_table(table: &HuffmanTable) -> Self {
+        let max_bits = table.max_bits;
+        let table_size = 1usize << max_bits;
+        let mut entries = vec![(0u8, 0u8); table_size];
+        for sym in 0..MAX_SYMBOLS {
+            let len = table.lengths[sym];
+            if len == 0 {
+                continue;
+            }
+            let shift = max_bits - len;
+            let base = (table.codes[sym] as usize) << shift;
+            let fill = 1usize << shift;
+            for i in 0..fill {
+                entries[base | i] = (sym as u8, len);
+            }
+        }
+        Self { max_bits, entries }
+    }
+
+    /// Decode a single backward Huffman bitstream of exact `expected_count` symbols directly into `out`.
+    pub fn decode_stream_into(
+        &self,
+        stream: &[u8],
+        expected_count: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if expected_count == 0 {
+            return Ok(());
+        }
+        if stream.is_empty() {
+            return Err(ZstdError::UnexpectedEof);
+        }
+
+        let max_bits = self.max_bits as u32;
+        let entries = self.entries.as_slice();
+        let mut reader = BitReader::new(stream);
+        reader.reload();
+
+        out.reserve(expected_count);
+        let start_len = out.len();
+        let mut written = 0usize;
+
+        // Fast 4-symbol unrolled loop: 4 * 11 = 44 bits <= 57 bits guaranteed after reload().
+        while written + 4 <= expected_count && reader.bits_left() >= 4 * max_bits {
+            let (s0, l0) = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
+            reader.skip_bits(l0 as u32);
+            let (s1, l1) = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
+            reader.skip_bits(l1 as u32);
+            let (s2, l2) = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
+            reader.skip_bits(l2 as u32);
+            let (s3, l3) = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
+            reader.skip_bits(l3 as u32);
+            reader.reload();
+
+            if (l0 == 0) | (l1 == 0) | (l2 == 0) | (l3 == 0) {
+                return Err(ZstdError::HuffmanError("invalid Huffman code during decode"));
+            }
+
+            unsafe {
+                let dst = out.as_mut_ptr().add(start_len + written);
+                *dst = s0;
+                *dst.add(1) = s1;
+                *dst.add(2) = s2;
+                *dst.add(3) = s3;
+            }
+            written += 4;
+        }
+
+        // Tail loop for remaining symbols
+        while written < expected_count {
+            reader.reload();
+            if reader.is_empty() {
+                return Err(ZstdError::HuffmanError("unexpected end of Huffman bitstream"));
+            }
+            let (sym, len) = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
+            if len == 0 {
+                return Err(ZstdError::HuffmanError("invalid Huffman code during decode"));
+            }
+            if reader.bits_left() < len as u32 {
+                return Err(ZstdError::HuffmanError("Huffman bitstream overrun"));
+            }
+            reader.skip_bits(len as u32);
+            unsafe {
+                *out.as_mut_ptr().add(start_len + written) = sym;
+            }
+            written += 1;
+        }
+
+        unsafe {
+            out.set_len(start_len + written);
+        }
+        Ok(())
+    }
+
+    /// Decode 4 independent backward Huffman streams interleaved in parallel (ILP),
+    /// writing all `total_regen` bytes directly into `out`.
+    pub fn decode_four_streams_into(
+        &self,
+        s1: &[u8],
+        s2: &[u8],
+        s3: &[u8],
+        s4: &[u8],
+        total_regen: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if total_regen == 0 {
+            return Ok(());
+        }
+        let per = total_regen.div_ceil(4);
+        let c1 = per.min(total_regen);
+        let c2 = per.min(total_regen.saturating_sub(c1));
+        let c3 = per.min(total_regen.saturating_sub(c1 + c2));
+        let c4 = total_regen.saturating_sub(c1 + c2 + c3);
+
+        // If any stream is very short, fall back to sequential per-stream decode
+        if c4 < 8 || s1.is_empty() || s2.is_empty() || s3.is_empty() || s4.is_empty() {
+            self.decode_stream_into(s1, c1, out)?;
+            self.decode_stream_into(s2, c2, out)?;
+            self.decode_stream_into(s3, c3, out)?;
+            self.decode_stream_into(s4, c4, out)?;
+            return Ok(());
+        }
+
+        let max_bits = self.max_bits as u32;
+        let entries = self.entries.as_slice();
+
+        let mut r1 = BitReader::new(s1);
+        let mut r2 = BitReader::new(s2);
+        let mut r3 = BitReader::new(s3);
+        let mut r4 = BitReader::new(s4);
+        r1.reload();
+        r2.reload();
+        r3.reload();
+        r4.reload();
+
+        out.reserve(total_regen);
+        let base = out.len();
+        let out_ptr = out.as_mut_ptr();
+        let o1 = base;
+        let o2 = base + c1;
+        let o3 = base + c1 + c2;
+        let o4 = base + c1 + c2 + c3;
+
+        let mut i = 0usize;
+        let min_bits = 4 * max_bits;
+        // Interleave 4 symbols x 4 streams = 16 literals per outer iteration.
+        while i + 4 <= c4
+            && r1.bits_left() >= min_bits
+            && r2.bits_left() >= min_bits
+            && r3.bits_left() >= min_bits
+            && r4.bits_left() >= min_bits
+        {
+            let mut bad = 0u8;
+            macro_rules! step {
+                ($r:expr, $off:expr, $k:expr) => {{
+                    let (sym, len) = unsafe { *entries.get_unchecked($r.peek_bits(max_bits)) };
+                    $r.skip_bits(len as u32);
+                    bad |= u8::from(len == 0);
+                    unsafe {
+                        *out_ptr.add($off + i + $k) = sym;
+                    }
+                }};
+            }
+
+            step!(r1, o1, 0);
+            step!(r2, o2, 0);
+            step!(r3, o3, 0);
+            step!(r4, o4, 0);
+
+            step!(r1, o1, 1);
+            step!(r2, o2, 1);
+            step!(r3, o3, 1);
+            step!(r4, o4, 1);
+
+            step!(r1, o1, 2);
+            step!(r2, o2, 2);
+            step!(r3, o3, 2);
+            step!(r4, o4, 2);
+
+            step!(r1, o1, 3);
+            step!(r2, o2, 3);
+            step!(r3, o3, 3);
+            step!(r4, o4, 3);
+
+            r1.reload();
+            r2.reload();
+            r3.reload();
+            r4.reload();
+
+            if bad != 0 {
+                return Err(ZstdError::HuffmanError("invalid Huffman code during 4-stream decode"));
+            }
+            i += 4;
+        }
+
+        // Finish remaining tail of each of the 4 streams
+        let finish_tail = |reader: &mut BitReader, start_idx: usize, count: usize, dst_off: usize| -> Result<()> {
+            let mut k = start_idx;
+            while k < count {
+                reader.reload();
+                if reader.is_empty() {
+                    return Err(ZstdError::HuffmanError("unexpected end of Huffman bitstream"));
+                }
+                let (sym, len) = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
+                if len == 0 {
+                    return Err(ZstdError::HuffmanError("invalid Huffman code during decode"));
+                }
+                if reader.bits_left() < len as u32 {
+                    return Err(ZstdError::HuffmanError("Huffman bitstream overrun"));
+                }
+                reader.skip_bits(len as u32);
+                unsafe {
+                    *out_ptr.add(dst_off + k) = sym;
+                }
+                k += 1;
+            }
+            Ok(())
+        };
+
+        finish_tail(&mut r1, i, c1, o1)?;
+        finish_tail(&mut r2, i, c2, o2)?;
+        finish_tail(&mut r3, i, c3, o3)?;
+        finish_tail(&mut r4, i, c4, o4)?;
+
+        unsafe {
+            out.set_len(base + total_regen);
+        }
+        Ok(())
+    }
+}
+
 impl HuffmanTable {
-    /// Build a Huffman table from symbol weights.
-    ///
-    /// `weights[i]` is the weight assigned to symbol `i`.  A weight of 0
-    /// means the symbol is unused.  The last symbol's weight is implied if it
-    /// is omitted from the stream.
+    /// Build a Huffman table from **complete** symbol weights (all symbols present,
+    /// `sum(2^(w-1)) == 2^max_bits`).
     pub fn from_weights(weights: &[u8]) -> Result<Self> {
         if weights.len() > MAX_SYMBOLS {
             return Err(ZstdError::HuffmanError("too many symbols"));
         }
 
-        // Compute max_bits from the sum of weights.
-        // For a complete Huffman tree: sum_weight = sum_i(2^(w_i - 1)) = 2^max_bits.
-        // This is correct when ALL symbol weights are stored (including the last symbol
-        // whose weight is normally implicit in the zstd stream format).
-        let sum_weight: u32 = weights
-            .iter()
-            .map(|&w| if w > 0 { 1u32 << (w as u32 - 1) } else { 0 })
-            .sum();
+        let mut sum_weight: u32 = 0;
+        let mut max_w: u8 = 0;
+        for &w in weights {
+            if w > MAX_CODE_LEN {
+                return Err(ZstdError::HuffmanError("weight exceeds max_bits"));
+            }
+            if w > 0 {
+                sum_weight += 1u32 << (w as u32 - 1);
+                if w > max_w {
+                    max_w = w;
+                }
+            }
+        }
         if sum_weight == 0 {
             return Err(ZstdError::HuffmanError("all weights are zero"));
         }
-        // Round up to the next power of two in case of minor rounding from build_lengths.
         let max_bits = sum_weight.next_power_of_two().ilog2() as u8;
-        if max_bits == 0 || max_bits > MAX_CODE_LEN {
+        if max_bits == 0 || max_bits > MAX_CODE_LEN || max_w > max_bits {
             return Err(ZstdError::HuffmanError("max_bits out of range"));
         }
 
-        // Compute lengths from weights: length = max_bits - weight + 1 (weight 0 → absent).
         let mut lengths = [0u8; MAX_SYMBOLS];
         for (i, &w) in weights.iter().enumerate() {
-            if w == 0 {
-                lengths[i] = 0;
-            } else if w > max_bits {
-                return Err(ZstdError::HuffmanError("weight exceeds max_bits"));
-            } else {
-                let len = max_bits - w + 1;
-                if len > MAX_CODE_LEN {
-                    return Err(ZstdError::HuffmanError("code length exceeds max"));
-                }
-                lengths[i] = len;
+            if w > 0 {
+                lengths[i] = max_bits + 1 - w;
             }
         }
 
-        // Assign canonical codes.
-        let codes = canonical_codes(&lengths, max_bits)?;
-
+        let codes = canonical_codes_zstd(&lengths, max_bits)?;
         Ok(Self {
             lengths,
             codes,
@@ -79,18 +322,64 @@ impl HuffmanTable {
         })
     }
 
-    /// Build a Huffman table from symbol frequencies using a greedy algorithm.
+    /// Build a Huffman table from serialized weights where the final symbol's weight
+    /// is **omitted** and implied by tree completeness (RFC 8878 §4.2.1).
+    pub fn from_serialized_weights(serialized_weights: &[u8]) -> Result<Self> {
+        if serialized_weights.is_empty() || serialized_weights.len() >= MAX_SYMBOLS {
+            return Err(ZstdError::HuffmanError("invalid serialized weight count"));
+        }
+
+        let mut sum_weight: u32 = 0;
+        for &w in serialized_weights {
+            if w > MAX_CODE_LEN {
+                return Err(ZstdError::HuffmanError("weight exceeds max code length"));
+            }
+            if w > 0 {
+                sum_weight += 1u32 << (w as u32 - 1);
+            }
+        }
+        if sum_weight == 0 {
+            return Err(ZstdError::HuffmanError("all serialized weights are zero"));
+        }
+
+        let max_bits = (sum_weight.ilog2() as u8) + 1;
+        if max_bits > MAX_CODE_LEN {
+            return Err(ZstdError::HuffmanError("implied max_bits out of range"));
+        }
+
+        let total_weight = 1u32 << max_bits;
+        let leftover = total_weight - sum_weight;
+        if !leftover.is_power_of_two() {
+            return Err(ZstdError::HuffmanError("invalid implied Huffman weight"));
+        }
+        let last_weight = (leftover.ilog2() as u8) + 1;
+
+        let mut lengths = [0u8; MAX_SYMBOLS];
+        for (i, &w) in serialized_weights.iter().enumerate() {
+            if w > 0 {
+                lengths[i] = max_bits + 1 - w;
+            }
+        }
+        lengths[serialized_weights.len()] = max_bits + 1 - last_weight;
+
+        let codes = canonical_codes_zstd(&lengths, max_bits)?;
+        Ok(Self {
+            lengths,
+            codes,
+            max_bits,
+        })
+    }
+
+    /// Build a length-limited (<= 11 bits) complete Huffman table from symbol frequencies.
     pub fn from_frequencies(freqs: &[u32]) -> Result<Self> {
         let n = freqs.len().min(MAX_SYMBOLS);
         if freqs.iter().take(n).all(|&f| f == 0) {
             return Err(ZstdError::HuffmanError("all frequencies are zero"));
         }
 
-        // Use a simple package-merge / length-limited Huffman approach.
-        // For simplicity, we use a basic heap-based Huffman capped at MAX_CODE_LEN.
         let lengths = build_lengths(freqs, MAX_CODE_LEN)?;
         let max_bits = lengths.iter().copied().max().unwrap_or(1).max(1);
-        let codes = canonical_codes(&lengths, max_bits)?;
+        let codes = canonical_codes_zstd(&lengths, max_bits)?;
 
         Ok(Self {
             lengths,
@@ -99,105 +388,90 @@ impl HuffmanTable {
         })
     }
 
-    /// Encode `data` using this Huffman table, writing bits LSB-first.
-    /// Returns the encoded bytes.
-    pub fn encode(&self, data: &[u8]) -> Result<Vec<u8>> {
-        // Write bits MSB-first (zstd Huffman is MSB-first within each byte).
-        let mut out: Vec<u8> = Vec::new();
-        let mut pending: u64 = 0u64;
-        let mut pending_bits: u32 = 0;
+    /// Return true if every symbol with `freqs[s] > 0` has a code in this table.
+    pub fn covers(&self, freqs: &[u32; MAX_SYMBOLS]) -> bool {
+        for s in 0..MAX_SYMBOLS {
+            if freqs[s] > 0 && self.lengths[s] == 0 {
+                return false;
+            }
+        }
+        true
+    }
 
-        for &sym in data {
-            let len = self.lengths[sym as usize];
+    /// Compute exact encoded bit count (excluding sentinel padding and headers) for `freqs`.
+    pub fn estimate_bits(&self, freqs: &[u32; MAX_SYMBOLS]) -> usize {
+        let mut bits = 0usize;
+        for s in 0..MAX_SYMBOLS {
+            let f = freqs[s] as usize;
+            if f > 0 {
+                bits += f * self.lengths[s] as usize;
+            }
+        }
+        bits
+    }
+
+    /// Encode `data` as a single RFC 8878 backward Huffman bitstream.
+    pub fn encode(&self, data: &[u8]) -> Result<Vec<u8>> {
+        let mut writer = BitWriter::with_capacity(data.len());
+        let lengths = &self.lengths;
+        let codes = &self.codes;
+        for &sym in data.iter().rev() {
+            let len = lengths[sym as usize];
             if len == 0 {
                 return Err(ZstdError::HuffmanError("symbol not in table"));
             }
-            let code = self.codes[sym as usize] as u64;
-            // Pack MSB-first: shift existing bits left, OR new code in the upper positions.
-            pending = (pending << len) | code;
-            pending_bits += len as u32;
-            while pending_bits >= 8 {
-                pending_bits -= 8;
-                out.push((pending >> pending_bits) as u8);
-                pending &= (1u64 << pending_bits) - 1;
-            }
+            writer.write_bits(codes[sym as usize] as u64, len as u32);
+        }
+        Ok(writer.finish())
+    }
+
+    /// Encode `data` as 4 RFC 8878 interleaved backward Huffman streams with a 6-byte jump table.
+    pub fn encode_four_streams(&self, data: &[u8]) -> Result<Vec<u8>> {
+        let per = data.len().div_ceil(4);
+        let s1_end = per.min(data.len());
+        let s2_end = (2 * per).min(data.len());
+        let s3_end = (3 * per).min(data.len());
+
+        let c1 = self.encode(&data[..s1_end])?;
+        let c2 = self.encode(&data[s1_end..s2_end])?;
+        let c3 = self.encode(&data[s2_end..s3_end])?;
+        let c4 = self.encode(&data[s3_end..])?;
+
+        if c1.len() > u16::MAX as usize
+            || c2.len() > u16::MAX as usize
+            || c3.len() > u16::MAX as usize
+        {
+            return Err(ZstdError::HuffmanError("Huffman sub-stream exceeds 64 KiB"));
         }
 
-        // Flush remaining bits (pad with zeros at LSB).
-        if pending_bits > 0 {
-            out.push((pending << (8 - pending_bits)) as u8);
-        }
-
+        let mut out = Vec::with_capacity(6 + c1.len() + c2.len() + c3.len() + c4.len());
+        out.extend_from_slice(&(c1.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(c2.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(c3.len() as u16).to_le_bytes());
+        out.extend_from_slice(&c1);
+        out.extend_from_slice(&c2);
+        out.extend_from_slice(&c3);
+        out.extend_from_slice(&c4);
         Ok(out)
     }
 
-    /// Decode `bit_count` bits from `data` into at most `max_symbols` symbols.
-    pub fn decode(&self, data: &[u8], bit_count: usize, max_symbols: usize) -> Result<Vec<u8>> {
-        // Build a fast lookup table: for each possible `max_bits`-bit prefix, store (symbol, length).
-        let table_size = 1usize << self.max_bits;
-        let mut decode_table: Vec<(u8, u8)> = vec![(0, 0); table_size];
-        for sym in 0..MAX_SYMBOLS {
-            let len = self.lengths[sym];
-            if len == 0 {
-                continue;
-            }
-            let code = self.codes[sym] as usize;
-            // Fill all entries with this prefix
-            let fill_count = 1 << (self.max_bits - len);
-            for i in 0..fill_count {
-                let idx = (code << (self.max_bits - len)) | i;
-                decode_table[idx] = (sym as u8, len);
-            }
-        }
-
+    /// Decode a single backward Huffman bitstream into `max_symbols` symbols.
+    pub fn decode(&self, data: &[u8], _bit_count: usize, max_symbols: usize) -> Result<Vec<u8>> {
+        let dt = HuffmanDecodeTable::from_huffman_table(self);
         let mut out = Vec::with_capacity(max_symbols);
-        let mut buf: u64 = 0;
-        let mut buf_bits: u32 = 0;
-        let mut byte_iter = data.iter();
-        let mut total_bits_consumed = 0usize;
-
-        while total_bits_consumed < bit_count && out.len() < max_symbols {
-            // Refill buffer (MSB-first)
-            while buf_bits < self.max_bits as u32 {
-                if let Some(&b) = byte_iter.next() {
-                    buf = (buf << 8) | b as u64;
-                    buf_bits += 8;
-                } else {
-                    break;
-                }
-            }
-
-            if buf_bits < self.max_bits as u32 {
-                // Pad with zeros for final partial byte
-                buf <<= self.max_bits as u32 - buf_bits;
-                buf_bits = self.max_bits as u32;
-            }
-
-            // Peek at top max_bits
-            let idx = (buf >> (buf_bits - self.max_bits as u32)) as usize & (table_size - 1);
-            let (sym, len) = decode_table[idx];
-            if len == 0 {
-                return Err(ZstdError::HuffmanError("invalid code during decode"));
-            }
-            buf_bits -= len as u32;
-            buf &= (1u64 << buf_bits) - 1;
-            total_bits_consumed += len as usize;
-            out.push(sym);
-        }
-
+        dt.decode_stream_into(data, max_symbols, &mut out)?;
         Ok(out)
     }
 
-    /// Compute symbol weights from this table's lengths (inverse of `from_weights`).
+    /// Compute full symbol weights (trimmed of trailing zeros; includes last active symbol).
     pub fn to_weights(&self) -> Vec<u8> {
         let mut weights = vec![0u8; MAX_SYMBOLS];
         for sym in 0..MAX_SYMBOLS {
             let len = self.lengths[sym];
             if len > 0 {
-                weights[sym] = self.max_bits - len + 1;
+                weights[sym] = self.max_bits + 1 - len;
             }
         }
-        // Trim trailing zeros
         while weights.last() == Some(&0) {
             weights.pop();
         }
@@ -205,51 +479,46 @@ impl HuffmanTable {
     }
 }
 
-/// Assign canonical Huffman codes given code lengths.
-fn canonical_codes(lengths: &[u8; MAX_SYMBOLS], max_bits: u8) -> Result<[u16; MAX_SYMBOLS]> {
-    // Count symbols per length
-    let mut bl_count = vec![0u32; max_bits as usize + 1];
-    for &l in lengths {
-        if l > 0 {
-            if l > max_bits {
+/// Assign canonical zstd Huffman codes per RFC 8878 §4.2.1.3.
+///
+/// Longest codes (weight 1) start at 0; shorter codes occupy the upper range.
+fn canonical_codes_zstd(lengths: &[u8; MAX_SYMBOLS], max_bits: u8) -> Result<[u16; MAX_SYMBOLS]> {
+    let mut weight_count = [0u32; MAX_CODE_LEN as usize + 2];
+    for &len in lengths {
+        if len > 0 {
+            if len > max_bits {
                 return Err(ZstdError::HuffmanError("length exceeds max_bits"));
             }
-            bl_count[l as usize] += 1;
+            let w = (max_bits + 1 - len) as usize;
+            weight_count[w] += 1;
         }
     }
 
-    // Assign canonical starting codes per length.
-    // next_code[1] = 0; for L >= 2: next_code[L] = (next_code[L-1] + bl_count[L-1]) << 1.
-    // bl_count[0] (absent symbols) must NOT be included — start from length 1.
-    let mut next_code = vec![0u16; max_bits as usize + 2];
-    let mut code = 0u16;
-    // next_code[1] = 0 (hardcoded; absent symbols at length 0 don't affect length-1 codes)
-    for bits in 2..=max_bits as usize {
-        code = (code + bl_count[bits - 1] as u16) << 1;
-        next_code[bits] = code;
+    let mut next_code = [0u32; MAX_CODE_LEN as usize + 2];
+    let mut val = 0u32;
+    for w in 1..=max_bits as usize {
+        next_code[w] = val;
+        val = (val + weight_count[w]) >> 1;
     }
 
-    // Assign codes
     let mut codes = [0u16; MAX_SYMBOLS];
     for sym in 0..MAX_SYMBOLS {
-        let l = lengths[sym] as usize;
-        if l > 0 {
-            codes[sym] = next_code[l];
-            next_code[l] += 1;
+        let len = lengths[sym];
+        if len > 0 {
+            let w = (max_bits + 1 - len) as usize;
+            codes[sym] = next_code[w] as u16;
+            next_code[w] += 1;
         }
     }
 
     Ok(codes)
 }
 
-/// Build code lengths using a simple Huffman algorithm, capped at `max_len`.
+/// Build an exact complete length-limited Huffman code-length array (<= `max_len` bits).
 fn build_lengths(freqs: &[u32], max_len: u8) -> Result<[u8; MAX_SYMBOLS]> {
     let n = freqs.len().min(MAX_SYMBOLS);
     let mut lengths = [0u8; MAX_SYMBOLS];
 
-    // Build Huffman tree via a min-heap.
-    // Node: (frequency, symbol_or_internal, left_child, right_child)
-    // We represent the tree as indices into a flat array.
     let nodes: Vec<(u64, usize)> = freqs[..n]
         .iter()
         .enumerate()
@@ -260,23 +529,19 @@ fn build_lengths(freqs: &[u32], max_len: u8) -> Result<[u8; MAX_SYMBOLS]> {
     if nodes.is_empty() {
         return Err(ZstdError::HuffmanError("no symbols with nonzero frequency"));
     }
-
     if nodes.len() == 1 {
         lengths[nodes[0].1] = 1;
         return Ok(lengths);
     }
 
-    // We build depths via a simple O(n log n) heap approach.
-    // depth_of[symbol_index] will hold the depth.
+    // Build standard Huffman tree via min-heap
     let num_sym = nodes.len();
-    let mut depth = vec![0u8; 2 * num_sym + 1];
     let mut tree: Vec<(u64, i32, i32)> = nodes
         .iter()
         .enumerate()
         .map(|(i, &(f, _))| (f, -(i as i32 + 1), -(i as i32 + 1)))
-        .collect(); // negative = leaf (symbol index)
+        .collect();
 
-    // priority queue: (neg_freq, node_idx)
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
     let mut heap: BinaryHeap<Reverse<(u64, usize)>> = nodes
@@ -286,9 +551,7 @@ fn build_lengths(freqs: &[u32], max_len: u8) -> Result<[u8; MAX_SYMBOLS]> {
         .collect();
 
     let mut next_node = tree.len();
-    // Extend tree to hold internal nodes
     tree.resize(2 * num_sym, (0, 0, 0));
-    depth.resize(2 * num_sym, 0);
 
     let sym_indices: Vec<usize> = nodes.iter().map(|&(_, s)| s).collect();
 
@@ -298,19 +561,22 @@ fn build_lengths(freqs: &[u32], max_len: u8) -> Result<[u8; MAX_SYMBOLS]> {
         let combined = f1 + f2;
         let parent = next_node;
         tree[parent] = (combined, i1 as i32, i2 as i32);
-        depth[parent] = 0;
         next_node += 1;
         heap.push(Reverse((combined, parent)));
     }
 
-    // Compute depths by DFS from root
     let root = next_node - 1;
     let mut stack = vec![(root, 0u8)];
+    let mut any_clamped = false;
     while let Some((node, d)) = stack.pop() {
         if node < num_sym {
-            // leaf
             let sym = sym_indices[node];
-            lengths[sym] = d.min(max_len);
+            if d > max_len {
+                lengths[sym] = max_len;
+                any_clamped = true;
+            } else {
+                lengths[sym] = d;
+            }
         } else {
             let (_, left, right) = tree[node];
             stack.push((left as usize, d + 1));
@@ -318,27 +584,56 @@ fn build_lengths(freqs: &[u32], max_len: u8) -> Result<[u8; MAX_SYMBOLS]> {
         }
     }
 
-    // Enforce max_len by redistributing if needed (simple approach: truncate then fix)
-    // Count bits used: sum(2^-len) should equal 1 for complete tree.
-    // If any lengths exceed max_len, clamp and adjust longer codes to make room.
-    let mut overflow: u32 = 0;
-    for sym in 0..MAX_SYMBOLS {
-        if lengths[sym] > max_len {
-            overflow += (1u32 << (lengths[sym] - max_len)) - 1;
-            lengths[sym] = max_len;
-        }
-    }
-    // Give back overflow by extending shorter codes
-    if overflow > 0 {
-        for sym in (0..MAX_SYMBOLS).rev() {
-            if lengths[sym] == 0 || lengths[sym] >= max_len {
-                continue;
+    if any_clamped {
+        // Restore exact Kraft completeness: sum(2^(max_len - len)) == 2^max_len.
+        // Sort active symbols by frequency ascending (tie-break by length descending) so we
+        // lengthen least-frequent symbols first and shorten most-frequent symbols if needed.
+        let mut active: Vec<(u32, usize)> = nodes.iter().map(|&(f, s)| (f as u32, s)).collect();
+        active.sort_unstable_by_key(|&(f, s)| (f, s));
+
+        let target: u64 = 1u64 << max_len;
+        let mut kraft: u64 = active
+            .iter()
+            .map(|&(_, s)| 1u64 << (max_len - lengths[s]))
+            .sum();
+
+        // While oversubscribed (kraft > target), lengthen the lowest-frequency symbol with len < max_len.
+        while kraft > target {
+            let mut changed = false;
+            for &(_, s) in &active {
+                if lengths[s] < max_len {
+                    let delta = 1u64 << (max_len - lengths[s] - 1);
+                    lengths[s] += 1;
+                    kraft -= delta;
+                    changed = true;
+                    if kraft <= target {
+                        break;
+                    }
+                }
             }
-            let steps = overflow.min(1 << (max_len - lengths[sym] - 1));
-            lengths[sym] += 1;
-            overflow -= steps;
-            if overflow == 0 {
-                break;
+            if !changed {
+                return Err(ZstdError::HuffmanError("cannot enforce max code length"));
+            }
+        }
+
+        // While undersubscribed (kraft < target), shorten the highest-frequency symbol that fits.
+        while kraft < target {
+            let mut changed = false;
+            for &(_, s) in active.iter().rev() {
+                if lengths[s] > 1 {
+                    let delta = 1u64 << (max_len - lengths[s]);
+                    if kraft + delta <= target {
+                        lengths[s] -= 1;
+                        kraft += delta;
+                        changed = true;
+                        if kraft == target {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                return Err(ZstdError::HuffmanError("cannot balance Kraft sum"));
             }
         }
     }
@@ -346,7 +641,7 @@ fn build_lengths(freqs: &[u32], max_len: u8) -> Result<[u8; MAX_SYMBOLS]> {
     Ok(lengths)
 }
 
-/// Read Huffman header from a zstd literal block.
+/// Read an RFC 8878 Huffman tree description from a compressed literals section.
 ///
 /// Returns `(table, bytes_consumed)`.
 pub fn read_huffman_header(data: &[u8]) -> Result<(HuffmanTable, usize)> {
@@ -356,86 +651,208 @@ pub fn read_huffman_header(data: &[u8]) -> Result<(HuffmanTable, usize)> {
     let header_byte = data[0];
 
     if header_byte < 128 {
-        // FSE-compressed weights
-        // header_byte is the number of bytes used for the FSE table
+        // FSE-compressed weights (two-state interleaved)
         let fse_size = header_byte as usize;
-        if data.len() < 1 + fse_size {
+        if fse_size == 0 || data.len() < 1 + fse_size {
             return Err(ZstdError::UnexpectedEof);
         }
         let fse_data = &data[1..1 + fse_size];
         let weights = decode_fse_weights(fse_data)?;
-        let table = HuffmanTable::from_weights(&weights)?;
+        let table = HuffmanTable::from_serialized_weights(&weights)?;
         Ok((table, 1 + fse_size))
     } else {
-        // Direct representation: header_byte = number_of_symbols
-        // Weights are packed 4 bits each
-        let num_symbols = header_byte as usize - 127;
-        let weight_bytes = (num_symbols + 1) / 2;
+        // Direct representation: header_byte = num_weights + 127 (1..=128 weights, +1 implied)
+        // High nibble first per RFC 8878 §4.2.1.2!
+        let num_weights = header_byte as usize - 127;
+        let weight_bytes = num_weights.div_ceil(2);
         if data.len() < 1 + weight_bytes {
             return Err(ZstdError::UnexpectedEof);
         }
-        let mut weights = vec![0u8; num_symbols];
-        for i in 0..num_symbols {
-            let byte = data[1 + i / 2];
-            weights[i] = if i % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+        let mut weights = vec![0u8; num_weights];
+        for i in 0..num_weights {
+            let byte = data[1 + (i >> 1)];
+            weights[i] = if (i & 1) == 0 {
+                byte >> 4
+            } else {
+                byte & 0x0F
+            };
         }
-        let table = HuffmanTable::from_weights(&weights)?;
+        let table = HuffmanTable::from_serialized_weights(&weights)?;
         Ok((table, 1 + weight_bytes))
     }
 }
 
-/// Serialize a Huffman table header in direct (4-bit weight) format.
-pub fn write_huffman_header(table: &HuffmanTable) -> Vec<u8> {
-    let weights = table.to_weights();
-    let num_symbols = weights.len();
-    let weight_bytes = (num_symbols + 1) / 2;
-    let mut out = Vec::with_capacity(1 + weight_bytes);
-    out.push((num_symbols + 127) as u8);
-    for i in (0..num_symbols).step_by(2) {
-        let lo = weights[i];
-        let hi = if i + 1 < num_symbols {
-            weights[i + 1]
-        } else {
-            0
-        };
-        out.push(lo | (hi << 4));
+/// Serialize a Huffman tree description in RFC 8878 format, choosing the smaller of
+/// direct 4-bit representation (<= 128 stored weights) and two-state FSE compression.
+///
+/// Returns `None` only if the table cannot be serialized (e.g. >128 weights and FSE > 127 bytes).
+pub fn write_huffman_header(table: &HuffmanTable) -> Option<Vec<u8>> {
+    let full_weights = table.to_weights();
+    if full_weights.len() < 2 {
+        return None;
     }
-    out
+    // Omit the final active symbol's weight (implied by tree completeness).
+    let serialized = &full_weights[..full_weights.len() - 1];
+    let num_weights = serialized.len();
+
+    let direct = if num_weights <= 128 {
+        let weight_bytes = num_weights.div_ceil(2);
+        let mut out = Vec::with_capacity(1 + weight_bytes);
+        out.push((num_weights + 127) as u8);
+        for i in (0..num_weights).step_by(2) {
+            let hi = serialized[i];
+            let lo = if i + 1 < num_weights {
+                serialized[i + 1]
+            } else {
+                0
+            };
+            out.push((hi << 4) | lo);
+        }
+        Some(out)
+    } else {
+        None
+    };
+
+    let fse = encode_fse_weights(serialized);
+
+    match (direct, fse) {
+        (Some(d), Some(f)) => {
+            if f.len() < d.len() {
+                Some(f)
+            } else {
+                Some(d)
+            }
+        }
+        (Some(d), None) => Some(d),
+        (None, Some(f)) => Some(f),
+        (None, None) => None,
+    }
 }
 
-/// Decode FSE-encoded Huffman weights.
-fn decode_fse_weights(data: &[u8]) -> Result<Vec<u8>> {
-    use crate::fse::{BitReader, build_decode_table, read_distribution_table};
+/// Compress Huffman weights using RFC 8878 §4.2.1.1 two-state interleaved FSE.
+fn encode_fse_weights(weights: &[u8]) -> Option<Vec<u8>> {
+    if weights.len() < 2 {
+        return None;
+    }
+    let mut counts = [0u32; MAX_CODE_LEN as usize + 1];
+    let mut distinct = 0usize;
+    let mut max_w = 0usize;
+    for &w in weights {
+        let wi = w as usize;
+        if wi >= counts.len() {
+            return None;
+        }
+        if counts[wi] == 0 {
+            distinct += 1;
+        }
+        counts[wi] += 1;
+        if wi > max_w {
+            max_w = wi;
+        }
+    }
+    if distinct < 2 {
+        return None;
+    }
 
+    let table_log = optimal_table_log(MAX_WEIGHT_FSE_LOG, weights.len(), max_w);
+    let norm = normalize_counts(&counts[..=max_w], weights.len() as u32, table_log).ok()?;
+    let ncount = write_distribution_table(&norm, table_log).ok()?;
+    let ctable = FseCTable::from_norm(&norm, table_log).ok()?;
+
+    // Two-state interleaved FSE encoding (exact inverse of FSE_decompress_wksp)
+    let mut writer = BitWriter::new();
+    let mut idx = weights.len();
+    let (mut state1, mut state2);
+    if idx & 1 != 0 {
+        idx -= 1;
+        state1 = ctable.init_state(weights[idx] as usize);
+        idx -= 1;
+        state2 = ctable.init_state(weights[idx] as usize);
+        idx -= 1;
+        ctable.encode_symbol(&mut state1, weights[idx] as usize, &mut writer);
+    } else {
+        idx -= 1;
+        state2 = ctable.init_state(weights[idx] as usize);
+        idx -= 1;
+        state1 = ctable.init_state(weights[idx] as usize);
+    }
+    while idx >= 2 {
+        idx -= 1;
+        ctable.encode_symbol(&mut state2, weights[idx] as usize, &mut writer);
+        idx -= 1;
+        ctable.encode_symbol(&mut state1, weights[idx] as usize, &mut writer);
+    }
+    ctable.flush_state(state2, &mut writer);
+    ctable.flush_state(state1, &mut writer);
+    let bitstream = writer.finish();
+
+    let payload_len = ncount.len() + bitstream.len();
+    if payload_len == 0 || payload_len >= 128 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(1 + payload_len);
+    out.push(payload_len as u8);
+    out.extend_from_slice(&ncount);
+    out.extend_from_slice(&bitstream);
+    Some(out)
+}
+
+/// Decode RFC 8878 §4.2.1.1 two-state interleaved FSE-encoded Huffman weights.
+fn decode_fse_weights(data: &[u8]) -> Result<Vec<u8>> {
     let (norm, accuracy_log, consumed) = read_distribution_table(data)?;
+    if accuracy_log > MAX_WEIGHT_FSE_LOG {
+        return Err(ZstdError::HuffmanError(
+            "FSE weight table accuracy_log exceeds 6",
+        ));
+    }
     let decode_table = build_decode_table(&norm, accuracy_log)?;
 
     let bitstream = &data[consumed..];
     if bitstream.is_empty() {
-        return Ok(vec![]);
+        return Err(ZstdError::UnexpectedEof);
     }
 
     let mut reader = BitReader::new(bitstream);
-    let table_size = 1usize << accuracy_log;
-
-    // Initialize FSE state
     let state_bits = accuracy_log as u32;
-    let mut state = reader.read_bits(state_bits) as usize;
+    if reader.bits_left() < 2 * state_bits {
+        return Err(ZstdError::UnexpectedEof);
+    }
+    let mut state1 = reader.read_bits(state_bits) as usize;
+    let mut state2 = reader.read_bits(state_bits) as usize;
+    let table = decode_table.table.as_slice();
 
-    let mut weights = Vec::new();
-    while !reader.is_empty() {
-        let entry = &decode_table.table[state];
-        weights.push(entry.symbol);
-        let nb = entry.num_bits as u32;
-        let extra = reader.read_bits(nb);
-        state = entry.base_line as usize + extra as usize;
-        if state >= table_size {
+    let mut weights = Vec::with_capacity(255);
+    loop {
+        if weights.len() >= 255 {
+            return Err(ZstdError::HuffmanError("too many FSE-decoded weights"));
+        }
+        if state1 >= table.len() || state2 >= table.len() {
+            return Err(ZstdError::HuffmanError("FSE weight state out of bounds"));
+        }
+        let e1 = table[state1];
+        weights.push(e1.symbol);
+        let nb1 = e1.num_bits as u32;
+        if reader.bits_left() < nb1 {
+            weights.push(table[state2].symbol);
             break;
         }
+        let extra1 = reader.read_bits(nb1) as usize;
+        state1 = e1.base_line as usize + extra1;
+
+        if weights.len() >= 255 {
+            return Err(ZstdError::HuffmanError("too many FSE-decoded weights"));
+        }
+        let e2 = table[state2];
+        weights.push(e2.symbol);
+        let nb2 = e2.num_bits as u32;
+        if reader.bits_left() < nb2 {
+            weights.push(table[state1].symbol);
+            break;
+        }
+        let extra2 = reader.read_bits(nb2) as usize;
+        state2 = e2.base_line as usize + extra2;
     }
-    // Decode final symbol
-    let entry = &decode_table.table[state];
-    weights.push(entry.symbol);
 
     Ok(weights)
 }
@@ -453,17 +870,12 @@ mod tests {
         }
         let table = HuffmanTable::from_frequencies(&freqs).unwrap();
         let encoded = table.encode(&data).unwrap();
-        let total_bits: usize = data
-            .iter()
-            .map(|&b| table.lengths[b as usize] as usize)
-            .sum();
-        let decoded = table.decode(&encoded, total_bits, data.len()).unwrap();
+        let decoded = table.decode(&encoded, encoded.len() * 8, data.len()).unwrap();
         assert_eq!(decoded, data);
     }
 
     #[test]
     fn test_huffman_single_symbol() {
-        let _data = vec![b'a'; 100];
         let mut freqs = [0u32; MAX_SYMBOLS];
         freqs[b'a' as usize] = 100;
         let table = HuffmanTable::from_frequencies(&freqs).unwrap();
@@ -472,12 +884,58 @@ mod tests {
 
     #[test]
     fn test_weights_roundtrip() {
-        let weights = vec![4u8, 3, 3, 2, 2, 2, 2, 0, 0];
+        // Complete tree: weights [3, 2, 1, 1] -> 4 + 2 + 1 + 1 = 8 = 2^3
+        let weights = vec![3u8, 2, 1, 1];
         let table = HuffmanTable::from_weights(&weights).unwrap();
         let recovered = table.to_weights();
-        // Trim to same length
-        let min_len = weights.len().min(recovered.len());
-        assert_eq!(&weights[..min_len], &recovered[..min_len]);
+        assert_eq!(recovered, weights);
+
+        let header = write_huffman_header(&table).unwrap();
+        let (decoded_table, consumed) = read_huffman_header(&header).unwrap();
+        assert_eq!(consumed, header.len());
+        assert_eq!(decoded_table.lengths, table.lengths);
+        assert_eq!(decoded_table.codes, table.codes);
+    }
+
+    #[test]
+    fn test_fse_compressed_weights_all_256_symbols() {
+        // Skewed distribution across all 256 byte values (>128 symbols -> requires FSE weights!)
+        let mut freqs = [0u32; MAX_SYMBOLS];
+        for i in 0..MAX_SYMBOLS {
+            freqs[i] = if i < 16 {
+                1000 - (i as u32 * 40)
+            } else if i < 64 {
+                50
+            } else {
+                1 + (i as u32 % 5)
+            };
+        }
+        let table = HuffmanTable::from_frequencies(&freqs).unwrap();
+        assert!(table.max_bits <= MAX_CODE_LEN);
+
+        let header = write_huffman_header(&table).expect("FSE weight header must succeed");
+        assert!(header[0] < 128, "256-symbol table must use FSE-compressed weights");
+
+        let (decoded_table, consumed) = read_huffman_header(&header).unwrap();
+        assert_eq!(consumed, header.len());
+        assert_eq!(decoded_table.lengths, table.lengths);
+        assert_eq!(decoded_table.codes, table.codes);
+
+        // Verify 4-stream encode/decode roundtrip
+        let sample: Vec<u8> = (0..1024).map(|i| (i % 256) as u8).collect();
+        let four = table.encode_four_streams(&sample).unwrap();
+        let dt = HuffmanDecodeTable::from_huffman_table(&decoded_table);
+        let s1_len = u16::from_le_bytes([four[0], four[1]]) as usize;
+        let s2_len = u16::from_le_bytes([four[2], four[3]]) as usize;
+        let s3_len = u16::from_le_bytes([four[4], four[5]]) as usize;
+        let mut out = Vec::new();
+        let per = sample.len().div_ceil(4);
+        let p = 6;
+        dt.decode_stream_into(&four[p..p + s1_len], per, &mut out).unwrap();
+        dt.decode_stream_into(&four[p + s1_len..p + s1_len + s2_len], per, &mut out).unwrap();
+        dt.decode_stream_into(&four[p + s1_len + s2_len..p + s1_len + s2_len + s3_len], per, &mut out).unwrap();
+        dt.decode_stream_into(&four[p + s1_len + s2_len + s3_len..], sample.len() - 3 * per, &mut out).unwrap();
+        assert_eq!(out, sample);
     }
 
     #[test]

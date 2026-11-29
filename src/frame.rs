@@ -14,6 +14,7 @@ use crate::encoder::MatchConfig;
 use crate::encoder::block::{EncoderFseTables, encode_block};
 use crate::encoder::lz77::MatchFinder;
 use crate::error::{Result, ZstdError};
+use crate::huffman::{HuffmanDecodeTable, HuffmanTable};
 use crate::xxhash::xxhash32;
 
 /// Magic number identifying a zstd frame.
@@ -64,6 +65,7 @@ pub fn compress_with_config(
     let mut finder = MatchFinder::new(cfg);
     let mut repeat_offsets = [1usize, 4, 8];
     let mut prev_fse = EncoderFseTables::default();
+    let mut prev_huff: Option<HuffmanTable> = None;
     let use_repeat_offsets = true;
 
     // Encode blocks
@@ -83,6 +85,7 @@ pub fn compress_with_config(
                 repeat_offsets,
                 use_repeat_offsets,
                 &prev_fse,
+                prev_huff.as_ref(),
             )?)
         } else {
             None
@@ -120,6 +123,9 @@ pub fn compress_with_config(
             repeat_offsets = blk.repeat_offsets;
             if let Some(next_fse) = blk.fse_tables {
                 prev_fse = next_fse;
+            }
+            if let Some(new_huff) = blk.huff_table {
+                prev_huff = Some(new_huff);
             }
         } else {
             out.extend_from_slice(block_data);
@@ -253,6 +259,7 @@ pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
     let mut output: Vec<u8> = Vec::with_capacity(content_size.unwrap_or(4096) as usize);
     let mut repeat_offsets = [1usize, 4, 8];
     let mut fse_tables = DecoderFseTables::default();
+    let mut prev_huff: Option<HuffmanDecodeTable> = None;
     loop {
         if pos + 3 > input.len() {
             return Err(ZstdError::UnexpectedEof);
@@ -280,6 +287,7 @@ pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
             block_size,
             &mut repeat_offsets,
             &mut fse_tables,
+            &mut prev_huff,
             &mut output,
         )?;
 

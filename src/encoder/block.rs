@@ -57,6 +57,8 @@ pub struct EncodedBlock {
     pub repeat_offsets: [usize; 3],
     /// Updated FSE tables if this block emitted >0 sequences (None if 0 sequences).
     pub fse_tables: Option<EncoderFseTables>,
+    /// New Huffman table if this block emitted a type-2 Compressed literals section.
+    pub huff_table: Option<HuffmanTable>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -133,6 +135,7 @@ pub fn encode_block(
     repeat_offsets: [usize; 3],
     use_repeat_offsets: bool,
     prev_fse: &EncoderFseTables,
+    prev_huff: Option<&HuffmanTable>,
 ) -> Result<EncodedBlock> {
     if start == end {
         // One-byte "0 raw literals" + one-byte "0 sequences"
@@ -140,6 +143,7 @@ pub fn encode_block(
             payload: vec![0x00, 0x00],
             repeat_offsets,
             fse_tables: None,
+            huff_table: None,
         });
     }
 
@@ -168,12 +172,13 @@ pub fn encode_block(
         }
     }
 
-    let mut out = encode_literals(&literals)?;
+    let (mut out, new_huff) = encode_literals(&literals, prev_huff)?;
     out.extend_from_slice(&seq_section);
     Ok(EncodedBlock {
         payload: out,
         repeat_offsets: next_repeat_offsets,
         fse_tables: next_fse,
+        huff_table: new_huff,
     })
 }
 
@@ -591,8 +596,17 @@ fn predefined_ml_ctable() -> &'static FseCTable {
     })
 }
 
-/// Encode the literals section.
-fn encode_literals(data: &[u8]) -> Result<Vec<u8>> {
+/// Encode the literals section (Raw, RLE, Compressed, or Treeless; 1-stream or 4-stream).
+///
+/// Returns `(encoded_section, Some(new_table))` when emitting a type-2 Compressed section.
+fn encode_literals(
+    data: &[u8],
+    prev_huff: Option<&HuffmanTable>,
+) -> Result<(Vec<u8>, Option<HuffmanTable>)> {
+    if data.is_empty() {
+        return Ok((encode_raw(data)?, None));
+    }
+
     // Count symbol frequencies
     let mut freqs = [0u32; MAX_SYMBOLS];
     for &b in data {
@@ -600,47 +614,86 @@ fn encode_literals(data: &[u8]) -> Result<Vec<u8>> {
     }
 
     // Single-symbol input → use RLE (type=1)
-    let nonzero_count = freqs.iter().filter(|&&f| f > 0).count();
+    let mut nonzero_count = 0usize;
+    let mut single_sym = 0u8;
+    for (s, &f) in freqs.iter().enumerate() {
+        if f > 0 {
+            nonzero_count += 1;
+            single_sym = s as u8;
+        }
+    }
     if nonzero_count == 1 {
-        let sym = freqs.iter().position(|&f| f > 0).unwrap() as u8;
-        return encode_rle(sym, data.len());
+        return Ok((encode_rle(single_sym, data.len())?, None));
     }
 
-    // Build a Huffman table, then validate that the serialized weight header
-    // can reconstruct the same coding model. If not, emit raw literals rather
-    // than an invalid compressed-literals section.
-    let table = match HuffmanTable::from_frequencies(&freqs) {
-        Ok(t) => t,
-        Err(_) => return encode_raw(data),
-    };
-
-    // Direct-mode Huffman header supports at most 128 stored weights
-    // (header_byte 128..=255). If the table has more active symbols,
-    // fall back to raw to avoid header overflow.
-    let weights = table.to_weights();
-    if weights.len() > 128 {
-        return encode_raw(data);
+    // Too small for Huffman to beat raw
+    if data.len() < 32 {
+        return Ok((encode_raw(data)?, None));
     }
 
-    let table = match HuffmanTable::from_weights(&weights) {
-        Ok(table) => table,
-        Err(_) => return encode_raw(data),
+    let use_four_streams = data.len() >= 256;
+    let stream_overhead = if use_four_streams { 10 } else { 2 };
+
+    // Estimate Treeless (type=3) cost if previous Huffman table covers all symbols
+    let treeless_est = prev_huff
+        .filter(|t| t.covers(&freqs))
+        .map(|t| t.estimate_bits(&freqs).div_ceil(8) + stream_overhead);
+
+    // Build a fresh Huffman table for this block
+    let fresh_candidate = HuffmanTable::from_frequencies(&freqs).ok().and_then(|table| {
+        let huff_header = write_huffman_header(&table)?;
+        let est = huff_header.len() + table.estimate_bits(&freqs).div_ceil(8) + stream_overhead;
+        Some((table, huff_header, est))
+    });
+
+    // Pick the better of Treeless vs Fresh vs Raw
+    let use_treeless = match (treeless_est, &fresh_candidate) {
+        (Some(tl), Some((_, _, fr))) => tl <= *fr && tl + 4 < data.len(),
+        (Some(tl), None) => tl + 4 < data.len(),
+        _ => false,
     };
 
-    let encoded = match table.encode(data) {
-        Ok(e) => e,
-        Err(_) => return encode_raw(data),
-    };
-
-    let huff_header = write_huffman_header(&table);
-    let comp_size = huff_header.len() + encoded.len();
-
-    // Fall back to raw if no size gain
-    if comp_size >= data.len() {
-        return encode_raw(data);
+    if use_treeless {
+        let prev = prev_huff.unwrap();
+        let encoded = if use_four_streams {
+            prev.encode_four_streams(data)
+        } else {
+            prev.encode(data)
+        };
+        if let Ok(encoded) = encoded {
+            if encoded.len() + 2 < data.len() {
+                if let Some(section) = encode_compressed_section(3, use_four_streams, data.len(), &[], &encoded) {
+                    return Ok((section, None));
+                }
+            }
+        }
     }
 
-    encode_compressed(data.len(), &huff_header, &encoded)
+    if let Some((table, huff_header, est)) = fresh_candidate {
+        if est + 2 < data.len() {
+            let encoded = if use_four_streams {
+                table.encode_four_streams(data)
+            } else {
+                table.encode(data)
+            };
+            if let Ok(encoded) = encoded {
+                let comp_size = huff_header.len() + encoded.len();
+                if comp_size + 2 < data.len() {
+                    if let Some(section) = encode_compressed_section(
+                        2,
+                        use_four_streams,
+                        data.len(),
+                        &huff_header,
+                        &encoded,
+                    ) {
+                        return Ok((section, Some(table)));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((encode_raw(data)?, None))
 }
 
 // ── Literals type=0 (raw) ─────────────────────────────────────────────────────
@@ -687,38 +740,58 @@ fn encode_rle(sym: u8, count: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-// ── Literals type=2 (Huffman, single stream) ──────────────────────────────────
-// Use size_format=2 (4-byte header): 14-bit regen_size, 14-bit comp_size
-// Byte 0: bits[1:0]=2, bits[3:2]=2 (sf), bits[7:4]=regen[3:0]
-// Byte 1: regen[11:4]
-// Byte 2: regen[13:12] | comp[5:0]<<2
-// Byte 3: comp[13:6]
+// ── Literals type=2 (Compressed) and type=3 (Treeless) ────────────────────────
+// Per RFC 8878 §3.1.1.3.1.1:
+// - sf=0: 1 stream,  10-bit regen + 10-bit comp (3-byte header)
+// - sf=1: 4 streams, 10-bit regen + 10-bit comp (3-byte header)
+// - sf=2: 4 streams, 14-bit regen + 14-bit comp (4-byte header)
+// - sf=3: 4 streams, 18-bit regen + 18-bit comp (5-byte header)
 
-fn encode_compressed(regen: usize, huff_header: &[u8], encoded: &[u8]) -> Result<Vec<u8>> {
+fn encode_compressed_section(
+    lit_type: u8,
+    four_streams: bool,
+    regen: usize,
+    huff_header: &[u8],
+    encoded: &[u8],
+) -> Option<Vec<u8>> {
     let comp = huff_header.len() + encoded.len();
     let mut out;
 
-    if regen < (1 << 14) && comp < (1 << 14) {
+    if !four_streams {
+        if regen >= (1 << 10) || comp >= (1 << 10) {
+            return None;
+        }
+        // sf=0 (1 stream), 3-byte header
+        out = Vec::with_capacity(3 + comp);
+        out.push(lit_type | (((regen & 0xF) << 4) as u8));
+        out.push((((regen >> 4) & 0x3F) | ((comp & 0x3) << 6)) as u8);
+        out.push(((comp >> 2) & 0xFF) as u8);
+    } else if regen < (1 << 10) && comp < (1 << 10) {
+        // sf=1 (4 streams), 3-byte header
+        out = Vec::with_capacity(3 + comp);
+        out.push(lit_type | (1 << 2) | (((regen & 0xF) << 4) as u8));
+        out.push((((regen >> 4) & 0x3F) | ((comp & 0x3) << 6)) as u8);
+        out.push(((comp >> 2) & 0xFF) as u8);
+    } else if regen < (1 << 14) && comp < (1 << 14) {
+        // sf=2 (4 streams), 4-byte header
         out = Vec::with_capacity(4 + comp);
-        // sf=2: bits [3:2] = 0b10, type=2: bits[1:0]=0b10 → byte0 base = 0x0A
-        out.push(0x0A | (((regen & 0xF) << 4) as u8));
+        out.push(lit_type | (2 << 2) | (((regen & 0xF) << 4) as u8));
         out.push(((regen >> 4) & 0xFF) as u8);
         out.push((((regen >> 12) & 0x3) | ((comp & 0x3F) << 2)) as u8);
         out.push(((comp >> 6) & 0xFF) as u8);
-    } else {
-        debug_assert!(regen < (1 << 18), "regen_size too large for 5-byte header");
-        debug_assert!(comp < (1 << 18), "comp_size too large for 5-byte header");
-
+    } else if regen < (1 << 18) && comp < (1 << 18) {
+        // sf=3 (4 streams), 5-byte header
         out = Vec::with_capacity(5 + comp);
-        // sf=3: bits [3:2] = 0b11, type=2: bits[1:0]=0b10 → byte0 base = 0x0E
-        out.push(0x0E | (((regen & 0xF) << 4) as u8));
+        out.push(lit_type | (3 << 2) | (((regen & 0xF) << 4) as u8));
         out.push(((regen >> 4) & 0xFF) as u8);
         out.push((((regen >> 12) & 0x3F) | ((comp & 0x3) << 6)) as u8);
         out.push(((comp >> 2) & 0xFF) as u8);
         out.push(((comp >> 10) & 0xFF) as u8);
+    } else {
+        return None;
     }
 
     out.extend_from_slice(huff_header);
     out.extend_from_slice(encoded);
-    Ok(out)
+    Some(out)
 }

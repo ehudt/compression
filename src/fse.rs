@@ -773,6 +773,18 @@ impl<'a> BitReader<'a> {
             unsafe { u64::from_le(self.data.as_ptr().add(self.ptr).cast::<u64>().read_unaligned()) };
     }
 
+    /// Peek at the next `n` bits (1..=57) from the HIGH end without advancing.
+    #[inline(always)]
+    pub fn peek_bits(&self, n: u32) -> usize {
+        ((self.bit_container.wrapping_shl(self.bits_consumed) >> 1) >> (63 - n)) as usize
+    }
+
+    /// Advance the reader by `n` bits without reloading.
+    #[inline(always)]
+    pub fn skip_bits(&mut self, n: u32) {
+        self.bits_consumed += n;
+    }
+
     /// Read `n` bits (0..=57) from the HIGH end (MSB-first) without reloading.
     ///
     /// Caller must ensure `reload()` is called before `bits_consumed + n` exceeds 64.
@@ -831,23 +843,28 @@ impl BitWriter {
         }
     }
 
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+            pending: 0,
+            pending_bits: 0,
+        }
+    }
+
     /// Append `n` bits from `val` (LSB first).
+    #[inline(always)]
     pub fn write_bits(&mut self, val: u64, n: u32) {
-        debug_assert!(n <= 56);
+        debug_assert!(n <= 32);
         self.pending |= val << self.pending_bits;
         self.pending_bits += n;
-        while self.pending_bits >= 8 {
-            self.buf.push(self.pending as u8);
-            self.pending >>= 8;
-            self.pending_bits -= 8;
+        if self.pending_bits >= 32 {
+            self.buf.extend_from_slice(&(self.pending as u32).to_le_bytes());
+            self.pending >>= 32;
+            self.pending_bits -= 32;
         }
     }
 
     /// Flush remaining bits with a sentinel '1' bit and pad to byte boundary.
-    ///
-    /// The zstd backward bitstream has the sentinel in the LAST (highest-address)
-    /// byte.  We write bits LSB-first into a growing buffer, so the sentinel
-    /// naturally ends up in the last flushed byte — no reversal needed.
     pub fn finish(mut self) -> Vec<u8> {
         // Write sentinel bit
         self.pending |= 1u64 << self.pending_bits;

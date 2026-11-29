@@ -3,9 +3,10 @@
 pub mod literals;
 pub mod sequences;
 
-use self::literals::decode_literals;
+use self::literals::decode_literals_with_state;
 use self::sequences::{DecoderFseTables, decode_and_execute_sequences};
 use crate::error::{Result, ZstdError};
+use crate::huffman::HuffmanDecodeTable;
 
 /// Decode a single zstd block.
 ///
@@ -22,16 +23,26 @@ pub fn decode_block(
     output: &mut Vec<u8>,
 ) -> Result<()> {
     let mut fse_tables = DecoderFseTables::default();
-    decode_block_with_state(data, block_type, block_size, repeat_offsets, &mut fse_tables, output)
+    let mut prev_huff = None;
+    decode_block_with_state(
+        data,
+        block_type,
+        block_size,
+        repeat_offsets,
+        &mut fse_tables,
+        &mut prev_huff,
+        output,
+    )
 }
 
-/// Decode a single zstd block with frame-persistent FSE table state.
+/// Decode a single zstd block with frame-persistent FSE and Huffman table state.
 pub fn decode_block_with_state(
     data: &[u8],
     block_type: u8,
     block_size: usize,
     repeat_offsets: &mut [usize; 3],
     fse_tables: &mut DecoderFseTables,
+    prev_huff: &mut Option<HuffmanDecodeTable>,
     output: &mut Vec<u8>,
 ) -> Result<()> {
     match block_type {
@@ -50,7 +61,7 @@ pub fn decode_block_with_state(
         }
         2 => {
             // Compressed block
-            decode_compressed_block(data, repeat_offsets, fse_tables, output)
+            decode_compressed_block(data, repeat_offsets, fse_tables, prev_huff, output)
         }
         3 => Err(ZstdError::InvalidBlockType(3)),
         _ => Err(ZstdError::InvalidBlockType(block_type)),
@@ -61,10 +72,11 @@ fn decode_compressed_block(
     data: &[u8],
     repeat_offsets: &mut [usize; 3],
     fse_tables: &mut DecoderFseTables,
+    prev_huff: &mut Option<HuffmanDecodeTable>,
     output: &mut Vec<u8>,
 ) -> Result<()> {
-    // Decode literals section
-    let lit_section = decode_literals(data)?;
+    // Decode literals section (supports Raw, RLE, Compressed, and Treeless)
+    let lit_section = decode_literals_with_state(data, prev_huff)?;
     let literals = lit_section.literals;
     let seq_start = lit_section.bytes_used;
 
