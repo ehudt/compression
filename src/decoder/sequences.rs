@@ -10,6 +10,50 @@ use crate::tables::sequences::{
     MATCH_LENGTH_DEFAULT_ACCURACY, MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_EXTRA,
     OFFSET_DEFAULT_ACCURACY, OFFSET_DEFAULT_NORM,
 };
+use std::sync::OnceLock;
+
+/// Reference to either a cached static predefined table or a block-owned FSE table.
+enum TableRef {
+    Static(&'static FseDecodeTable),
+    Owned(FseDecodeTable),
+}
+
+impl TableRef {
+    #[inline(always)]
+    fn as_ref(&self) -> &FseDecodeTable {
+        match self {
+            TableRef::Static(t) => t,
+            TableRef::Owned(t) => t,
+        }
+    }
+}
+
+fn predefined_ll_table() -> &'static FseDecodeTable {
+    static TABLE: OnceLock<FseDecodeTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        build_decode_table(
+            &LITERALS_LENGTH_DEFAULT_NORM,
+            LITERALS_LENGTH_DEFAULT_ACCURACY,
+        )
+        .expect("valid predefined LL decode table")
+    })
+}
+
+fn predefined_of_table() -> &'static FseDecodeTable {
+    static TABLE: OnceLock<FseDecodeTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        build_decode_table(&OFFSET_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY)
+            .expect("valid predefined OF decode table")
+    })
+}
+
+fn predefined_ml_table() -> &'static FseDecodeTable {
+    static TABLE: OnceLock<FseDecodeTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        build_decode_table(&MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_DEFAULT_ACCURACY)
+            .expect("valid predefined ML decode table")
+    })
+}
 
 /// A single decoded sequence command.
 #[derive(Debug, Clone, Copy)]
@@ -57,7 +101,7 @@ pub fn decode_sequences_with_offsets(
     let of_mode = (mode_byte >> 4) & 0x3;
     let ml_mode = (mode_byte >> 2) & 0x3;
 
-    // Build decode tables for each symbol type
+    // Build decode tables for each symbol type (cached for predefined mode)
     let (ll_table, of_table, ml_table, tables_size) =
         read_sequence_tables(&data[offset..], ll_mode, of_mode, ml_mode)?;
     offset += tables_size;
@@ -67,13 +111,217 @@ pub fn decode_sequences_with_offsets(
     let sequences = decode_sequence_bitstream(
         bitstream,
         num_sequences,
-        &ll_table,
-        &of_table,
-        &ml_table,
+        ll_table.as_ref(),
+        of_table.as_ref(),
+        ml_table.as_ref(),
         repeat_offsets,
     )?;
 
     Ok((sequences, data.len()))
+}
+
+/// Decode and immediately execute sequences into `output` in a single fused pass.
+///
+/// Avoids allocating an intermediate `Vec<Sequence>` and avoids the pre-sum pass.
+pub fn decode_and_execute_sequences(
+    data: &[u8],
+    literals: &[u8],
+    repeat_offsets: &mut [usize; 3],
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    if data.is_empty() {
+        output.extend_from_slice(literals);
+        return Ok(());
+    }
+
+    let (num_sequences, mut offset) = read_sequence_count(data)?;
+    if num_sequences == 0 {
+        output.extend_from_slice(literals);
+        return Ok(());
+    }
+
+    if data.len() <= offset {
+        return Err(ZstdError::UnexpectedEof);
+    }
+    let mode_byte = data[offset];
+    offset += 1;
+
+    let ll_mode = (mode_byte >> 6) & 0x3;
+    let of_mode = (mode_byte >> 4) & 0x3;
+    let ml_mode = (mode_byte >> 2) & 0x3;
+
+    let (ll_table, of_table, ml_table, tables_size) =
+        read_sequence_tables(&data[offset..], ll_mode, of_mode, ml_mode)?;
+    offset += tables_size;
+
+    let bitstream = &data[offset..];
+    let ll_tbl = ll_table.as_ref();
+    let of_tbl = of_table.as_ref();
+    let ml_tbl = ml_table.as_ref();
+
+    // Reserve at least one full zstd block (128 KiB) if spare capacity is smaller.
+    // When frame content_size was known up front, output already has full capacity so this is a no-op.
+    const MAX_BLOCK_BYTES: usize = 128 * 1024;
+    if output.capacity() - output.len() < MAX_BLOCK_BYTES {
+        output.reserve(MAX_BLOCK_BYTES);
+    }
+
+    let mut reader = BitReader::new(bitstream);
+    let ll_log = ll_tbl.accuracy_log as u32;
+    let of_log = of_tbl.accuracy_log as u32;
+    let ml_log = ml_tbl.accuracy_log as u32;
+
+    let mut ll_state = reader.read_bits_fast(ll_log) as usize;
+    let mut of_state = reader.read_bits_fast(of_log) as usize;
+    let mut ml_state = reader.read_bits_fast(ml_log) as usize;
+    reader.reload();
+
+    let ll_entries = ll_tbl.table.as_slice();
+    let of_entries = of_tbl.table.as_slice();
+    let ml_entries = ml_tbl.table.as_slice();
+
+    let mut lit_pos = 0usize;
+    let lit_len_total = literals.len();
+    let lit_ptr = literals.as_ptr();
+
+    for seq_idx in 0..num_sequences {
+        if of_state >= of_entries.len()
+            || ml_state >= ml_entries.len()
+            || ll_state >= ll_entries.len()
+        {
+            return Err(ZstdError::SequenceError("FSE state out of bounds"));
+        }
+        let of_entry = unsafe { *of_entries.get_unchecked(of_state) };
+        let ml_entry = unsafe { *ml_entries.get_unchecked(ml_state) };
+        let ll_entry = unsafe { *ll_entries.get_unchecked(ll_state) };
+
+        let of_code = of_entry.symbol as usize;
+        let ml_code = ml_entry.symbol as usize;
+        let ll_code = ll_entry.symbol as usize;
+
+        if of_code > 31 {
+            return Err(ZstdError::SequenceError("offset code too large"));
+        }
+        if ml_code >= MATCH_LENGTH_EXTRA.len() {
+            return Err(ZstdError::SequenceError("ml_code out of range"));
+        }
+        if ll_code >= LITERALS_LENGTH_EXTRA.len() {
+            return Err(ZstdError::SequenceError("ll_code out of range"));
+        }
+
+        // Read extra bits: OF, ML, LL. Reload mid-way only if OF > 24 bits.
+        let of_extra = reader.read_bits_fast(of_code as u32) as usize;
+        if of_code > 24 {
+            reader.reload();
+        }
+        let raw_offset = (1usize << of_code) + of_extra;
+
+        let (ml_base, ml_extra_bits) = unsafe { *MATCH_LENGTH_EXTRA.get_unchecked(ml_code) };
+        let ml_extra = reader.read_bits_fast(ml_extra_bits as u32) as u32;
+        let match_length = (ml_base + ml_extra) as usize;
+
+        let (ll_base, ll_extra_bits) = unsafe { *LITERALS_LENGTH_EXTRA.get_unchecked(ll_code) };
+        let ll_extra = reader.read_bits_fast(ll_extra_bits as u32) as u32;
+        let literal_length = (ll_base + ll_extra) as usize;
+
+        // Single reload before the 3 FSE state transitions (total <= 26 bits).
+        if seq_idx + 1 < num_sequences {
+            reader.reload();
+            let ll_extra_state = reader.read_bits_fast(ll_entry.num_bits as u32) as usize;
+            ll_state = ll_entry.base_line as usize + ll_extra_state;
+
+            let ml_extra_state = reader.read_bits_fast(ml_entry.num_bits as u32) as usize;
+            ml_state = ml_entry.base_line as usize + ml_extra_state;
+
+            let of_extra_state = reader.read_bits_fast(of_entry.num_bits as u32) as usize;
+            of_state = of_entry.base_line as usize + of_extra_state;
+            reader.reload();
+        }
+
+        // Resolve repeat offsets
+        let seq_offset = if raw_offset <= 3 {
+            let rep_idx = raw_offset - 1;
+            if ll_code == 0 {
+                if rep_idx == 2 {
+                    let o = repeat_offsets[0].wrapping_sub(1);
+                    repeat_offsets[2] = repeat_offsets[1];
+                    repeat_offsets[1] = repeat_offsets[0];
+                    repeat_offsets[0] = o;
+                    o
+                } else {
+                    let o = repeat_offsets[rep_idx + 1];
+                    if rep_idx == 1 {
+                        repeat_offsets[2] = repeat_offsets[1];
+                    }
+                    repeat_offsets[1] = repeat_offsets[0];
+                    repeat_offsets[0] = o;
+                    o
+                }
+            } else {
+                let o = repeat_offsets[rep_idx];
+                if rep_idx == 2 {
+                    repeat_offsets[2] = repeat_offsets[1];
+                    repeat_offsets[1] = repeat_offsets[0];
+                    repeat_offsets[0] = o;
+                } else if rep_idx == 1 {
+                    repeat_offsets[1] = repeat_offsets[0];
+                    repeat_offsets[0] = o;
+                }
+                o
+            }
+        } else {
+            let o = raw_offset - 3;
+            repeat_offsets[2] = repeat_offsets[1];
+            repeat_offsets[1] = repeat_offsets[0];
+            repeat_offsets[0] = o;
+            o
+        };
+
+        // Ensure spare capacity for this sequence (cold path if > reserved).
+        let needed = literal_length
+            .checked_add(match_length)
+            .ok_or(ZstdError::CorruptData("decoded block size overflow"))?;
+        if output.capacity() - output.len() < needed {
+            output.reserve(needed);
+        }
+
+        // Copy literals directly into spare capacity
+        let lit_end = lit_pos
+            .checked_add(literal_length)
+            .ok_or(ZstdError::CorruptData("literal position overflow"))?;
+        if lit_end > lit_len_total {
+            return Err(ZstdError::CorruptData("literal position out of bounds"));
+        }
+        if literal_length > 0 {
+            let cur_len = output.len();
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    lit_ptr.add(lit_pos),
+                    output.as_mut_ptr().add(cur_len),
+                    literal_length,
+                );
+                output.set_len(cur_len + literal_length);
+            }
+            lit_pos = lit_end;
+        }
+
+        // Copy match bytes
+        if seq_offset == 0 {
+            return Err(ZstdError::CorruptData("zero offset"));
+        }
+        let cur_len = output.len();
+        if seq_offset > cur_len {
+            return Err(ZstdError::CorruptData("offset exceeds available history"));
+        }
+        copy_match_unchecked(output, cur_len, seq_offset, match_length);
+    }
+
+    // Copy any trailing literals
+    if lit_pos < lit_len_total {
+        output.extend_from_slice(&literals[lit_pos..]);
+    }
+
+    Ok(())
 }
 
 fn read_sequence_count(data: &[u8]) -> Result<(usize, usize)> {
@@ -102,7 +350,7 @@ fn read_sequence_tables(
     ll_mode: u8,
     of_mode: u8,
     ml_mode: u8,
-) -> Result<(FseDecodeTable, FseDecodeTable, FseDecodeTable, usize)> {
+) -> Result<(TableRef, TableRef, TableRef, usize)> {
     let mut offset = 0;
 
     let (ll_table, consumed) = build_mode_table(data, ll_mode, TableType::LiteralLength)?;
@@ -122,22 +370,16 @@ enum TableType {
     MatchLength,
 }
 
-fn build_mode_table(data: &[u8], mode: u8, ty: TableType) -> Result<(FseDecodeTable, usize)> {
+fn build_mode_table(data: &[u8], mode: u8, ty: TableType) -> Result<(TableRef, usize)> {
     match mode {
         0 => {
-            // Predefined table
-            let (norm, accuracy) = match ty {
-                TableType::LiteralLength => (
-                    LITERALS_LENGTH_DEFAULT_NORM.to_vec(),
-                    LITERALS_LENGTH_DEFAULT_ACCURACY,
-                ),
-                TableType::Offset => (OFFSET_DEFAULT_NORM.to_vec(), OFFSET_DEFAULT_ACCURACY),
-                TableType::MatchLength => (
-                    MATCH_LENGTH_DEFAULT_NORM.to_vec(),
-                    MATCH_LENGTH_DEFAULT_ACCURACY,
-                ),
+            // Predefined table (cached statically — zero allocation per block)
+            let table = match ty {
+                TableType::LiteralLength => predefined_ll_table(),
+                TableType::Offset => predefined_of_table(),
+                TableType::MatchLength => predefined_ml_table(),
             };
-            Ok((build_decode_table(&norm, accuracy)?, 0))
+            Ok((TableRef::Static(table), 0))
         }
         1 => {
             // RLE: single symbol
@@ -145,14 +387,13 @@ fn build_mode_table(data: &[u8], mode: u8, ty: TableType) -> Result<(FseDecodeTa
                 return Err(ZstdError::UnexpectedEof);
             }
             let sym = data[0];
-            // Build a trivial table: accuracy_log=0 means table_size=1
             let table = build_rle_table(sym);
-            Ok((table, 1))
+            Ok((TableRef::Owned(table), 1))
         }
         2 => {
             // FSE-compressed table
             let (norm, accuracy, consumed) = read_distribution_table(data)?;
-            Ok((build_decode_table(&norm, accuracy)?, consumed))
+            Ok((TableRef::Owned(build_decode_table(&norm, accuracy)?), consumed))
         }
         3 => {
             // Repeat: caller must handle; return a sentinel
@@ -346,23 +587,46 @@ pub fn execute_sequences(
     Ok(())
 }
 
-fn copy_match(output: &mut Vec<u8>, offset: usize, match_length: usize) -> Result<()> {
-    let mut remaining = match_length;
-    while remaining > 0 {
-        let current_len = output.len();
-        let src_start = current_len
-            .checked_sub(offset)
-            .ok_or(ZstdError::CorruptData("history reference out of bounds"))?;
-        let chunk_len = remaining.min(offset);
-        debug_assert!(current_len + chunk_len <= output.capacity());
-        unsafe {
-            let src = output.as_ptr().add(src_start);
-            let dst = output.as_mut_ptr().add(current_len);
-            std::ptr::copy_nonoverlapping(src, dst, chunk_len);
-            output.set_len(current_len + chunk_len);
+#[inline(always)]
+fn copy_match_unchecked(
+    output: &mut Vec<u8>,
+    cur_len: usize,
+    offset: usize,
+    match_length: usize,
+) {
+    debug_assert!(offset > 0 && offset <= cur_len);
+    debug_assert!(cur_len + match_length <= output.capacity());
+    unsafe {
+        let base = output.as_mut_ptr();
+        let src_start = cur_len - offset;
+        let dst = base.add(cur_len);
+        if offset >= match_length {
+            // Non-overlapping copy (vast majority of matches)
+            std::ptr::copy_nonoverlapping(base.add(src_start), dst, match_length);
+        } else if offset == 1 {
+            // Single-byte RLE match
+            let byte = *base.add(src_start);
+            std::ptr::write_bytes(dst, byte, match_length);
+        } else {
+            // Overlapping match: copy initial `offset` bytes, then double-copy
+            std::ptr::copy_nonoverlapping(base.add(src_start), dst, offset);
+            let mut copied = offset;
+            while copied < match_length {
+                let chunk = copied.min(match_length - copied);
+                std::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
+                copied += chunk;
+            }
         }
-        remaining -= chunk_len;
+        output.set_len(cur_len + match_length);
     }
+}
+
+fn copy_match(output: &mut Vec<u8>, offset: usize, match_length: usize) -> Result<()> {
+    let current_len = output.len();
+    if offset == 0 || offset > current_len {
+        return Err(ZstdError::CorruptData("history reference out of bounds"));
+    }
+    copy_match_unchecked(output, current_len, offset, match_length);
     Ok(())
 }
 

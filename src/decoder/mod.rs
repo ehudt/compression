@@ -4,7 +4,7 @@ pub mod literals;
 pub mod sequences;
 
 use self::literals::decode_literals;
-use self::sequences::{decode_sequences_with_offsets, execute_sequences};
+use self::sequences::decode_and_execute_sequences;
 use crate::error::{Result, ZstdError};
 
 /// Decode a single zstd block.
@@ -54,10 +54,7 @@ fn decode_compressed_block(
     let literals = lit_section.literals;
     let seq_start = lit_section.bytes_used;
 
-    // Decode sequences section
+    // Decode and execute sequences in a single fused pass
     let seq_data = &data[seq_start..];
-    let (sequences, _) = decode_sequences_with_offsets(seq_data, repeat_offsets)?;
-
-    // Execute sequences
-    execute_sequences(&sequences, &literals, output)
+    decode_and_execute_sequences(seq_data, &literals, repeat_offsets, output)
 }

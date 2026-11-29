@@ -352,25 +352,34 @@ impl<'a> BitReader<'a> {
 
     /// Reload the window: move ptr backward so that sub-byte alignment is
     /// maintained, then re-load 8 bytes as a fresh LE u64.
-    fn reload(&mut self) {
-        let full_bytes = (self.bits_consumed / 8) as usize;
+    #[inline(always)]
+    pub fn reload(&mut self) {
+        let full_bytes = (self.bits_consumed >> 3) as usize;
         if full_bytes == 0 || self.ptr == 0 {
             return;
         }
         let go_back = full_bytes.min(self.ptr);
         self.ptr -= go_back;
-        self.bits_consumed -= (go_back * 8) as u32;
-
-        self.bit_container = load_bitreader_window(self.data, self.ptr);
+        self.bits_consumed -= (go_back << 3) as u32;
+        debug_assert!(self.ptr + 8 <= self.data.len());
+        self.bit_container =
+            unsafe { u64::from_le(self.data.as_ptr().add(self.ptr).cast::<u64>().read_unaligned()) };
     }
 
-    /// Read `n` bits from the HIGH end (MSB-first).
-    pub fn read_bits(&mut self, n: u32) -> u64 {
-        if n == 0 {
-            return 0;
-        }
-        let val = (self.bit_container << self.bits_consumed) >> (64 - n);
+    /// Read `n` bits (0..=57) from the HIGH end (MSB-first) without reloading.
+    ///
+    /// Caller must ensure `reload()` is called before `bits_consumed + n` exceeds 64.
+    #[inline(always)]
+    pub fn read_bits_fast(&mut self, n: u32) -> u64 {
+        let val = (self.bit_container.wrapping_shl(self.bits_consumed) >> 1) >> (63 - n);
         self.bits_consumed += n;
+        val
+    }
+
+    /// Read `n` bits from the HIGH end (MSB-first) and reload the window.
+    #[inline(always)]
+    pub fn read_bits(&mut self, n: u32) -> u64 {
+        let val = self.read_bits_fast(n);
         self.reload();
         val
     }

@@ -2,10 +2,11 @@
 
 use crate::error::{Result, ZstdError};
 use crate::huffman::{HuffmanTable, read_huffman_header};
+use std::borrow::Cow;
 
 /// The result of decoding a literals section.
-pub struct LiteralsSection {
-    pub literals: Vec<u8>,
+pub struct LiteralsSection<'a> {
+    pub literals: Cow<'a, [u8]>,
     /// Bytes consumed from the input.
     pub bytes_used: usize,
 }
@@ -13,7 +14,7 @@ pub struct LiteralsSection {
 /// Decode the literals section of a compressed block.
 ///
 /// Returns the decoded literal bytes and the number of input bytes consumed.
-pub fn decode_literals(data: &[u8]) -> Result<LiteralsSection> {
+pub fn decode_literals(data: &[u8]) -> Result<LiteralsSection<'_>> {
     if data.is_empty() {
         return Err(ZstdError::UnexpectedEof);
     }
@@ -23,7 +24,7 @@ pub fn decode_literals(data: &[u8]) -> Result<LiteralsSection> {
     let size_format = (first_byte >> 2) & 0x3;
 
     match literals_type {
-        // Raw literals
+        // Raw literals — zero-copy borrow directly from the block slice
         0 => {
             let (regen_size, header_size) = decode_size_raw(data, size_format)?;
             let end = header_size + regen_size;
@@ -31,7 +32,7 @@ pub fn decode_literals(data: &[u8]) -> Result<LiteralsSection> {
                 return Err(ZstdError::UnexpectedEof);
             }
             Ok(LiteralsSection {
-                literals: data[header_size..end].to_vec(),
+                literals: Cow::Borrowed(&data[header_size..end]),
                 bytes_used: end,
             })
         }
@@ -43,7 +44,7 @@ pub fn decode_literals(data: &[u8]) -> Result<LiteralsSection> {
             }
             let byte = data[header_size];
             Ok(LiteralsSection {
-                literals: vec![byte; regen_size],
+                literals: Cow::Owned(vec![byte; regen_size]),
                 bytes_used: header_size + 1,
             })
         }
@@ -71,7 +72,7 @@ pub fn decode_literals(data: &[u8]) -> Result<LiteralsSection> {
             };
 
             Ok(LiteralsSection {
-                literals,
+                literals: Cow::Owned(literals),
                 bytes_used: header_size + comp_size,
             })
         }
