@@ -120,12 +120,58 @@ impl MatchConfig {
 /// - **BT\* strategies**: interleaved binary-tree nodes. Node at position `p` uses
 ///   `chain[2 * (p & chain_mask)]` (left child) and `chain[2 * (p & chain_mask) + 1]`
 ///   (right child). Allocated at **double** the normal size for these strategies.
+/// 16-slot cache-colocated row for the NEON/SWAR row-based hash matcher (L5-9).
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Row16 {
+    tags: [u8; 16],
+    entries: [u32; 16],
+    head: u32,
+}
+
+impl Default for Row16 {
+    fn default() -> Self {
+        Self {
+            tags: [0; 16],
+            entries: [0; 16],
+            head: 0,
+        }
+    }
+}
+
+/// 32-slot cache-colocated row for the NEON/SWAR row-based hash matcher (L10-12).
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Row32 {
+    tags: [u8; 32],
+    entries: [u32; 32],
+    head: u32,
+}
+
+impl Default for Row32 {
+    fn default() -> Self {
+        Self {
+            tags: [0; 32],
+            entries: [0; 32],
+            head: 0,
+        }
+    }
+}
+
 pub struct MatchFinder {
     cfg: MatchConfig,
-    /// Hash table: most-recent absolute position for a 4-byte fingerprint.
+    /// Hash table: most-recent absolute position (Fast/DFast/BT).
     hash_table: Vec<u32>,
-    /// Secondary table (chain / long-hash / BT nodes — see struct doc).
+    /// Secondary table (DFast long hash / BT interleaved nodes).
     chain: Vec<u32>,
+    /// Packed 16-slot rows for Greedy/Lazy/Lazy2 (`search_log <= 4`).
+    rows16: Vec<Row16>,
+    /// Packed 32-slot rows for Lazy2 (`search_log >= 5`).
+    rows32: Vec<Row32>,
+    /// Log2 of number of rows for row-based matcher.
+    row_log: usize,
+    /// Log2 of row width (`4` => 16 slots/row, `5` => 32 slots/row).
+    row_width_log: usize,
     /// `(1 << cfg.chain_log) - 1` — mask for the node/slot index.
     chain_mask: usize,
     /// `1 << cfg.window_log` — maximum match offset allowed.
@@ -152,6 +198,10 @@ impl MatchFinder {
             cfg: cfg.clone(),
             hash_table: Vec::new(),
             chain: Vec::new(),
+            rows16: Vec::new(),
+            rows32: Vec::new(),
+            row_log: 0,
+            row_width_log: 4,
             chain_mask: 0,
             window_size: 0,
         };
@@ -178,6 +228,43 @@ impl MatchFinder {
             effective.chain_log = effective.chain_log.min(size_log);
         }
 
+        self.cfg = effective.clone();
+        self.window_size = 1usize << cfg.window_log;
+
+        if matches!(
+            effective.strategy,
+            Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2
+        ) {
+            // Row-based SWAR/NEON hash matcher: 16 slots/row (L5-9) or 32 slots/row (L10-12).
+            let row_width_log = if effective.search_log >= 5 { 5 } else { 4 };
+            let row_log = effective.hash_log.saturating_sub(row_width_log).max(8);
+            let num_rows = 1usize << row_log;
+
+            self.row_log = row_log;
+            self.row_width_log = row_width_log;
+            self.chain_mask = 0;
+
+            // Only `tags` (0 = empty) and `head` need zeroing — `entries` are guarded by tags.
+            if row_width_log == 4 {
+                if self.rows16.len() < num_rows {
+                    self.rows16.resize(num_rows, Row16::default());
+                }
+                for row in &mut self.rows16[..num_rows] {
+                    row.tags = [0; 16];
+                    row.head = 0;
+                }
+            } else {
+                if self.rows32.len() < num_rows {
+                    self.rows32.resize(num_rows, Row32::default());
+                }
+                for row in &mut self.rows32[..num_rows] {
+                    row.tags = [0; 32];
+                    row.head = 0;
+                }
+            }
+            return;
+        }
+
         let table_size = 1usize << effective.hash_log;
         let chain_slots = 1usize << effective.chain_log;
         let chain_size = match effective.strategy {
@@ -187,9 +274,7 @@ impl MatchFinder {
             _ => chain_slots,
         };
 
-        self.cfg = effective;
         self.chain_mask = chain_slots - 1;
-        self.window_size = 1usize << cfg.window_log;
 
         if self.hash_table.len() == table_size {
             self.hash_table.fill(u32::MAX);
@@ -500,75 +585,169 @@ impl MatchFinder {
         if best_len >= min_match { best_len } else { 0 }
     }
 
-    /// Insert absolute position `pos` into the hash table and return the previous entry.
-    #[inline]
-    fn insert(&mut self, data: &[u8], pos: usize) -> u32 {
-        let h = self.hash_mml(data, pos);
-        let prev = self.hash_table[h];
-        self.hash_table[h] = pos as u32;
-        self.chain[pos & self.chain_mask] = prev;
-        prev
+    /// Compute `(row_idx, tag)` for the row-based hash matcher (`tag` in `0x80..=0xFF`).
+    #[inline(always)]
+    fn row_hash(&self, data: &[u8], pos: usize) -> (usize, u8) {
+        let h = if pos + 8 <= data.len() {
+            let word = load_u64(data, pos);
+            match self.cfg.min_match {
+                0..=4 => (word as u32 as u64).wrapping_mul(HASH_PRIME),
+                5 => (word << 24).wrapping_mul(PRIME5BYTES),
+                6 => (word << 16).wrapping_mul(PRIME6BYTES),
+                7 => (word << 8).wrapping_mul(PRIME7BYTES),
+                _ => word.wrapping_mul(PRIME8BYTES),
+            }
+        } else {
+            (load_u32(data, pos) as u64).wrapping_mul(HASH_PRIME)
+        };
+        let row_idx = (h >> (64 - self.row_log)) as usize;
+        let tag = ((h >> (64 - self.row_log - 8)) as u8) | 0x80;
+        (row_idx, tag)
     }
 
-    /// Find the best match starting at absolute position `pos` in `data`.
-    ///
-    /// `data` should be `&full_frame_data[..block_end]` so that `data.len()` bounds
-    /// the maximum match length to the current block.
-    pub fn find_match(&mut self, data: &[u8], pos: usize) -> Option<Match> {
+    /// Insert `pos` into the row-based hash table without searching.
+    #[inline(always)]
+    fn row_insert(&mut self, data: &[u8], pos: usize) {
+        let (row_idx, tag) = self.row_hash(data, pos);
+        if self.row_width_log == 4 {
+            let row = unsafe { self.rows16.get_unchecked_mut(row_idx) };
+            let new_head = (row.head.wrapping_sub(1) & 15) as usize;
+            row.head = new_head as u32;
+            row.tags[new_head] = tag;
+            row.entries[new_head] = pos as u32;
+        } else {
+            let row = unsafe { self.rows32.get_unchecked_mut(row_idx) };
+            let new_head = (row.head.wrapping_sub(1) & 31) as usize;
+            row.head = new_head as u32;
+            row.tags[new_head] = tag;
+            row.entries[new_head] = pos as u32;
+        }
+    }
+
+    /// Search row for best match at `pos` using SIMD/SWAR tag matching, then insert `pos`.
+    #[inline]
+    fn row_find_match(&mut self, data: &[u8], pos: usize) -> Option<Match> {
         if pos + 4 > data.len() {
             return None;
         }
 
-        let mut candidate = self.insert(data, pos);
-        let mut best_len = 0usize;
-        let mut best_off = 0usize;
+        let (row_idx, tag) = self.row_hash(data, pos);
         let max_offset = self.window_size;
-        let needle = load_u32(data, pos);
         let max_len = (data.len() - pos).min(self.cfg.max_match);
         let nice_len = self.cfg.target_length.max(64).min(max_len);
-        let mut best_end_byte = 0u8;
-        let chain_mask = self.chain_mask;
-        let chain = &self.chain;
+        let min_match = self.cfg.min_match;
 
-        for _ in 0..self.cfg.search_depth() {
-            if candidate == u32::MAX {
-                break;
-            }
-            let cand_pos = candidate as usize;
-            if cand_pos >= pos || pos - cand_pos > max_offset {
-                break;
-            }
+        let mut best_len = 0usize;
+        let mut best_off = 0usize;
 
-            // Fast tail-byte filter once we already have a match: rejects shorter candidates in 1 compare.
-            if best_len >= 4 && best_len < max_len && data[cand_pos + best_len] != best_end_byte {
-                candidate = chain[cand_pos & chain_mask];
-                continue;
-            }
+        if self.row_width_log == 4 {
+            let row = unsafe { self.rows16.get_unchecked_mut(row_idx) };
+            let head = row.head as usize;
+            let mut matches = match_tags_16(row.tags.as_ptr(), tag).rotate_right(head as u32) as u32;
 
-            // Check first 4 bytes quickly
-            if load_u32(data, cand_pos) != needle {
-                candidate = chain[cand_pos & chain_mask];
-                continue;
-            }
+            if matches != 0 {
+                let needle = load_u32(data, pos);
+                let mut best_end_byte = 0u8;
+                while matches != 0 {
+                    let rel = matches.trailing_zeros() as usize;
+                    matches &= matches - 1;
+                    let slot = (head + rel) & 15;
+                    let cand_pos = row.entries[slot] as usize;
 
-            // Extend match
-            let len = match_length(data, cand_pos, pos, max_len);
-
-            if len > best_len {
-                best_len = len;
-                best_off = pos - cand_pos;
-                if best_len >= nice_len {
-                    break;
+                    if cand_pos >= pos || pos - cand_pos > max_offset {
+                        continue;
+                    }
+                    if best_len >= 4
+                        && best_len < max_len
+                        && unsafe { *data.get_unchecked(cand_pos + best_len) != best_end_byte }
+                    {
+                        continue;
+                    }
+                    if load_u32(data, cand_pos) != needle {
+                        continue;
+                    }
+                    let len = match_length(data, cand_pos, pos, max_len);
+                    let off = pos - cand_pos;
+                    if len > best_len
+                        && (best_len == 0
+                            || prefer_match(
+                                Match { offset: off, length: len },
+                                Match { offset: best_off, length: best_len },
+                            ))
+                    {
+                        best_len = len;
+                        best_off = off;
+                        if best_len >= nice_len {
+                            break;
+                        }
+                        if best_len < max_len {
+                            best_end_byte = unsafe { *data.get_unchecked(pos + best_len) };
+                        }
+                    }
                 }
-                if best_len < max_len {
-                    best_end_byte = data[pos + best_len];
+            }
+
+            let new_head = head.wrapping_sub(1) & 15;
+            row.head = new_head as u32;
+            row.tags[new_head] = tag;
+            row.entries[new_head] = pos as u32;
+        } else {
+            let row = unsafe { self.rows32.get_unchecked_mut(row_idx) };
+            let head = row.head as usize;
+            let tags_ptr = row.tags.as_ptr();
+            let lo = match_tags_16(tags_ptr, tag) as u32;
+            let hi = match_tags_16(unsafe { tags_ptr.add(16) }, tag) as u32;
+            let mut matches = (lo | (hi << 16)).rotate_right(head as u32);
+
+            if matches != 0 {
+                let needle = load_u32(data, pos);
+                let mut best_end_byte = 0u8;
+                while matches != 0 {
+                    let rel = matches.trailing_zeros() as usize;
+                    matches &= matches - 1;
+                    let slot = (head + rel) & 31;
+                    let cand_pos = row.entries[slot] as usize;
+
+                    if cand_pos >= pos || pos - cand_pos > max_offset {
+                        continue;
+                    }
+                    if best_len >= 4
+                        && best_len < max_len
+                        && unsafe { *data.get_unchecked(cand_pos + best_len) != best_end_byte }
+                    {
+                        continue;
+                    }
+                    if load_u32(data, cand_pos) != needle {
+                        continue;
+                    }
+                    let len = match_length(data, cand_pos, pos, max_len);
+                    let off = pos - cand_pos;
+                    if len > best_len
+                        && (best_len == 0
+                            || prefer_match(
+                                Match { offset: off, length: len },
+                                Match { offset: best_off, length: best_len },
+                            ))
+                    {
+                        best_len = len;
+                        best_off = off;
+                        if best_len >= nice_len {
+                            break;
+                        }
+                        if best_len < max_len {
+                            best_end_byte = unsafe { *data.get_unchecked(pos + best_len) };
+                        }
+                    }
                 }
             }
 
-            candidate = chain[cand_pos & chain_mask];
+            let new_head = head.wrapping_sub(1) & 31;
+            row.head = new_head as u32;
+            row.tags[new_head] = tag;
+            row.entries[new_head] = pos as u32;
         }
 
-        if best_len >= self.cfg.min_match {
+        if best_len >= min_match {
             Some(Match {
                 offset: best_off,
                 length: best_len,
@@ -578,18 +757,40 @@ impl MatchFinder {
         }
     }
 
-    /// Register positions in a matched run so the hash table stays up-to-date.
-    ///
-    /// `data` should be `&full_frame_data[..block_end]`.
+    /// Find the best match starting at absolute position `pos` in `data`.
+    pub fn find_match(&mut self, data: &[u8], pos: usize) -> Option<Match> {
+        self.row_find_match(data, pos)
+    }
+
+    /// Register positions in a matched run so the row-based hash table stays up-to-date.
     pub fn skip(&mut self, data: &[u8], pos: usize, length: usize) {
-        let sparse_step = match length {
-            0..=24 => 1,
-            25..=96 => 2,
-            97..=256 => 4,
-            _ => 8,
+        let (dense_prefix, dense_suffix, sparse_step) = match self.cfg.strategy {
+            Strategy::Greedy => {
+                let step = match length {
+                    0..=32 => 2,
+                    33..=128 => 4,
+                    _ => 8,
+                };
+                (2usize, 2usize, step)
+            }
+            Strategy::Lazy => {
+                let step = match length {
+                    0..=48 => 2,
+                    49..=160 => 4,
+                    _ => 8,
+                };
+                (3usize, 3usize, step)
+            }
+            _ => {
+                let step = match length {
+                    0..=24 => 1,
+                    25..=96 => 2,
+                    97..=256 => 4,
+                    _ => 8,
+                };
+                (6usize, 6usize, step)
+            }
         };
-        let dense_prefix = 8usize;
-        let dense_suffix = 8usize;
         let Some(valid_len) = data.len().checked_sub(pos + 4).map(|tail| tail + 1) else {
             return;
         };
@@ -597,20 +798,53 @@ impl MatchFinder {
         let prefix_end = dense_prefix.min(limit);
 
         for i in 0..prefix_end {
-            self.insert(data, pos + i);
+            self.row_insert(data, pos + i);
         }
 
         let middle_end = length.saturating_sub(dense_suffix).min(limit);
         if prefix_end < middle_end {
             let middle_start = prefix_end.next_multiple_of(sparse_step);
             for i in (middle_start..middle_end).step_by(sparse_step) {
-                self.insert(data, pos + i);
+                self.row_insert(data, pos + i);
             }
         }
 
         for i in middle_end.max(prefix_end)..limit {
-            self.insert(data, pos + i);
+            self.row_insert(data, pos + i);
         }
+    }
+}
+
+/// Compare 16 tag bytes in parallel against `tag`, returning a 16-bit bitmask of matching lanes.
+#[inline(always)]
+fn match_tags_16(tags: *const u8, tag: u8) -> u16 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        const BIT_MASK: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let v = vld1q_u8(tags);
+        let eq = vceqq_u8(v, vdupq_n_u8(tag));
+        let masked = vandq_u8(eq, vld1q_u8(BIT_MASK.as_ptr()));
+        let lo = vaddv_u8(vget_low_u8(masked)) as u16;
+        let hi = vaddv_u8(vget_high_u8(masked)) as u16;
+        lo | (hi << 8)
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        let mut mask = 0u16;
+        let spread = 0x0101_0101_0101_0101u64.wrapping_mul(tag as u64);
+        for half in 0..2usize {
+            let word = u64::from_le(tags.add(half * 8).cast::<u64>().read_unaligned());
+            let x = word ^ spread;
+            let mut eq = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+            while eq != 0 {
+                let lane = (eq.trailing_zeros() >> 3) as usize;
+                mask |= 1u16 << (half * 8 + lane);
+                eq &= eq - 1;
+            }
+        }
+        mask
     }
 }
 
@@ -772,7 +1006,94 @@ pub fn parse_ranges(
     }
 }
 
-/// Greedy LZ77: take the first match found at each position.
+/// Update the 3 repeat-offset history registers per RFC 8878 §3.1.1.5.
+#[inline(always)]
+fn update_repcodes(rep: &mut [usize; 3], offset: usize, has_literals: bool) {
+    if has_literals {
+        if offset == rep[0] {
+            return;
+        }
+        if offset == rep[1] {
+            rep.swap(0, 1);
+            return;
+        }
+        if offset == rep[2] {
+            let o = rep[2];
+            rep[2] = rep[1];
+            rep[1] = rep[0];
+            rep[0] = o;
+            return;
+        }
+    } else if offset == rep[1] {
+        rep.swap(0, 1);
+        return;
+    } else if offset == rep[2] {
+        let o = rep[2];
+        rep[2] = rep[1];
+        rep[1] = rep[0];
+        rep[0] = o;
+        return;
+    }
+    rep[2] = rep[1];
+    rep[1] = rep[0];
+    rep[0] = offset;
+}
+
+/// Probe a single candidate repeat offset at `pos`, returning a match if length >= 4.
+#[inline(always)]
+fn probe_rep_offset(
+    data: &[u8],
+    pos: usize,
+    end: usize,
+    offset: usize,
+    max_match: usize,
+) -> Option<Match> {
+    if offset == 0 || pos < offset || pos + 4 > end {
+        return None;
+    }
+    let cand = pos - offset;
+    if load_u32(data, cand) != load_u32(data, pos) {
+        return None;
+    }
+    let max_len = (end - pos).min(max_match);
+    let len = match_length(data, cand, pos, max_len);
+    Some(Match { offset, length: len })
+}
+
+/// Compare two matches, giving repeat-offset matches a 1-bit offset cost advantage.
+#[inline(always)]
+fn prefer_match_rep(new: Match, new_is_rep: bool, old: Match, old_is_rep: bool) -> bool {
+    let new_bits = if new_is_rep {
+        1
+    } else {
+        offset_code_bits(new.offset) as i32
+    };
+    let old_bits = if old_is_rep {
+        1
+    } else {
+        offset_code_bits(old.offset) as i32
+    };
+    4 * new.length as i32 > 4 * old.length as i32 + (new_bits - old_bits)
+}
+
+/// Choose the better of an optional hash match and an optional repeat-offset match at the same position.
+#[inline(always)]
+fn pick_best_candidate(hash_m: Option<Match>, rep_m: Option<Match>) -> Option<(Match, bool)> {
+    match (hash_m, rep_m) {
+        (Some(hm), Some(rm)) => {
+            if prefer_match_rep(rm, true, hm, false) {
+                Some((rm, true))
+            } else {
+                Some((hm, false))
+            }
+        }
+        (None, Some(rm)) => Some((rm, true)),
+        (Some(hm), None) => Some((hm, false)),
+        (None, None) => None,
+    }
+}
+
+/// Greedy LZ77: take the first match found at each position, with repcode probing.
 fn parse_ranges_greedy(
     full_data: &[u8],
     start: usize,
@@ -783,29 +1104,67 @@ fn parse_ranges_greedy(
     // Expose only data up to `end` so `data.len()` naturally bounds match lengths
     // to the current block while still allowing lookback into previous blocks.
     let data = &full_data[..end];
-    let cfg = finder.cfg.clone();
+    let min_match = finder.cfg.min_match;
+    let max_match = finder.cfg.max_match;
     let mut pos = start;
     let mut lit_start = start;
+    let mut rep = [1usize, 4, 8];
+
     while pos < end {
         if pos + 4 > end {
             // Not enough bytes left in block for a match; emit tail as literals.
             break;
         }
 
-        match finder.find_match(data, pos) {
-            Some(m) if m.length >= cfg.min_match => {
-                if pos > lit_start {
-                    sink.literals(lit_start, pos);
+        let active_rep = if pos > lit_start { rep[0] } else { rep[1] };
+        let rep_m = probe_rep_offset(data, pos, end, active_rep, max_match);
+        let chosen = if let Some(rm) = rep_m {
+            if rm.length >= 12 {
+                finder.row_insert(data, pos);
+                Some((rm, true))
+            } else {
+                let hash_m = finder.row_find_match(data, pos).filter(|m| m.length >= min_match);
+                pick_best_candidate(hash_m, Some(rm))
+            }
+        } else {
+            finder
+                .row_find_match(data, pos)
+                .filter(|m| m.length >= min_match)
+                .map(|m| (m, false))
+        };
+
+        if let Some((mut m, is_rep)) = chosen {
+            let mut m_pos = pos;
+            while m_pos > lit_start
+                && m_pos > m.offset
+                && m.length < max_match
+                && unsafe {
+                    *data.get_unchecked(m_pos - 1) == *data.get_unchecked(m_pos - m.offset - 1)
                 }
-                sink.matched(pos, m.offset, m.length);
-                // Skip matched positions (already inserted current pos)
-                finder.skip(data, pos + 1, m.length - 1);
-                pos += m.length;
-                lit_start = pos;
+            {
+                if is_rep && m_pos - 1 == lit_start {
+                    break;
+                }
+                m_pos -= 1;
+                m.length += 1;
             }
-            _ => {
-                pos += 1;
+
+            let has_lits = m_pos > lit_start;
+            if has_lits {
+                sink.literals(lit_start, m_pos);
             }
+            sink.matched(m_pos, m.offset, m.length);
+            update_repcodes(&mut rep, m.offset, has_lits);
+
+            let match_end = m_pos + m.length;
+            let skip_start = pos + 1;
+            if skip_start < match_end {
+                finder.skip(data, skip_start, match_end - skip_start);
+            }
+            pos = match_end;
+            lit_start = pos;
+        } else {
+            pos += 1;
         }
     }
 
@@ -1110,68 +1469,79 @@ fn parse_ranges_lazy(
     max_lookahead: usize,
 ) {
     let data = &full_data[..end];
-    let target_length = finder.cfg.target_length;
+    let early_accept = finder.cfg.target_length.max(64);
+    let max_match = finder.cfg.max_match;
     let mut pos = start;
     let mut lit_start = start;
+    let mut rep = [1usize, 4, 8];
+
     while pos < end {
         if pos + 4 > end {
             break;
         }
 
-        let Some(m0) = finder.find_match(data, pos) else {
+        let active_rep = if pos > lit_start { rep[0] } else { rep[1] };
+        let rep0_m = probe_rep_offset(data, pos, end, active_rep, max_match);
+        let hash0_m = finder.row_find_match(data, pos);
+        let Some((mut best, mut best_is_rep)) = pick_best_candidate(hash0_m, rep0_m) else {
             pos += 1;
             continue;
         };
 
-        // Early accept: match is long enough to skip lookahead entirely.
-        if target_length > 0 && m0.length >= target_length {
-            if lit_start < pos {
-                sink.literals(lit_start, pos);
-            }
-            sink.matched(pos, m0.offset, m0.length);
-            finder.skip(data, pos + 1, m0.length - 1);
-            pos += m0.length;
-            lit_start = pos;
-            continue;
-        }
-
-        let mut best = m0;
         let mut best_pos = pos;
-        let mut lookahead_called = 0usize;
+        let mut last_inserted = pos;
 
-        // Try lookahead positions.
-        'lookahead: for la in 1..=max_lookahead {
-            let la_pos = pos + la;
-            if la_pos + 4 > end {
+        // Cascading lazy lookahead: keep advancing as long as pos+1..=pos+max_lookahead improves best.
+        while best.length < early_accept {
+            let mut improved = false;
+            for la in 1..=max_lookahead {
+                let cand_pos = best_pos + la;
+                if cand_pos + 4 > end {
+                    break;
+                }
+                let hash_m = finder.row_find_match(data, cand_pos);
+                last_inserted = cand_pos;
+                // cand_pos > best_pos >= lit_start so rep[0] is always valid here.
+                let rep_m = probe_rep_offset(data, cand_pos, end, rep[0], max_match);
+                if let Some((cand, cand_is_rep)) = pick_best_candidate(hash_m, rep_m) {
+                    if prefer_match_rep(cand, cand_is_rep, best, best_is_rep) {
+                        best = cand;
+                        best_pos = cand_pos;
+                        best_is_rep = cand_is_rep;
+                        improved = true;
+                        break;
+                    }
+                }
+            }
+            if !improved {
                 break;
             }
-            // find_match inserts la_pos into the hash table as a side effect.
-            if let Some(m) = finder.find_match(data, la_pos) {
-                if target_length > 0 && m.length >= target_length {
-                    // Early accept from lookahead — use this match immediately.
-                    best = m;
-                    best_pos = la_pos;
-                    lookahead_called = la;
-                    break 'lookahead;
-                }
-                if prefer_match(m, best) {
-                    best = m;
-                    best_pos = la_pos;
-                }
-            }
-            lookahead_called = la;
         }
 
-        // Emit literals up to the winning match position.
-        if lit_start < best_pos {
+        // Backward extension recovers literals already covered by the winning match.
+        while best_pos > lit_start
+            && best_pos > best.offset
+            && best.length < max_match
+            && unsafe {
+                *data.get_unchecked(best_pos - 1)
+                    == *data.get_unchecked(best_pos - best.offset - 1)
+            }
+        {
+            if best_is_rep && best_pos - 1 == lit_start {
+                break;
+            }
+            best_pos -= 1;
+            best.length += 1;
+        }
+
+        let has_lits = lit_start < best_pos;
+        if has_lits {
             sink.literals(lit_start, best_pos);
         }
         sink.matched(best_pos, best.offset, best.length);
+        update_repcodes(&mut rep, best.offset, has_lits);
 
-        // Skip match interior. Positions pos..=pos+lookahead_called were already
-        // inserted by find_match calls above, so start the skip after them to
-        // avoid creating self-loops in the chain array.
-        let skip_start = pos + lookahead_called + 1;
+        let skip_start = (last_inserted + 1).max(best_pos + 1);
         let match_end = best_pos + best.length;
         if skip_start < match_end {
             finder.skip(data, skip_start, match_end - skip_start);
