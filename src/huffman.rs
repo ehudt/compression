@@ -38,19 +38,36 @@ pub struct HuffmanTable {
 /// Fast flat lookup table for Huffman decoding (`2^max_bits` entries).
 ///
 /// Built once per Huffman header and reused across all 4 streams and treeless blocks.
+/// Packed as `u16`: low byte = `symbol`, high byte = `code_length` (guaranteed `1..=max_bits`).
 #[derive(Debug, Clone)]
 pub struct HuffmanDecodeTable {
     pub max_bits: u8,
-    /// Flat lookup indexed by top `max_bits` bits: `(symbol, code_length)`.
-    pub entries: Vec<(u8, u8)>,
+    /// Flat lookup indexed by top `max_bits` bits: `(len << 8) | sym`.
+    pub entries: Vec<u16>,
+    /// True when every entry has `len >= 1` (guaranteed for complete zstd trees).
+    pub complete: bool,
 }
 
 impl HuffmanDecodeTable {
     /// Build a flat decode table from a `HuffmanTable`.
     pub fn from_huffman_table(table: &HuffmanTable) -> Self {
+        let mut dt = Self {
+            max_bits: 0,
+            entries: Vec::new(),
+            complete: false,
+        };
+        dt.rebuild_from(table);
+        dt
+    }
+
+    /// Rebuild this decode table in-place from `table`, reusing its `Vec` allocation.
+    pub fn rebuild_from(&mut self, table: &HuffmanTable) {
         let max_bits = table.max_bits;
         let table_size = 1usize << max_bits;
-        let mut entries = vec![(0u8, 0u8); table_size];
+        self.max_bits = max_bits;
+        self.entries.clear();
+        self.entries.resize(table_size, 0u16);
+        let mut filled = 0usize;
         for sym in 0..MAX_SYMBOLS {
             let len = table.lengths[sym];
             if len == 0 {
@@ -59,11 +76,11 @@ impl HuffmanDecodeTable {
             let shift = max_bits - len;
             let base = (table.codes[sym] as usize) << shift;
             let fill = 1usize << shift;
-            for i in 0..fill {
-                entries[base | i] = (sym as u8, len);
-            }
+            let packed = ((len as u16) << 8) | (sym as u16);
+            self.entries[base..base + fill].fill(packed);
+            filled += fill;
         }
-        Self { max_bits, entries }
+        self.complete = filled == table_size;
     }
 
     /// Decode a single backward Huffman bitstream of exact `expected_count` symbols directly into `out`.
@@ -85,34 +102,36 @@ impl HuffmanDecodeTable {
         let mut reader = BitReader::new(stream);
         reader.reload();
 
-        out.reserve(expected_count);
+        out.reserve(expected_count + 4);
         let start_len = out.len();
+        let out_ptr = out.as_mut_ptr();
         let mut written = 0usize;
 
-        // Fast 4-symbol unrolled loop: 4 * 11 = 44 bits <= 57 bits guaranteed after reload().
-        while written + 4 <= expected_count && reader.bits_left() >= 4 * max_bits {
-            let (s0, l0) = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
-            reader.skip_bits(l0 as u32);
-            let (s1, l1) = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
-            reader.skip_bits(l1 as u32);
-            let (s2, l2) = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
-            reader.skip_bits(l2 as u32);
-            let (s3, l3) = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
-            reader.skip_bits(l3 as u32);
-            reader.reload();
+        if self.complete {
+            // Fast branchless 4-symbol unrolled loop while ptr >= 8 (guarantees >= 64 bits left).
+            while written + 4 <= expected_count && reader.ptr() >= 8 {
+                let e0 = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
+                reader.skip_bits((e0 >> 8) as u32);
+                let e1 = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
+                reader.skip_bits((e1 >> 8) as u32);
+                let e2 = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
+                reader.skip_bits((e2 >> 8) as u32);
+                let e3 = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
+                reader.skip_bits((e3 >> 8) as u32);
+                reader.reload_fast();
 
-            if (l0 == 0) | (l1 == 0) | (l2 == 0) | (l3 == 0) {
-                return Err(ZstdError::HuffmanError("invalid Huffman code during decode"));
+                let word = (e0 & 0xFF) as u32
+                    | (((e1 & 0xFF) as u32) << 8)
+                    | (((e2 & 0xFF) as u32) << 16)
+                    | (((e3 & 0xFF) as u32) << 24);
+                unsafe {
+                    out_ptr
+                        .add(start_len + written)
+                        .cast::<u32>()
+                        .write_unaligned(word.to_le());
+                }
+                written += 4;
             }
-
-            unsafe {
-                let dst = out.as_mut_ptr().add(start_len + written);
-                *dst = s0;
-                *dst.add(1) = s1;
-                *dst.add(2) = s2;
-                *dst.add(3) = s3;
-            }
-            written += 4;
         }
 
         // Tail loop for remaining symbols
@@ -121,16 +140,17 @@ impl HuffmanDecodeTable {
             if reader.is_empty() {
                 return Err(ZstdError::HuffmanError("unexpected end of Huffman bitstream"));
             }
-            let (sym, len) = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
+            let e = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
+            let len = (e >> 8) as u32;
             if len == 0 {
                 return Err(ZstdError::HuffmanError("invalid Huffman code during decode"));
             }
-            if reader.bits_left() < len as u32 {
+            if reader.bits_left() < len {
                 return Err(ZstdError::HuffmanError("Huffman bitstream overrun"));
             }
-            reader.skip_bits(len as u32);
+            reader.skip_bits(len);
             unsafe {
-                *out.as_mut_ptr().add(start_len + written) = sym;
+                *out_ptr.add(start_len + written) = e as u8;
             }
             written += 1;
         }
@@ -161,8 +181,14 @@ impl HuffmanDecodeTable {
         let c3 = per.min(total_regen.saturating_sub(c1 + c2));
         let c4 = total_regen.saturating_sub(c1 + c2 + c3);
 
-        // If any stream is very short, fall back to sequential per-stream decode
-        if c4 < 8 || s1.is_empty() || s2.is_empty() || s3.is_empty() || s4.is_empty() {
+        // If any stream is very short or table incomplete, fall back to sequential decode
+        if !self.complete
+            || c4 < 8
+            || s1.is_empty()
+            || s2.is_empty()
+            || s3.is_empty()
+            || s4.is_empty()
+        {
             self.decode_stream_into(s1, c1, out)?;
             self.decode_stream_into(s2, c2, out)?;
             self.decode_stream_into(s3, c3, out)?;
@@ -182,7 +208,7 @@ impl HuffmanDecodeTable {
         r3.reload();
         r4.reload();
 
-        out.reserve(total_regen);
+        out.reserve(total_regen + 4);
         let base = out.len();
         let out_ptr = out.as_mut_ptr();
         let o1 = base;
@@ -191,80 +217,81 @@ impl HuffmanDecodeTable {
         let o4 = base + c1 + c2 + c3;
 
         let mut i = 0usize;
-        let min_bits = 4 * max_bits;
-        // Interleave 4 symbols x 4 streams = 16 literals per outer iteration.
+        // Branchless 4-stream x 4-symbol ILP loop (16 literals per iteration, 4 u32 stores).
+        // Checking ptr >= 8 guarantees >= 64 bits left in every reader with zero reload branches.
         while i + 4 <= c4
-            && r1.bits_left() >= min_bits
-            && r2.bits_left() >= min_bits
-            && r3.bits_left() >= min_bits
-            && r4.bits_left() >= min_bits
+            && r1.ptr() >= 8
+            && r2.ptr() >= 8
+            && r3.ptr() >= 8
+            && r4.ptr() >= 8
         {
-            let mut bad = 0u8;
-            macro_rules! step {
-                ($r:expr, $off:expr, $k:expr) => {{
-                    let (sym, len) = unsafe { *entries.get_unchecked($r.peek_bits(max_bits)) };
-                    $r.skip_bits(len as u32);
-                    bad |= u8::from(len == 0);
-                    unsafe {
-                        *out_ptr.add($off + i + $k) = sym;
-                    }
+            macro_rules! dec1 {
+                ($r:expr) => {{
+                    let e = unsafe { *entries.get_unchecked($r.peek_bits(max_bits)) };
+                    $r.skip_bits((e >> 8) as u32);
+                    (e & 0xFF) as u32
                 }};
             }
 
-            step!(r1, o1, 0);
-            step!(r2, o2, 0);
-            step!(r3, o3, 0);
-            step!(r4, o4, 0);
+            let mut w1 = dec1!(r1);
+            let mut w2 = dec1!(r2);
+            let mut w3 = dec1!(r3);
+            let mut w4 = dec1!(r4);
 
-            step!(r1, o1, 1);
-            step!(r2, o2, 1);
-            step!(r3, o3, 1);
-            step!(r4, o4, 1);
+            w1 |= dec1!(r1) << 8;
+            w2 |= dec1!(r2) << 8;
+            w3 |= dec1!(r3) << 8;
+            w4 |= dec1!(r4) << 8;
 
-            step!(r1, o1, 2);
-            step!(r2, o2, 2);
-            step!(r3, o3, 2);
-            step!(r4, o4, 2);
+            w1 |= dec1!(r1) << 16;
+            w2 |= dec1!(r2) << 16;
+            w3 |= dec1!(r3) << 16;
+            w4 |= dec1!(r4) << 16;
 
-            step!(r1, o1, 3);
-            step!(r2, o2, 3);
-            step!(r3, o3, 3);
-            step!(r4, o4, 3);
+            w1 |= dec1!(r1) << 24;
+            w2 |= dec1!(r2) << 24;
+            w3 |= dec1!(r3) << 24;
+            w4 |= dec1!(r4) << 24;
 
-            r1.reload();
-            r2.reload();
-            r3.reload();
-            r4.reload();
+            r1.reload_fast();
+            r2.reload_fast();
+            r3.reload_fast();
+            r4.reload_fast();
 
-            if bad != 0 {
-                return Err(ZstdError::HuffmanError("invalid Huffman code during 4-stream decode"));
+            unsafe {
+                out_ptr.add(o1 + i).cast::<u32>().write_unaligned(w1.to_le());
+                out_ptr.add(o2 + i).cast::<u32>().write_unaligned(w2.to_le());
+                out_ptr.add(o3 + i).cast::<u32>().write_unaligned(w3.to_le());
+                out_ptr.add(o4 + i).cast::<u32>().write_unaligned(w4.to_le());
             }
             i += 4;
         }
 
         // Finish remaining tail of each of the 4 streams
-        let finish_tail = |reader: &mut BitReader, start_idx: usize, count: usize, dst_off: usize| -> Result<()> {
-            let mut k = start_idx;
-            while k < count {
-                reader.reload();
-                if reader.is_empty() {
-                    return Err(ZstdError::HuffmanError("unexpected end of Huffman bitstream"));
+        let finish_tail =
+            |reader: &mut BitReader, start_idx: usize, count: usize, dst_off: usize| -> Result<()> {
+                let mut k = start_idx;
+                while k < count {
+                    reader.reload();
+                    if reader.is_empty() {
+                        return Err(ZstdError::HuffmanError("unexpected end of Huffman bitstream"));
+                    }
+                    let e = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
+                    let len = (e >> 8) as u32;
+                    if len == 0 {
+                        return Err(ZstdError::HuffmanError("invalid Huffman code during decode"));
+                    }
+                    if reader.bits_left() < len {
+                        return Err(ZstdError::HuffmanError("Huffman bitstream overrun"));
+                    }
+                    reader.skip_bits(len);
+                    unsafe {
+                        *out_ptr.add(dst_off + k) = e as u8;
+                    }
+                    k += 1;
                 }
-                let (sym, len) = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
-                if len == 0 {
-                    return Err(ZstdError::HuffmanError("invalid Huffman code during decode"));
-                }
-                if reader.bits_left() < len as u32 {
-                    return Err(ZstdError::HuffmanError("Huffman bitstream overrun"));
-                }
-                reader.skip_bits(len as u32);
-                unsafe {
-                    *out_ptr.add(dst_off + k) = sym;
-                }
-                k += 1;
-            }
-            Ok(())
-        };
+                Ok(())
+            };
 
         finish_tail(&mut r1, i, c1, o1)?;
         finish_tail(&mut r2, i, c2, o2)?;

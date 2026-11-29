@@ -196,6 +196,7 @@ impl Default for Compressor {
 pub struct Decompressor {
     fse_tables: DecoderFseTables,
     prev_huff: Option<HuffmanDecodeTable>,
+    lit_scratch: Vec<u8>,
 }
 
 impl Decompressor {
@@ -216,12 +217,19 @@ impl Decompressor {
         output.clear();
         self.fse_tables = DecoderFseTables::default();
         self.prev_huff = None;
-        decompress_into_with_state(input, &mut self.fse_tables, &mut self.prev_huff, output)
+        decompress_into_with_state(
+            input,
+            &mut self.fse_tables,
+            &mut self.prev_huff,
+            &mut self.lit_scratch,
+            output,
+        )
     }
 }
 
 thread_local! {
     static TLS_COMPRESSOR: RefCell<Compressor> = RefCell::new(Compressor::new());
+    static TLS_DECOMPRESSOR: RefCell<Decompressor> = RefCell::new(Decompressor::new());
 }
 
 /// Compress `input` into a zstd frame using the given compression level (1-22).
@@ -270,17 +278,20 @@ fn repeated_byte(data: &[u8]) -> Option<u8> {
 
 /// Decompress a zstd frame from `input`.
 pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
-    let mut fse_tables = DecoderFseTables::default();
-    let mut prev_huff: Option<HuffmanDecodeTable> = None;
-    decompress_into_with_state(input, &mut fse_tables, &mut prev_huff, &mut output)?;
-    Ok(output)
+    TLS_DECOMPRESSOR.with(|cell| {
+        if let Ok(mut decomp) = cell.try_borrow_mut() {
+            decomp.decompress(input)
+        } else {
+            Decompressor::new().decompress(input)
+        }
+    })
 }
 
 fn decompress_into_with_state(
     input: &[u8],
     fse_tables: &mut DecoderFseTables,
     prev_huff: &mut Option<HuffmanDecodeTable>,
+    lit_scratch: &mut Vec<u8>,
     output: &mut Vec<u8>,
 ) -> Result<()> {
     let mut pos = 0usize;
@@ -400,6 +411,7 @@ fn decompress_into_with_state(
             &mut repeat_offsets,
             fse_tables,
             prev_huff,
+            lit_scratch,
             output,
         )?;
 

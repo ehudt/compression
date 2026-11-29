@@ -773,6 +773,23 @@ impl<'a> BitReader<'a> {
             unsafe { u64::from_le(self.data.as_ptr().add(self.ptr).cast::<u64>().read_unaligned()) };
     }
 
+    /// Branchless fast reload when `self.ptr >= 8` (guarantees `go_back == full_bytes <= 7`).
+    #[inline(always)]
+    pub fn reload_fast(&mut self) {
+        debug_assert!(self.ptr >= 8 && self.bits_consumed < 64);
+        let full_bytes = (self.bits_consumed >> 3) as usize;
+        self.ptr -= full_bytes;
+        self.bits_consumed &= 7;
+        self.bit_container =
+            unsafe { u64::from_le(self.data.as_ptr().add(self.ptr).cast::<u64>().read_unaligned()) };
+    }
+
+    /// Current unread byte offset from the start of the bitstream (`>= 8` enables `reload_fast`).
+    #[inline(always)]
+    pub fn ptr(&self) -> usize {
+        self.ptr
+    }
+
     /// Peek at the next `n` bits (1..=57) from the HIGH end without advancing.
     #[inline(always)]
     pub fn peek_bits(&self, n: u32) -> usize {

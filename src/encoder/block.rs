@@ -187,10 +187,10 @@ fn should_validate_sequences() -> bool {
     cfg!(debug_assertions)
 }
 
-fn saved_encoder_to_decoder(t: &SavedEncoderFseTable) -> Option<SavedFseTable> {
+fn saved_encoder_to_decoder(t: &SavedEncoderFseTable, kind: u8) -> Option<SavedFseTable> {
     let ct = t.as_ref();
-    if let Some(sym) = ct.rle_symbol {
-        Some(SavedFseTable::Owned(crate::fse::FseDecodeTable {
+    let raw = if let Some(sym) = ct.rle_symbol {
+        crate::fse::FseDecodeTable {
             accuracy_log: 0,
             table: vec![crate::fse::FseDecodeEntry {
                 symbol: sym,
@@ -198,11 +198,14 @@ fn saved_encoder_to_decoder(t: &SavedEncoderFseTable) -> Option<SavedFseTable> {
                 base_line: 0,
                 next_state: 0,
             }],
-        }))
+        }
     } else {
-        build_decode_table(&ct.norm, ct.accuracy_log)
-            .ok()
-            .map(SavedFseTable::Owned)
+        build_decode_table(&ct.norm, ct.accuracy_log).ok()?
+    };
+    match kind {
+        0 => SavedFseTable::from_ll_decode(&raw).ok(),
+        1 => SavedFseTable::from_of_decode(&raw).ok(),
+        _ => SavedFseTable::from_ml_decode(&raw).ok(),
     }
 }
 
@@ -219,9 +222,9 @@ fn validate_sequences(
     std::panic::catch_unwind(|| {
         let mut rep = initial_repeat_offsets;
         let mut dec_fse = DecoderFseTables {
-            ll: prev_fse.ll.as_ref().and_then(saved_encoder_to_decoder),
-            of: prev_fse.of.as_ref().and_then(saved_encoder_to_decoder),
-            ml: prev_fse.ml.as_ref().and_then(saved_encoder_to_decoder),
+            ll: prev_fse.ll.as_ref().and_then(|t| saved_encoder_to_decoder(t, 0)),
+            of: prev_fse.of.as_ref().and_then(|t| saved_encoder_to_decoder(t, 1)),
+            ml: prev_fse.ml.as_ref().and_then(|t| saved_encoder_to_decoder(t, 2)),
         };
         let Ok((decoded, _)) = decode_sequences_with_state(seq_section, &mut rep, &mut dec_fse)
         else {

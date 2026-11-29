@@ -3,7 +3,7 @@
 pub mod literals;
 pub mod sequences;
 
-use self::literals::decode_literals_with_state;
+use self::literals::decode_literals_into;
 use self::sequences::{DecoderFseTables, decode_and_execute_sequences};
 use crate::error::{Result, ZstdError};
 use crate::huffman::HuffmanDecodeTable;
@@ -24,6 +24,7 @@ pub fn decode_block(
 ) -> Result<()> {
     let mut fse_tables = DecoderFseTables::default();
     let mut prev_huff = None;
+    let mut lit_scratch = Vec::new();
     decode_block_with_state(
         data,
         block_type,
@@ -31,11 +32,13 @@ pub fn decode_block(
         repeat_offsets,
         &mut fse_tables,
         &mut prev_huff,
+        &mut lit_scratch,
         output,
     )
 }
 
-/// Decode a single zstd block with frame-persistent FSE and Huffman table state.
+/// Decode a single zstd block with frame-persistent FSE, Huffman, and scratch buffer state.
+#[allow(clippy::too_many_arguments)]
 pub fn decode_block_with_state(
     data: &[u8],
     block_type: u8,
@@ -43,6 +46,7 @@ pub fn decode_block_with_state(
     repeat_offsets: &mut [usize; 3],
     fse_tables: &mut DecoderFseTables,
     prev_huff: &mut Option<HuffmanDecodeTable>,
+    lit_scratch: &mut Vec<u8>,
     output: &mut Vec<u8>,
 ) -> Result<()> {
     match block_type {
@@ -61,7 +65,14 @@ pub fn decode_block_with_state(
         }
         2 => {
             // Compressed block
-            decode_compressed_block(data, repeat_offsets, fse_tables, prev_huff, output)
+            decode_compressed_block(
+                data,
+                repeat_offsets,
+                fse_tables,
+                prev_huff,
+                lit_scratch,
+                output,
+            )
         }
         3 => Err(ZstdError::InvalidBlockType(3)),
         _ => Err(ZstdError::InvalidBlockType(block_type)),
@@ -73,14 +84,13 @@ fn decode_compressed_block(
     repeat_offsets: &mut [usize; 3],
     fse_tables: &mut DecoderFseTables,
     prev_huff: &mut Option<HuffmanDecodeTable>,
+    lit_scratch: &mut Vec<u8>,
     output: &mut Vec<u8>,
 ) -> Result<()> {
-    // Decode literals section (supports Raw, RLE, Compressed, and Treeless)
-    let lit_section = decode_literals_with_state(data, prev_huff)?;
-    let literals = lit_section.literals;
-    let seq_start = lit_section.bytes_used;
+    // Decode literals section into reusable scratch (or zero-copy borrow for raw literals)
+    let (literals, seq_start) = decode_literals_into(data, prev_huff, lit_scratch)?;
 
     // Decode and execute sequences in a single fused pass
     let seq_data = &data[seq_start..];
-    decode_and_execute_sequences(seq_data, &literals, repeat_offsets, fse_tables, output)
+    decode_and_execute_sequences(seq_data, literals, repeat_offsets, fse_tables, output)
 }

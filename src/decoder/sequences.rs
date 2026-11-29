@@ -12,20 +12,111 @@ use crate::tables::sequences::{
 };
 use std::sync::OnceLock;
 
+/// Pre-packed 8-byte sequence FSE decode entry (mirrors zstd's `ZSTD_seqSymbol`).
+///
+/// Pre-validates symbol bounds and folds extra-bits / base values into a single lookup.
+#[derive(Debug, Clone, Copy)]
+pub struct SeqFseEntry {
+    pub base_value: u32,
+    pub base_line: u16,
+    pub num_bits: u8,
+    pub extra_bits: u8,
+}
+
+/// Pre-packed sequence FSE decode table for zero-secondary-lookup decoding.
+#[derive(Debug, Clone)]
+pub struct SeqFseTable {
+    pub accuracy_log: u8,
+    pub table: Vec<SeqFseEntry>,
+}
+
+impl SeqFseTable {
+    fn from_fse_table(src: &FseDecodeTable, ty: TableType) -> Result<Self> {
+        let table_size = src.table.len();
+        let mut table = Vec::with_capacity(table_size);
+        for entry in &src.table {
+            let max_next = entry.base_line as usize + (1usize << entry.num_bits);
+            if max_next > table_size {
+                return Err(ZstdError::SequenceError("FSE table transition out of bounds"));
+            }
+            let sym = entry.symbol as usize;
+            let (base_value, extra_bits) = match ty {
+                TableType::LiteralLength => {
+                    if sym >= LITERALS_LENGTH_EXTRA.len() {
+                        return Err(ZstdError::SequenceError("ll_code out of range"));
+                    }
+                    LITERALS_LENGTH_EXTRA[sym]
+                }
+                TableType::MatchLength => {
+                    if sym >= MATCH_LENGTH_EXTRA.len() {
+                        return Err(ZstdError::SequenceError("ml_code out of range"));
+                    }
+                    MATCH_LENGTH_EXTRA[sym]
+                }
+                TableType::Offset => {
+                    if sym > 31 {
+                        return Err(ZstdError::SequenceError("offset code too large"));
+                    }
+                    (1u32 << sym, sym as u8)
+                }
+            };
+            table.push(SeqFseEntry {
+                base_value,
+                base_line: entry.base_line,
+                num_bits: entry.num_bits,
+                extra_bits,
+            });
+        }
+        Ok(Self {
+            accuracy_log: src.accuracy_log,
+            table,
+        })
+    }
+
+    fn rle(sym: u8, ty: TableType) -> Result<Self> {
+        let base_table = build_rle_table(sym);
+        Self::from_fse_table(&base_table, ty)
+    }
+}
+
 /// Saved FSE decode table for cross-block Repeat mode (mode 3).
 #[derive(Clone)]
 pub enum SavedFseTable {
-    Static(&'static FseDecodeTable),
-    Owned(FseDecodeTable),
+    Static(&'static SeqFseTable),
+    Owned(SeqFseTable),
 }
 
 impl SavedFseTable {
     #[inline(always)]
-    fn as_ref(&self) -> &FseDecodeTable {
+    fn as_ref(&self) -> &SeqFseTable {
         match self {
             SavedFseTable::Static(t) => t,
             SavedFseTable::Owned(t) => t,
         }
+    }
+
+    /// Build a `SavedFseTable` for literal-length codes from a raw `FseDecodeTable`.
+    pub fn from_ll_decode(src: &FseDecodeTable) -> Result<Self> {
+        Ok(Self::Owned(SeqFseTable::from_fse_table(
+            src,
+            TableType::LiteralLength,
+        )?))
+    }
+
+    /// Build a `SavedFseTable` for offset codes from a raw `FseDecodeTable`.
+    pub fn from_of_decode(src: &FseDecodeTable) -> Result<Self> {
+        Ok(Self::Owned(SeqFseTable::from_fse_table(
+            src,
+            TableType::Offset,
+        )?))
+    }
+
+    /// Build a `SavedFseTable` for match-length codes from a raw `FseDecodeTable`.
+    pub fn from_ml_decode(src: &FseDecodeTable) -> Result<Self> {
+        Ok(Self::Owned(SeqFseTable::from_fse_table(
+            src,
+            TableType::MatchLength,
+        )?))
     }
 }
 
@@ -37,30 +128,33 @@ pub struct DecoderFseTables {
     pub ml: Option<SavedFseTable>,
 }
 
-fn predefined_ll_table() -> &'static FseDecodeTable {
-    static TABLE: OnceLock<FseDecodeTable> = OnceLock::new();
+fn predefined_ll_table() -> &'static SeqFseTable {
+    static TABLE: OnceLock<SeqFseTable> = OnceLock::new();
     TABLE.get_or_init(|| {
-        build_decode_table(
+        let raw = build_decode_table(
             &LITERALS_LENGTH_DEFAULT_NORM,
             LITERALS_LENGTH_DEFAULT_ACCURACY,
         )
-        .expect("valid predefined LL decode table")
+        .expect("valid predefined LL decode table");
+        SeqFseTable::from_fse_table(&raw, TableType::LiteralLength).expect("valid LL seq table")
     })
 }
 
-fn predefined_of_table() -> &'static FseDecodeTable {
-    static TABLE: OnceLock<FseDecodeTable> = OnceLock::new();
+fn predefined_of_table() -> &'static SeqFseTable {
+    static TABLE: OnceLock<SeqFseTable> = OnceLock::new();
     TABLE.get_or_init(|| {
-        build_decode_table(&OFFSET_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY)
-            .expect("valid predefined OF decode table")
+        let raw = build_decode_table(&OFFSET_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY)
+            .expect("valid predefined OF decode table");
+        SeqFseTable::from_fse_table(&raw, TableType::Offset).expect("valid OF seq table")
     })
 }
 
-fn predefined_ml_table() -> &'static FseDecodeTable {
-    static TABLE: OnceLock<FseDecodeTable> = OnceLock::new();
+fn predefined_ml_table() -> &'static SeqFseTable {
+    static TABLE: OnceLock<SeqFseTable> = OnceLock::new();
     TABLE.get_or_init(|| {
-        build_decode_table(&MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_DEFAULT_ACCURACY)
-            .expect("valid predefined ML decode table")
+        let raw = build_decode_table(&MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_DEFAULT_ACCURACY)
+            .expect("valid predefined ML decode table");
+        SeqFseTable::from_fse_table(&raw, TableType::MatchLength).expect("valid ML seq table")
     })
 }
 
@@ -183,11 +277,11 @@ pub fn decode_and_execute_sequences(
     let of_tbl = prev_tables.of.as_ref().unwrap().as_ref();
     let ml_tbl = prev_tables.ml.as_ref().unwrap().as_ref();
 
-    // Reserve at least one full zstd block (128 KiB) if spare capacity is smaller.
-    // When frame content_size was known up front, output already has full capacity so this is a no-op.
+    // Reserve at least one full zstd block (128 KiB) + 16 bytes wildcopy slop if needed.
     const MAX_BLOCK_BYTES: usize = 128 * 1024;
-    if output.capacity() - output.len() < MAX_BLOCK_BYTES {
-        output.reserve(MAX_BLOCK_BYTES);
+    const WILDCOPY_SLOP: usize = 16;
+    if output.capacity() - output.len() < MAX_BLOCK_BYTES + WILDCOPY_SLOP {
+        output.reserve(MAX_BLOCK_BYTES + WILDCOPY_SLOP);
     }
 
     let mut reader = BitReader::new(bitstream);
@@ -204,53 +298,48 @@ pub fn decode_and_execute_sequences(
     let of_entries = of_tbl.table.as_slice();
     let ml_entries = ml_tbl.table.as_slice();
 
+    if ll_state >= ll_entries.len() || of_state >= of_entries.len() || ml_state >= ml_entries.len()
+    {
+        return Err(ZstdError::SequenceError("initial FSE state out of bounds"));
+    }
+
     let mut lit_pos = 0usize;
     let lit_len_total = literals.len();
     let lit_ptr = literals.as_ptr();
 
+    let mut rep0 = repeat_offsets[0];
+    let mut rep1 = repeat_offsets[1];
+    let mut rep2 = repeat_offsets[2];
+
+    let mut out_len = output.len();
+    let mut out_cap = output.capacity();
+    let mut out_ptr = output.as_mut_ptr();
+
     for seq_idx in 0..num_sequences {
-        if of_state >= of_entries.len()
-            || ml_state >= ml_entries.len()
-            || ll_state >= ll_entries.len()
-        {
-            return Err(ZstdError::SequenceError("FSE state out of bounds"));
-        }
+        // Single 8-byte pre-validated lookup per stream — zero bounds checks, zero secondary tables.
         let of_entry = unsafe { *of_entries.get_unchecked(of_state) };
         let ml_entry = unsafe { *ml_entries.get_unchecked(ml_state) };
         let ll_entry = unsafe { *ll_entries.get_unchecked(ll_state) };
 
-        let of_code = of_entry.symbol as usize;
-        let ml_code = ml_entry.symbol as usize;
-        let ll_code = ll_entry.symbol as usize;
-
-        if of_code > 31 {
-            return Err(ZstdError::SequenceError("offset code too large"));
-        }
-        if ml_code >= MATCH_LENGTH_EXTRA.len() {
-            return Err(ZstdError::SequenceError("ml_code out of range"));
-        }
-        if ll_code >= LITERALS_LENGTH_EXTRA.len() {
-            return Err(ZstdError::SequenceError("ll_code out of range"));
-        }
-
-        // Read extra bits: OF, ML, LL. Reload mid-way only if OF > 24 bits.
-        let of_extra = reader.read_bits_fast(of_code as u32) as usize;
-        if of_code > 24 {
+        let of_bits = of_entry.extra_bits as u32;
+        let of_extra = reader.read_bits_fast(of_bits) as usize;
+        if of_bits > 24 {
             reader.reload();
         }
-        let raw_offset = (1usize << of_code) + of_extra;
+        let raw_offset = of_entry.base_value as usize + of_extra;
 
-        let (ml_base, ml_extra_bits) = unsafe { *MATCH_LENGTH_EXTRA.get_unchecked(ml_code) };
-        let ml_extra = reader.read_bits_fast(ml_extra_bits as u32) as u32;
-        let match_length = (ml_base + ml_extra) as usize;
+        let ml_extra = reader.read_bits_fast(ml_entry.extra_bits as u32) as usize;
+        let match_length = ml_entry.base_value as usize + ml_extra;
 
-        let (ll_base, ll_extra_bits) = unsafe { *LITERALS_LENGTH_EXTRA.get_unchecked(ll_code) };
-        let ll_extra = reader.read_bits_fast(ll_extra_bits as u32) as u32;
-        let literal_length = (ll_base + ll_extra) as usize;
+        let ll_extra = reader.read_bits_fast(ll_entry.extra_bits as u32) as usize;
+        let literal_length = ll_entry.base_value as usize + ll_extra;
 
-        // Single reload before the 3 FSE state transitions (total <= 26 bits).
         if seq_idx + 1 < num_sequences {
-            reader.reload();
+            if reader.ptr() >= 8 {
+                reader.reload_fast();
+            } else {
+                reader.reload();
+            }
             let ll_extra_state = reader.read_bits_fast(ll_entry.num_bits as u32) as usize;
             ll_state = ll_entry.base_line as usize + ll_extra_state;
 
@@ -259,88 +348,168 @@ pub fn decode_and_execute_sequences(
 
             let of_extra_state = reader.read_bits_fast(of_entry.num_bits as u32) as usize;
             of_state = of_entry.base_line as usize + of_extra_state;
-            reader.reload();
+
+            if reader.ptr() >= 8 {
+                reader.reload_fast();
+            } else {
+                reader.reload();
+            }
         }
 
-        // Resolve repeat offsets
-        let seq_offset = if raw_offset <= 3 {
-            let rep_idx = raw_offset - 1;
-            if ll_code == 0 {
-                if rep_idx == 2 {
-                    let o = repeat_offsets[0].wrapping_sub(1);
-                    repeat_offsets[2] = repeat_offsets[1];
-                    repeat_offsets[1] = repeat_offsets[0];
-                    repeat_offsets[0] = o;
-                    o
-                } else {
-                    let o = repeat_offsets[rep_idx + 1];
-                    if rep_idx == 1 {
-                        repeat_offsets[2] = repeat_offsets[1];
-                    }
-                    repeat_offsets[1] = repeat_offsets[0];
-                    repeat_offsets[0] = o;
+        // Resolve repeat offsets (register-only, no array indexing)
+        let seq_offset = if raw_offset > 3 {
+            let o = raw_offset - 3;
+            rep2 = rep1;
+            rep1 = rep0;
+            rep0 = o;
+            o
+        } else if literal_length == 0 {
+            match raw_offset {
+                1 => {
+                    let o = rep1;
+                    rep1 = rep0;
+                    rep0 = o;
                     o
                 }
-            } else {
-                let o = repeat_offsets[rep_idx];
-                if rep_idx == 2 {
-                    repeat_offsets[2] = repeat_offsets[1];
-                    repeat_offsets[1] = repeat_offsets[0];
-                    repeat_offsets[0] = o;
-                } else if rep_idx == 1 {
-                    repeat_offsets[1] = repeat_offsets[0];
-                    repeat_offsets[0] = o;
+                2 => {
+                    let o = rep2;
+                    rep2 = rep1;
+                    rep1 = rep0;
+                    rep0 = o;
+                    o
                 }
-                o
+                _ => {
+                    let o = rep0.wrapping_sub(1);
+                    rep2 = rep1;
+                    rep1 = rep0;
+                    rep0 = o;
+                    o
+                }
             }
         } else {
-            let o = raw_offset - 3;
-            repeat_offsets[2] = repeat_offsets[1];
-            repeat_offsets[1] = repeat_offsets[0];
-            repeat_offsets[0] = o;
-            o
+            match raw_offset {
+                1 => rep0,
+                2 => {
+                    let o = rep1;
+                    rep1 = rep0;
+                    rep0 = o;
+                    o
+                }
+                _ => {
+                    let o = rep2;
+                    rep2 = rep1;
+                    rep1 = rep0;
+                    rep0 = o;
+                    o
+                }
+            }
         };
 
-        // Ensure spare capacity for this sequence (cold path if > reserved).
+        // Ensure spare capacity + 16-byte wildcopy slop (cold path)
         let needed = literal_length
             .checked_add(match_length)
+            .and_then(|n| n.checked_add(WILDCOPY_SLOP))
             .ok_or(ZstdError::CorruptData("decoded block size overflow"))?;
-        if output.capacity() - output.len() < needed {
+        if out_cap - out_len < needed {
+            unsafe {
+                output.set_len(out_len);
+            }
             output.reserve(needed);
+            out_cap = output.capacity();
+            out_ptr = output.as_mut_ptr();
         }
 
-        // Copy literals directly into spare capacity
+        // Copy literals (fast 8/16-byte wildcopy when in-bounds, memcpy fallback)
         let lit_end = lit_pos
             .checked_add(literal_length)
             .ok_or(ZstdError::CorruptData("literal position overflow"))?;
         if lit_end > lit_len_total {
+            unsafe {
+                output.set_len(out_len);
+            }
             return Err(ZstdError::CorruptData("literal position out of bounds"));
         }
         if literal_length > 0 {
-            let cur_len = output.len();
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    lit_ptr.add(lit_pos),
-                    output.as_mut_ptr().add(cur_len),
-                    literal_length,
-                );
-                output.set_len(cur_len + literal_length);
+                let dst = out_ptr.add(out_len);
+                let src = lit_ptr.add(lit_pos);
+                if literal_length <= 8 && lit_pos + 8 <= lit_len_total {
+                    dst.cast::<u64>()
+                        .write_unaligned(src.cast::<u64>().read_unaligned());
+                } else if literal_length <= 16 && lit_pos + 16 <= lit_len_total {
+                    dst.cast::<u64>()
+                        .write_unaligned(src.cast::<u64>().read_unaligned());
+                    dst.add(8)
+                        .cast::<u64>()
+                        .write_unaligned(src.add(8).cast::<u64>().read_unaligned());
+                } else {
+                    std::ptr::copy_nonoverlapping(src, dst, literal_length);
+                }
             }
+            out_len += literal_length;
             lit_pos = lit_end;
         }
 
-        // Copy match bytes
-        if seq_offset == 0 {
-            return Err(ZstdError::CorruptData("zero offset"));
+        // Copy match bytes (fast 8/16-byte wildcopy for offset >= 8)
+        if seq_offset == 0 || seq_offset > out_len {
+            unsafe {
+                output.set_len(out_len);
+            }
+            return Err(if seq_offset == 0 {
+                ZstdError::CorruptData("zero offset")
+            } else {
+                ZstdError::CorruptData("offset exceeds available history")
+            });
         }
-        let cur_len = output.len();
-        if seq_offset > cur_len {
-            return Err(ZstdError::CorruptData("offset exceeds available history"));
+        unsafe {
+            let src = out_ptr.add(out_len - seq_offset);
+            let dst = out_ptr.add(out_len);
+            if seq_offset >= 8 {
+                if match_length <= 8 {
+                    dst.cast::<u64>()
+                        .write_unaligned(src.cast::<u64>().read_unaligned());
+                } else if match_length <= 16 {
+                    dst.cast::<u64>()
+                        .write_unaligned(src.cast::<u64>().read_unaligned());
+                    dst.add(8)
+                        .cast::<u64>()
+                        .write_unaligned(src.add(8).cast::<u64>().read_unaligned());
+                } else if seq_offset >= match_length {
+                    std::ptr::copy_nonoverlapping(src, dst, match_length);
+                } else {
+                    // Overlapping with offset >= 8: 8-byte wildcopy loop
+                    let mut off = 0usize;
+                    while off < match_length {
+                        dst.add(off)
+                            .cast::<u64>()
+                            .write_unaligned(src.add(off).cast::<u64>().read_unaligned());
+                        off += 8;
+                    }
+                }
+            } else if seq_offset == 1 {
+                std::ptr::write_bytes(dst, *src, match_length);
+            } else {
+                // Small overlapping offset (2..=7): seed `seq_offset` bytes then double-copy
+                std::ptr::copy_nonoverlapping(src, dst, seq_offset);
+                let mut copied = seq_offset;
+                while copied < match_length {
+                    let chunk = copied.min(match_length - copied);
+                    std::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
+                    copied += chunk;
+                }
+            }
         }
-        copy_match_unchecked(output, cur_len, seq_offset, match_length);
+        out_len += match_length;
     }
 
-    // Copy any trailing literals
+    // Commit final length and copy any trailing literals
+    unsafe {
+        output.set_len(out_len);
+    }
+    repeat_offsets[0] = rep0;
+    repeat_offsets[1] = rep1;
+    repeat_offsets[2] = rep2;
+
     if lit_pos < lit_len_total {
         output.extend_from_slice(&literals[lit_pos..]);
     }
@@ -428,7 +597,7 @@ fn resolve_mode_table(
                 return Err(ZstdError::UnexpectedEof);
             }
             let sym = data[0];
-            *slot = Some(SavedFseTable::Owned(build_rle_table(sym)));
+            *slot = Some(SavedFseTable::Owned(SeqFseTable::rle(sym, ty)?));
             Ok(1)
         }
         2 => {
@@ -442,7 +611,8 @@ fn resolve_mode_table(
             if accuracy > max_log {
                 return Err(ZstdError::SequenceError("FSE table accuracy_log exceeds max"));
             }
-            *slot = Some(SavedFseTable::Owned(build_decode_table(&norm, accuracy)?));
+            let raw = build_decode_table(&norm, accuracy)?;
+            *slot = Some(SavedFseTable::Owned(SeqFseTable::from_fse_table(&raw, ty)?));
             Ok(consumed)
         }
         3 => {
@@ -474,9 +644,9 @@ fn build_rle_table(sym: u8) -> FseDecodeTable {
 fn decode_sequence_bitstream(
     data: &[u8],
     num_sequences: usize,
-    ll_table: &FseDecodeTable,
-    of_table: &FseDecodeTable,
-    ml_table: &FseDecodeTable,
+    ll_table: &SeqFseTable,
+    of_table: &SeqFseTable,
+    ml_table: &SeqFseTable,
     repeat_offsets: &mut [usize; 3],
 ) -> Result<Vec<Sequence>> {
     let mut reader = BitReader::new(data);
@@ -484,44 +654,38 @@ fn decode_sequence_bitstream(
     let of_log = of_table.accuracy_log as u32;
     let ml_log = ml_table.accuracy_log as u32;
 
-    // Initialize states
     let mut ll_state = reader.read_bits(ll_log) as usize;
     let mut of_state = reader.read_bits(of_log) as usize;
     let mut ml_state = reader.read_bits(ml_log) as usize;
 
+    if ll_state >= ll_table.table.len()
+        || of_state >= of_table.table.len()
+        || ml_state >= ml_table.table.len()
+    {
+        return Err(ZstdError::SequenceError("initial FSE state out of bounds"));
+    }
+
     let mut sequences = Vec::with_capacity(num_sequences);
 
     for seq_idx in 0..num_sequences {
-        // Read offset code
-        let of_entry = &of_table.table[of_state];
-        let of_code = of_entry.symbol as usize;
-        // Read match length code
-        let ml_entry = &ml_table.table[ml_state];
-        let ml_code = ml_entry.symbol as usize;
-        // Read literal length code
-        let ll_entry = &ll_table.table[ll_state];
-        let ll_code = ll_entry.symbol as usize;
+        let of_entry = of_table.table[of_state];
+        let ml_entry = ml_table.table[ml_state];
+        let ll_entry = ll_table.table[ll_state];
 
-        // zstd bitstream order (per spec §3.1.1.3.2, confirmed by reference decoder):
-        // For each sequence: extra bits first (OF, ML, LL), then state transitions (LL, ML, OF).
-        // State transitions are skipped for the last sequence.
+        let of_extra = reader.read_bits(of_entry.extra_bits as u32) as usize;
+        let raw_offset = of_entry.base_value as usize + of_extra;
 
-        // Decode offset extra bits first
-        let raw_offset = if of_code <= 31 {
-            let extra_bits = of_code as u32;
-            let extra = reader.read_bits(extra_bits) as usize;
-            (1usize << of_code) + extra
-        } else {
-            return Err(ZstdError::SequenceError("offset code too large"));
-        };
+        let ml_extra = reader.read_bits(ml_entry.extra_bits as u32) as usize;
+        let match_length = ml_entry.base_value as usize + ml_extra;
 
-        // Handle repeat offsets
+        let ll_extra = reader.read_bits(ll_entry.extra_bits as u32) as usize;
+        let literal_length = ll_entry.base_value as usize + ll_extra;
+
         let offset = if raw_offset <= 3 {
             let rep_idx = raw_offset - 1;
-            if ll_code == 0 {
-                // Special: if ll_code == 0, repeat offsets are shifted
+            if literal_length == 0 {
                 if rep_idx == 2 {
-                    let o = repeat_offsets[0] - 1;
+                    let o = repeat_offsets[0].wrapping_sub(1);
                     repeat_offsets[2] = repeat_offsets[1];
                     repeat_offsets[1] = repeat_offsets[0];
                     repeat_offsets[0] = o;
@@ -537,7 +701,6 @@ fn decode_sequence_bitstream(
                 }
             } else {
                 let o = repeat_offsets[rep_idx];
-                // Rotate
                 for i in (1..=rep_idx).rev() {
                     repeat_offsets[i] = repeat_offsets[i - 1];
                 }
@@ -552,35 +715,14 @@ fn decode_sequence_bitstream(
             o
         };
 
-        // Decode match length extra bits (second, after OF extra)
-        if ml_code >= MATCH_LENGTH_EXTRA.len() {
-            return Err(ZstdError::SequenceError("ml_code out of range"));
-        }
-        let (ml_base, ml_extra_bits) = MATCH_LENGTH_EXTRA[ml_code];
-        let ml_extra = reader.read_bits(ml_extra_bits as u32) as u32;
-        let match_length = (ml_base + ml_extra) as usize;
-
-        // Decode literal length extra bits (third, after ML extra)
-        if ll_code >= LITERALS_LENGTH_EXTRA.len() {
-            return Err(ZstdError::SequenceError("ll_code out of range"));
-        }
-        let (ll_base, ll_extra_bits) = LITERALS_LENGTH_EXTRA[ll_code];
-        let ll_extra = reader.read_bits(ll_extra_bits as u32) as u32;
-        let literal_length = (ll_base + ll_extra) as usize;
-
-        // Advance FSE states AFTER reading extra bits (for non-last sequences).
-        // Read order: LL transition, ML transition, OF transition.
         if seq_idx + 1 < num_sequences {
-            let ll_nb = ll_entry.num_bits as u32;
-            let ll_extra_state = reader.read_bits(ll_nb) as usize;
+            let ll_extra_state = reader.read_bits(ll_entry.num_bits as u32) as usize;
             ll_state = ll_entry.base_line as usize + ll_extra_state;
 
-            let ml_nb = ml_entry.num_bits as u32;
-            let ml_extra_state = reader.read_bits(ml_nb) as usize;
+            let ml_extra_state = reader.read_bits(ml_entry.num_bits as u32) as usize;
             ml_state = ml_entry.base_line as usize + ml_extra_state;
 
-            let of_nb = of_entry.num_bits as u32;
-            let of_extra_state = reader.read_bits(of_nb) as usize;
+            let of_extra_state = reader.read_bits(of_entry.num_bits as u32) as usize;
             of_state = of_entry.base_line as usize + of_extra_state;
         }
 

@@ -17,11 +17,13 @@ pub fn decode_literals(data: &[u8]) -> Result<LiteralsSection<'_>> {
     decode_literals_with_state(data, &mut prev_huff)
 }
 
-/// Decode the literals section of a compressed block, updating `prev_huff` for Treeless blocks.
-pub fn decode_literals_with_state<'a>(
+/// Decode the literals section of a compressed block, reusing `prev_huff` and `scratch`
+/// to avoid per-block heap allocations.
+pub fn decode_literals_into<'a>(
     data: &'a [u8],
     prev_huff: &mut Option<HuffmanDecodeTable>,
-) -> Result<LiteralsSection<'a>> {
+    scratch: &'a mut Vec<u8>,
+) -> Result<(&'a [u8], usize)> {
     if data.is_empty() {
         return Err(ZstdError::UnexpectedEof);
     }
@@ -38,26 +40,21 @@ pub fn decode_literals_with_state<'a>(
             if data.len() < end {
                 return Err(ZstdError::UnexpectedEof);
             }
-            Ok(LiteralsSection {
-                literals: Cow::Borrowed(&data[header_size..end]),
-                bytes_used: end,
-            })
+            Ok((&data[header_size..end], end))
         }
-        // RLE literals
+        // RLE literals — fill scratch buffer in-place
         1 => {
             let (regen_size, header_size) = decode_size_raw(data, size_format)?;
             if data.len() < header_size + 1 {
                 return Err(ZstdError::UnexpectedEof);
             }
             let byte = data[header_size];
-            Ok(LiteralsSection {
-                literals: Cow::Owned(vec![byte; regen_size]),
-                bytes_used: header_size + 1,
-            })
+            scratch.clear();
+            scratch.resize(regen_size, byte);
+            Ok((scratch.as_slice(), header_size + 1))
         }
         // Compressed (type=2, includes Huffman tree) or Treeless (type=3, reuses previous tree)
         2 | 3 => {
-            // Per RFC 8878 §3.1.1.3.1.1: size_format 0 = 1 stream; size_format 1/2/3 = 4 streams.
             let four_streams = size_format != 0;
             let (regen_size, comp_size, header_size) = decode_size_compressed(data, size_format)?;
 
@@ -69,7 +66,10 @@ pub fn decode_literals_with_state<'a>(
 
             let bitstream_data = if literals_type == 2 {
                 let (huff_table, huff_header_size) = read_huffman_header(compressed)?;
-                *prev_huff = Some(HuffmanDecodeTable::from_huffman_table(&huff_table));
+                match prev_huff {
+                    Some(dt) => dt.rebuild_from(&huff_table),
+                    None => *prev_huff = Some(HuffmanDecodeTable::from_huffman_table(&huff_table)),
+                }
                 &compressed[huff_header_size..]
             } else {
                 if prev_huff.is_none() {
@@ -81,20 +81,41 @@ pub fn decode_literals_with_state<'a>(
             };
 
             let decode_table = prev_huff.as_ref().unwrap();
-            let mut literals = Vec::with_capacity(regen_size);
+            scratch.clear();
             if four_streams {
-                decode_four_streams_into(bitstream_data, decode_table, regen_size, &mut literals)?;
+                decode_four_streams_into(bitstream_data, decode_table, regen_size, scratch)?;
             } else {
-                decode_table.decode_stream_into(bitstream_data, regen_size, &mut literals)?;
+                decode_table.decode_stream_into(bitstream_data, regen_size, scratch)?;
             }
 
-            Ok(LiteralsSection {
-                literals: Cow::Owned(literals),
-                bytes_used: header_size + comp_size,
-            })
+            Ok((scratch.as_slice(), header_size + comp_size))
         }
         _ => Err(ZstdError::CorruptData("unknown literals type")),
     }
+}
+
+/// Decode the literals section of a compressed block, updating `prev_huff` for Treeless blocks.
+pub fn decode_literals_with_state<'a>(
+    data: &'a [u8],
+    prev_huff: &mut Option<HuffmanDecodeTable>,
+) -> Result<LiteralsSection<'a>> {
+    let mut scratch = Vec::new();
+    let (slice_ptr, slice_len, bytes_used) = {
+        let (slice, used) = decode_literals_into(data, prev_huff, &mut scratch)?;
+        (slice.as_ptr() as usize, slice.len(), used)
+    };
+    let literals = if scratch.is_empty() && slice_len > 0 {
+        let start = slice_ptr - data.as_ptr() as usize;
+        Cow::Borrowed(&data[start..start + slice_len])
+    } else if scratch.is_empty() {
+        Cow::Borrowed(&data[0..0])
+    } else {
+        Cow::Owned(scratch)
+    };
+    Ok(LiteralsSection {
+        literals,
+        bytes_used,
+    })
 }
 
 /// Decode sizes for raw/RLE literals. Returns `(regen_size, header_size)`.
