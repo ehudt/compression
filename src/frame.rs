@@ -11,7 +11,7 @@
 use crate::decoder::decode_block;
 use crate::encoder::MatchConfig;
 use crate::encoder::block::encode_block;
-use crate::encoder::lz77::{MatchFinder, Strategy};
+use crate::encoder::lz77::MatchFinder;
 use crate::error::{Result, ZstdError};
 use crate::xxhash::xxhash32;
 
@@ -62,15 +62,7 @@ pub fn compress_with_config(
     // Single MatchFinder for the whole frame — persists cross-block history.
     let mut finder = MatchFinder::new(cfg);
     let mut repeat_offsets = [1usize, 4, 8];
-    let use_repeat_offsets = matches!(
-        cfg.strategy,
-        Strategy::Lazy
-            | Strategy::Lazy2
-            | Strategy::BtLazy2
-            | Strategy::BtOpt
-            | Strategy::BtUltra
-            | Strategy::BtUltra2
-    );
+    let use_repeat_offsets = true;
 
     // Encode blocks
     let mut pos = 0usize;
@@ -80,19 +72,18 @@ pub fn compress_with_config(
         let is_last = block_end == input.len();
 
         let repeated_byte = repeated_byte(block_data);
-        let compressed =
-            if repeated_byte.is_none() && should_attempt_compressed_block(block_data, cfg) {
-                Some(encode_block(
-                    input,
-                    pos,
-                    block_end,
-                    &mut finder,
-                    repeat_offsets,
-                    use_repeat_offsets,
-                )?)
-            } else {
-                None
-            };
+        let compressed = if repeated_byte.is_none() {
+            Some(encode_block(
+                input,
+                pos,
+                block_end,
+                &mut finder,
+                repeat_offsets,
+                use_repeat_offsets,
+            )?)
+        } else {
+            None
+        };
 
         let use_rle = repeated_byte.is_some();
         let use_compressed = !use_rle
@@ -146,10 +137,6 @@ pub fn compress_with_config(
     Ok(out)
 }
 
-fn should_attempt_compressed_block(data: &[u8], cfg: &MatchConfig) -> bool {
-    !looks_incompressible(data, cfg)
-}
-
 fn repeated_byte(data: &[u8]) -> Option<u8> {
     let (&first, rest) = data.split_first()?;
     let repeated_word = u64::from_ne_bytes([first; 8]);
@@ -166,41 +153,6 @@ fn repeated_byte(data: &[u8]) -> Option<u8> {
     } else {
         None
     }
-}
-
-fn looks_incompressible(data: &[u8], cfg: &MatchConfig) -> bool {
-    if data.len() < 8 * 1024 || cfg.search_depth() > 8 {
-        return false;
-    }
-
-    const SAMPLE_BYTES: usize = 4 * 1024;
-    const SAMPLE_STRIDE: usize = 8;
-    const SAMPLE_HASH_LOG: usize = 9;
-    const SAMPLE_TABLE_SIZE: usize = 1 << SAMPLE_HASH_LOG;
-    const SAMPLE_HASH_PRIME: u64 = 0x9E37_79B1_9E37_79B1;
-
-    let sample_end = data.len().saturating_sub(4).min(SAMPLE_BYTES);
-    if sample_end < SAMPLE_STRIDE * 8 {
-        return false;
-    }
-
-    let mut table = [u32::MAX; SAMPLE_TABLE_SIZE];
-    let mut exact_repeats = 0usize;
-
-    for pos in (0..=sample_end).step_by(SAMPLE_STRIDE) {
-        let seq = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-        let hash =
-            ((u64::from(seq).wrapping_mul(SAMPLE_HASH_PRIME)) >> (64 - SAMPLE_HASH_LOG)) as usize;
-        if table[hash] == seq {
-            exact_repeats += 1;
-            if exact_repeats > 1 {
-                return false;
-            }
-        }
-        table[hash] = seq;
-    }
-
-    true
 }
 
 /// Decompress a zstd frame from `input`.

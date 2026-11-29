@@ -133,7 +133,12 @@ pub struct MatchFinder {
 }
 
 const HASH_PRIME: u64 = 0x9E3779B1_9E3779B1;
-const HASH_PRIME_64: u64 = 0x9E3779B9_7F4A7C15;
+const PRIME5BYTES: u64 = 889_523_592_379;
+const PRIME6BYTES: u64 = 227_718_039_650_203;
+const PRIME7BYTES: u64 = 58_295_818_150_454_627;
+const PRIME8BYTES: u64 = 0xCF1B_BCDC_B7A5_6463;
+/// Reference zstd fast/dfast skip strength: step = 1 + ((pos - anchor) >> 6).
+const FAST_SEARCH_STRENGTH: usize = 6;
 
 impl MatchFinder {
     /// The maximum match offset this finder allows (= `1 << cfg.window_log`).
@@ -164,25 +169,51 @@ impl MatchFinder {
     }
 
     /// Hash a 4-byte sequence starting at `pos` in `data`.
+    #[inline]
     fn hash4(&self, data: &[u8], pos: usize) -> usize {
         self.hash4_value(load_u32(data, pos))
     }
 
+    #[inline]
     fn hash4_value(&self, bytes: u32) -> usize {
         let h = (bytes as u64).wrapping_mul(HASH_PRIME);
         (h >> (64 - self.cfg.hash_log)) as usize
     }
 
+    /// Hash `min_match` bytes (4..=8) from a preloaded 8-byte word into `hash_log` bits.
     #[inline]
-    fn hash8_value(&self, bytes: u64) -> usize {
-        (bytes.wrapping_mul(HASH_PRIME_64) >> (64 - self.cfg.chain_log)) as usize
+    fn hash_mml_word(&self, word: u64) -> usize {
+        let shift = 64 - self.cfg.hash_log;
+        match self.cfg.min_match {
+            0..=4 => ((word as u32 as u64).wrapping_mul(HASH_PRIME) >> shift) as usize,
+            5 => (((word << 24).wrapping_mul(PRIME5BYTES)) >> shift) as usize,
+            6 => (((word << 16).wrapping_mul(PRIME6BYTES)) >> shift) as usize,
+            7 => (((word << 8).wrapping_mul(PRIME7BYTES)) >> shift) as usize,
+            _ => (word.wrapping_mul(PRIME8BYTES) >> shift) as usize,
+        }
     }
 
-    /// Fast strategy: single hash-table lookup + insert. No chain walking.
+    /// Hash `min_match` bytes starting at `pos` (falls back to 4-byte hash near end of slice).
+    #[inline]
+    fn hash_mml(&self, data: &[u8], pos: usize) -> usize {
+        if pos + 8 <= data.len() {
+            self.hash_mml_word(load_u64(data, pos))
+        } else {
+            self.hash4_value(load_u32(data, pos))
+        }
+    }
+
+    #[inline]
+    fn hash8_value(&self, bytes: u64) -> usize {
+        (bytes.wrapping_mul(PRIME8BYTES) >> (64 - self.cfg.chain_log)) as usize
+    }
+
+    /// Fast strategy: single hash-table lookup + insert using `min_match`-byte hashing.
     ///
     /// Returns a match if `length >= cfg.min_match`; always updates `hash_table`.
+    #[allow(dead_code)]
     fn lookup_fast(&mut self, data: &[u8], pos: usize) -> Option<Match> {
-        let h = self.hash4(data, pos);
+        let h = self.hash_mml(data, pos);
         let prev = self.hash_table[h];
         self.hash_table[h] = pos as u32;
         let cand = prev as usize;
@@ -202,13 +233,14 @@ impl MatchFinder {
     }
 
     /// Double-fast strategy: tries the long (8-byte) hash table first, then the
-    /// short (4-byte) table. Both tables are always updated.
+    /// short (`min_match`-byte) table. Both tables are always updated.
     ///
     /// The `chain` array is repurposed as the long hash table (indexed by hash value,
     /// not position). This is exclusive with the chain usage in Greedy/Lazy modes.
+    #[allow(dead_code)]
     fn lookup_dfast(&mut self, data: &[u8], pos: usize) -> Option<Match> {
         let needle4 = load_u32(data, pos);
-        let h_short = self.hash4_value(needle4);
+        let h_short = self.hash_mml(data, pos);
 
         // Try the long (8-byte) hash table first.
         if pos + 8 <= data.len() {
@@ -232,7 +264,7 @@ impl MatchFinder {
             }
         }
 
-        // Fall back to short (4-byte) hash table.
+        // Fall back to short hash table.
         let prev = self.hash_table[h_short];
         self.hash_table[h_short] = pos as u32;
         let cand = prev as usize;
@@ -446,78 +478,17 @@ impl MatchFinder {
         }
     }
 
-    /// DFast-specific reinsertion for matched runs.
-    ///
-    /// DFast stores its secondary structure as an 8-byte hash table rather than a
-    /// per-position chain, so the generic `skip()` logic cannot be reused here.
-    pub fn skip_dfast(&mut self, data: &[u8], pos: usize, length: usize) {
-        let sparse_step = match length {
-            0..=24 => 1,
-            25..=96 => 2,
-            97..=256 => 4,
-            _ => 8,
-        };
-        let dense_prefix = 8usize;
-        let dense_suffix = 8usize;
-        let Some(valid_len) = data.len().checked_sub(pos + 4).map(|tail| tail + 1) else {
-            return;
-        };
-        let limit = length.min(valid_len);
-        let prefix_end = dense_prefix.min(limit);
-
-        let mut i = 0usize;
-        while i < prefix_end {
-            self.insert_dfast_position(data, pos + i);
-            i += 1;
-        }
-
-        let middle_end = length.saturating_sub(dense_suffix).min(limit);
-        if prefix_end < middle_end {
-            i = prefix_end.next_multiple_of(sparse_step);
-            while i < middle_end {
-                self.insert_dfast_position(data, pos + i);
-                i += sparse_step;
-            }
-        }
-
-        i = middle_end.max(prefix_end);
-        while i < limit {
-            self.insert_dfast_position(data, pos + i);
-            i += 1;
-        }
-    }
-
     #[inline]
     fn insert_dfast_position(&mut self, data: &[u8], pos: usize) {
-        let bytes4 = load_u32(data, pos);
-        let h_short = self.hash4_value(bytes4);
-        self.hash_table[h_short] = pos as u32;
         if pos + 8 <= data.len() {
-            let h_long = self.hash8_value(load_u64(data, pos));
+            let word = load_u64(data, pos);
+            let h_short = self.hash_mml_word(word);
+            let h_long = self.hash8_value(word);
+            self.hash_table[h_short] = pos as u32;
             self.chain[h_long] = pos as u32;
-        }
-    }
-
-    /// Seed a small number of skipped miss positions so anchor-relative stepping
-    /// does not completely blind the next DFast probe after long literal runs.
-    #[inline]
-    fn skip_dfast_miss_positions(&mut self, data: &[u8], pos: usize, step: usize) {
-        if step <= 1 {
-            return;
-        }
-        let Some(valid_len) = data.len().checked_sub(pos + 4).map(|tail| tail + 1) else {
-            return;
-        };
-        let limit = step.min(valid_len);
-        if limit <= 1 {
-            return;
-        }
-
-        let last = limit - 1;
-        self.insert_dfast_position(data, pos + last);
-
-        if limit >= 8 {
-            self.insert_dfast_position(data, pos + (last / 2));
+        } else if pos + 4 <= data.len() {
+            let h_short = self.hash4_value(load_u32(data, pos));
+            self.hash_table[h_short] = pos as u32;
         }
     }
 }
@@ -720,12 +691,13 @@ fn parse_ranges_greedy(
     }
 }
 
-/// Fast LZ77: single hash-table lookup per position, no chain walking.
+/// Fast LZ77: single `min_match`-byte hash table + rep0 probe + backward extension.
 ///
-/// On a miss, the step size grows with the distance from the last anchor
-/// (`step = 1 + (pos - lit_start) >> search_log`), aggressively skipping
-/// stretches of non-matching data for maximum throughput. Skipped positions
-/// are not inserted — this is intentional for the fast strategy.
+/// Mirrors reference zstd's `ZSTD_compressBlock_fast_generic`:
+/// - Hashes `min_match` bytes (5/6/7) to avoid short-prefix self-eviction.
+/// - Checks `rep0` at `pos + 1` before hash lookup.
+/// - Extends matches backward up to `lit_start` to recover skipped bytes.
+/// - Advances misses by `step = 1 + ((pos - lit_start) >> 6)` (`kSearchStrength = 6`).
 fn parse_ranges_fast(
     full_data: &[u8],
     start: usize,
@@ -734,30 +706,80 @@ fn parse_ranges_fast(
     mut sink: impl ParseSink,
 ) {
     let data = &full_data[..end];
-    let search_log = finder.cfg.search_log;
+    let window_size = finder.window_size;
+    let max_match = finder.cfg.max_match;
     let mut pos = start;
     let mut lit_start = start;
+    let mut rep0 = 1usize;
 
-    while pos < end {
-        if pos + 4 > end {
-            break;
+    while pos + 8 <= end {
+        let word = load_u64(data, pos);
+        let h = finder.hash_mml_word(word);
+        let prev = finder.hash_table[h];
+        finder.hash_table[h] = pos as u32;
+
+        // Check repeat offset 0 at pos + 1 (guarantees lit_len >= 1).
+        let rep_pos = pos + 1;
+        if rep_pos >= rep0
+            && rep0 <= window_size
+            && rep_pos + 4 <= end
+            && load_u32(data, rep_pos) == load_u32(data, rep_pos - rep0)
+        {
+            let max_len = (end - rep_pos).min(max_match);
+            let len = match_length(data, rep_pos - rep0, rep_pos, max_len);
+            sink.literals(lit_start, rep_pos);
+            sink.matched(rep_pos, rep0, len);
+            let match_end = rep_pos + len;
+            if match_end >= 2 && match_end - 2 + 8 <= end && len >= 6 {
+                let h_end = finder.hash_mml_word(load_u64(data, match_end - 2));
+                finder.hash_table[h_end] = (match_end - 2) as u32;
+            }
+            pos = match_end;
+            lit_start = pos;
+            continue;
         }
 
-        match finder.lookup_fast(data, pos) {
-            Some(m) => {
-                if lit_start < pos {
-                    sink.literals(lit_start, pos);
-                }
-                sink.matched(pos, m.offset, m.length);
-                pos += m.length;
-                lit_start = pos;
+        let cand = prev as usize;
+        if prev != u32::MAX
+            && cand < pos
+            && pos - cand <= window_size
+            && load_u32(data, cand) == word as u32
+        {
+            let mut m_pos = pos;
+            let mut m_cand = cand;
+            // Extend backward up to lit_start (recovers bytes jumped over when step > 1).
+            while m_pos > lit_start && m_cand > 0 && data[m_pos - 1] == data[m_cand - 1] {
+                m_pos -= 1;
+                m_cand -= 1;
             }
-            None => {
-                // Skip grows with distance from last anchor (reference zstd behaviour).
-                let step = 1 + ((pos - lit_start) >> search_log);
-                pos += step;
+            let max_len = (end - m_pos).min(max_match);
+            let len = match_length(data, m_cand, m_pos, max_len);
+            let offset = m_pos - m_cand;
+            if lit_start < m_pos {
+                sink.literals(lit_start, m_pos);
             }
+            sink.matched(m_pos, offset, len);
+            rep0 = offset;
+
+            let match_end = m_pos + len;
+            // Light boundary hash seeding (matches reference zstd fast strategy).
+            if m_pos + 2 + 8 <= end && len >= 4 {
+                let p1 = m_pos + 2;
+                let h1 = finder.hash_mml_word(load_u64(data, p1));
+                finder.hash_table[h1] = p1 as u32;
+            }
+            if match_end >= 2 && match_end - 2 > m_pos + 2 && match_end - 2 + 8 <= end {
+                let p2 = match_end - 2;
+                let h2 = finder.hash_mml_word(load_u64(data, p2));
+                finder.hash_table[h2] = p2 as u32;
+            }
+            pos = match_end;
+            lit_start = pos;
+            continue;
         }
+
+        let step = 1 + ((pos - lit_start) >> FAST_SEARCH_STRENGTH);
+        pos += step;
     }
 
     if lit_start < end {
@@ -765,10 +787,13 @@ fn parse_ranges_fast(
     }
 }
 
-/// Double-fast LZ77: tries a long (8-byte) hash first, then a short (4-byte) hash.
+/// Double-fast LZ77: 8-byte long hash + `min_match`-byte short hash + `pos+1` long lookahead.
 ///
-/// The `chain` array is repurposed as the long hash table for this strategy.
-/// Same anchor-relative skip logic as `parse_ranges_fast`.
+/// Mirrors reference zstd's `ZSTD_compressBlock_doubleFast_generic`:
+/// - `chain` holds the 8-byte long hash table; `hash_table` holds the 5-byte short hash table.
+/// - Checks `rep0` at `pos + 1`, then long table at `pos`, then short table at `pos` with
+///   a one-position long-table lookahead at `pos + 1`.
+/// - Extends matches backward up to `lit_start` and seeds match boundaries lightly.
 fn parse_ranges_dfast(
     full_data: &[u8],
     start: usize,
@@ -777,31 +802,105 @@ fn parse_ranges_dfast(
     mut sink: impl ParseSink,
 ) {
     let data = &full_data[..end];
-    let search_log = finder.cfg.search_log;
+    let window_size = finder.window_size;
+    let max_match = finder.cfg.max_match;
     let mut pos = start;
     let mut lit_start = start;
+    let mut rep0 = 1usize;
 
-    while pos < end {
-        if pos + 4 > end {
-            break;
+    while pos + 9 <= end {
+        let word = load_u64(data, pos);
+        let h_long = finder.hash8_value(word);
+        let h_short = finder.hash_mml_word(word);
+        let prev_long = finder.chain[h_long];
+        let prev_short = finder.hash_table[h_short];
+        finder.chain[h_long] = pos as u32;
+        finder.hash_table[h_short] = pos as u32;
+
+        // 1. Check repeat offset 0 at pos + 1.
+        let rep_pos = pos + 1;
+        if rep_pos >= rep0
+            && rep0 <= window_size
+            && load_u32(data, rep_pos) == load_u32(data, rep_pos - rep0)
+        {
+            let max_len = (end - rep_pos).min(max_match);
+            let len = match_length(data, rep_pos - rep0, rep_pos, max_len);
+            sink.literals(lit_start, rep_pos);
+            sink.matched(rep_pos, rep0, len);
+            let match_end = rep_pos + len;
+            if match_end >= 2 && match_end - 2 + 8 <= end {
+                finder.insert_dfast_position(data, match_end - 2);
+            }
+            pos = match_end;
+            lit_start = pos;
+            continue;
         }
 
-        match finder.lookup_dfast(data, pos) {
-            Some(m) => {
-                if lit_start < pos {
-                    sink.literals(lit_start, pos);
+        // 2. Check long (8-byte) hash match at pos.
+        let mut chosen: Option<(usize, usize)> = None;
+        let cand_long = prev_long as usize;
+        if prev_long != u32::MAX
+            && cand_long < pos
+            && pos - cand_long <= window_size
+            && load_u32(data, cand_long) == word as u32
+        {
+            chosen = Some((pos, cand_long));
+        } else {
+            // 3. Check short (5-byte) hash match at pos.
+            let cand_short = prev_short as usize;
+            if prev_short != u32::MAX
+                && cand_short < pos
+                && pos - cand_short <= window_size
+                && load_u32(data, cand_short) == word as u32
+            {
+                // One-position long-table lookahead at pos + 1 (reference zstd DFast).
+                let pos1 = pos + 1;
+                let word1 = load_u64(data, pos1);
+                let h_long1 = finder.hash8_value(word1);
+                let prev_long1 = finder.chain[h_long1];
+                finder.chain[h_long1] = pos1 as u32;
+                let cand_long1 = prev_long1 as usize;
+                if prev_long1 != u32::MAX
+                    && cand_long1 < pos1
+                    && pos1 - cand_long1 <= window_size
+                    && load_u32(data, cand_long1) == word1 as u32
+                {
+                    chosen = Some((pos1, cand_long1));
+                } else {
+                    chosen = Some((pos, cand_short));
                 }
-                sink.matched(pos, m.offset, m.length);
-                finder.skip_dfast(data, pos + 1, m.length - 1);
-                pos += m.length;
-                lit_start = pos;
-            }
-            None => {
-                let step = 1 + ((pos - lit_start) >> search_log);
-                finder.skip_dfast_miss_positions(data, pos, step);
-                pos += step;
             }
         }
+
+        if let Some((mut m_pos, mut m_cand)) = chosen {
+            while m_pos > lit_start && m_cand > 0 && data[m_pos - 1] == data[m_cand - 1] {
+                m_pos -= 1;
+                m_cand -= 1;
+            }
+            let max_len = (end - m_pos).min(max_match);
+            let len = match_length(data, m_cand, m_pos, max_len);
+            let offset = m_pos - m_cand;
+            if lit_start < m_pos {
+                sink.literals(lit_start, m_pos);
+            }
+            sink.matched(m_pos, offset, len);
+            rep0 = offset;
+
+            let match_end = m_pos + len;
+            // Seed boundaries into both hash tables (fast, matches zstd DFast).
+            if m_pos + 2 < match_end && m_pos + 2 + 8 <= end {
+                finder.insert_dfast_position(data, m_pos + 2);
+            }
+            if match_end >= 2 && match_end - 2 > m_pos + 2 && match_end - 2 + 8 <= end {
+                finder.insert_dfast_position(data, match_end - 2);
+            }
+            pos = match_end;
+            lit_start = pos;
+            continue;
+        }
+
+        let step = 1 + ((pos - lit_start) >> FAST_SEARCH_STRENGTH);
+        pos += step;
     }
 
     if lit_start < end {
