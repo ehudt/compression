@@ -443,6 +443,33 @@ pub fn decode_and_execute_sequences(
     let mut out_cap = output.capacity();
     let mut out_ptr = output.as_mut_ptr();
 
+    let mut bit_buf = reader
+        .bit_container()
+        .wrapping_shl(reader.bits_consumed());
+
+    macro_rules! read_fast {
+        ($n:expr) => {{
+            let n = $n;
+            let val = ((bit_buf >> 1) >> (63 - n)) as usize;
+            bit_buf = bit_buf.wrapping_shl(n);
+            reader.skip_bits(n);
+            val
+        }};
+    }
+
+    macro_rules! reload_reader {
+        () => {{
+            if reader.ptr() >= 8 {
+                reader.reload_fast();
+            } else {
+                reader.reload();
+            }
+            bit_buf = reader
+                .bit_container()
+                .wrapping_shl(reader.bits_consumed());
+        }};
+    }
+
     for seq_idx in 0..num_sequences {
         // Single 8-byte pre-validated lookup per stream — zero bounds checks, zero secondary tables.
         let of_entry = unsafe { *of_entries.get_unchecked(of_state) };
@@ -450,38 +477,37 @@ pub fn decode_and_execute_sequences(
         let ll_entry = unsafe { *ll_entries.get_unchecked(ll_state) };
 
         let of_bits = of_entry.extra_bits as u32;
-        let of_extra = reader.read_bits_fast(of_bits) as usize;
+        let of_extra = read_fast!(of_bits);
         if of_bits > 24 {
-            reader.reload();
+            reload_reader!();
         }
         let raw_offset = of_entry.base_value as usize + of_extra;
 
-        let ml_extra = reader.read_bits_fast(ml_entry.extra_bits as u32) as usize;
+        let ml_extra = read_fast!(ml_entry.extra_bits as u32);
         let match_length = ml_entry.base_value as usize + ml_extra;
 
-        let ll_extra = reader.read_bits_fast(ll_entry.extra_bits as u32) as usize;
+        let ll_extra = read_fast!(ll_entry.extra_bits as u32);
         let literal_length = ll_entry.base_value as usize + ll_extra;
 
         if seq_idx + 1 < num_sequences {
-            if reader.ptr() >= 8 {
-                reader.reload_fast();
-            } else {
-                reader.reload();
+            // Max FSE state transition is 9 + 9 + 8 = 26 bits. Skip the mid-sequence reload
+            // whenever >= 26 valid bits remain in `bit_buf` (>99% of sequences), cutting reload
+            // loads and load-to-use stalls in half without duplicating the hot loop.
+            if reader.bits_consumed() > 38 {
+                reload_reader!();
             }
-            let ll_extra_state = reader.read_bits_fast(ll_entry.num_bits as u32) as usize;
+            let ll_extra_state = read_fast!(ll_entry.num_bits as u32);
             ll_state = ll_entry.base_line as usize + ll_extra_state;
 
-            let ml_extra_state = reader.read_bits_fast(ml_entry.num_bits as u32) as usize;
+            let ml_extra_state = read_fast!(ml_entry.num_bits as u32);
             ml_state = ml_entry.base_line as usize + ml_extra_state;
 
-            let of_extra_state = reader.read_bits_fast(of_entry.num_bits as u32) as usize;
+            let of_nb = of_entry.num_bits as u32;
+            let of_extra_state = ((bit_buf >> 1) >> (63 - of_nb)) as usize;
+            reader.skip_bits(of_nb);
             of_state = of_entry.base_line as usize + of_extra_state;
 
-            if reader.ptr() >= 8 {
-                reader.reload_fast();
-            } else {
-                reader.reload();
-            }
+            reload_reader!();
         }
 
         // Resolve repeat offsets (register-only, no array indexing)
@@ -533,19 +559,15 @@ pub fn decode_and_execute_sequences(
             }
         };
 
-        // Ensure spare capacity + 32-byte wildcopy slop (cold path)
-        let needed = literal_length
-            .checked_add(match_length)
-            .and_then(|n| n.checked_add(WILDCOPY_SLOP))
-            .ok_or(ZstdError::CorruptData("decoded block size overflow"))?;
+        // Ensure spare capacity + 32-byte wildcopy slop (cold path).
+        // RFC 8878 tables bound LL <= 131_071 and ML <= 131_074, so on 64-bit targets these adds cannot overflow.
+        let needed = literal_length + match_length + WILDCOPY_SLOP;
         if out_cap - out_len < needed {
             (out_cap, out_ptr) = grow_output_cold(output, out_len, needed);
         }
 
         // Copy literals (unconditional 16-byte wildcopy for 0..=16 eliminates ll==0 and ll<=8 branches)
-        let lit_end = lit_pos
-            .checked_add(literal_length)
-            .ok_or(ZstdError::CorruptData("literal position overflow"))?;
+        let lit_end = lit_pos + literal_length;
         if lit_end > lit_len_total {
             unsafe {
                 output.set_len(out_len);
@@ -566,7 +588,7 @@ pub fn decode_and_execute_sequences(
         lit_pos = lit_end;
 
         // Copy match bytes (unconditional 16-byte wildcopy for offset >= 16 eliminates ml<=8 branch)
-        if seq_offset == 0 || seq_offset > out_len {
+        if seq_offset.wrapping_sub(1) >= out_len {
             unsafe {
                 output.set_len(out_len);
             }
