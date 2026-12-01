@@ -13,8 +13,8 @@
 
 use crate::error::{Result, ZstdError};
 use crate::fse::{
-    BitReader, BitWriter, FseCTable, build_decode_table, normalize_counts, optimal_table_log,
-    read_distribution_table, write_distribution_table,
+    BitReader, BitWriter, FseCTable, FseDecodeEntry, normalize_counts, optimal_table_log,
+    read_distribution_table_into, write_distribution_table,
 };
 
 /// Maximum number of symbols in a Huffman tree (all 256 byte values).
@@ -1139,7 +1139,7 @@ fn build_lengths(freqs: &[u32], max_len: u8) -> Result<[u8; MAX_SYMBOLS]> {
     Ok(lengths)
 }
 
-/// Read an RFC 8878 Huffman tree description from a compressed literals section.
+/// Read an RFC 8878 Huffman tree description from a compressed literals section (zero heap alloc).
 ///
 /// Returns `(table, bytes_consumed)`.
 pub fn read_huffman_header(data: &[u8]) -> Result<(HuffmanTable, usize)> {
@@ -1147,6 +1147,7 @@ pub fn read_huffman_header(data: &[u8]) -> Result<(HuffmanTable, usize)> {
         return Err(ZstdError::UnexpectedEof);
     }
     let header_byte = data[0];
+    let mut weights_buf = [0u8; MAX_SYMBOLS];
 
     if header_byte < 128 {
         // FSE-compressed weights (two-state interleaved)
@@ -1155,8 +1156,8 @@ pub fn read_huffman_header(data: &[u8]) -> Result<(HuffmanTable, usize)> {
             return Err(ZstdError::UnexpectedEof);
         }
         let fse_data = &data[1..1 + fse_size];
-        let weights = decode_fse_weights(fse_data)?;
-        let table = HuffmanTable::from_serialized_weights(&weights)?;
+        let num_weights = decode_fse_weights_into(fse_data, &mut weights_buf)?;
+        let table = HuffmanTable::from_serialized_weights(&weights_buf[..num_weights])?;
         Ok((table, 1 + fse_size))
     } else {
         // Direct representation: header_byte = num_weights + 127 (1..=128 weights, +1 implied)
@@ -1166,16 +1167,15 @@ pub fn read_huffman_header(data: &[u8]) -> Result<(HuffmanTable, usize)> {
         if data.len() < 1 + weight_bytes {
             return Err(ZstdError::UnexpectedEof);
         }
-        let mut weights = vec![0u8; num_weights];
         for i in 0..num_weights {
             let byte = data[1 + (i >> 1)];
-            weights[i] = if (i & 1) == 0 {
+            weights_buf[i] = if (i & 1) == 0 {
                 byte >> 4
             } else {
                 byte & 0x0F
             };
         }
-        let table = HuffmanTable::from_serialized_weights(&weights)?;
+        let table = HuffmanTable::from_serialized_weights(&weights_buf[..num_weights])?;
         Ok((table, 1 + weight_bytes))
     }
 }
@@ -1296,15 +1296,84 @@ fn encode_fse_weights(weights: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decode RFC 8878 §4.2.1.1 two-state interleaved FSE-encoded Huffman weights.
-fn decode_fse_weights(data: &[u8]) -> Result<Vec<u8>> {
-    let (norm, accuracy_log, consumed) = read_distribution_table(data)?;
+/// Decode RFC 8878 §4.2.1.1 two-state interleaved FSE-encoded Huffman weights directly into a
+/// stack buffer (zero heap allocations; weight FSE table size is at most 2^6 = 64).
+fn decode_fse_weights_into(data: &[u8], weights_out: &mut [u8; MAX_SYMBOLS]) -> Result<usize> {
+    let mut norm_buf = [0i16; 256];
+    let (norm_len, accuracy_log, consumed) = read_distribution_table_into(data, &mut norm_buf)?;
     if accuracy_log > MAX_WEIGHT_FSE_LOG {
         return Err(ZstdError::HuffmanError(
             "FSE weight table accuracy_log exceeds 6",
         ));
     }
-    let decode_table = build_decode_table(&norm, accuracy_log)?;
+
+    // Build stack-resident FSE decode table (table_size <= 64).
+    let table_size = 1usize << accuracy_log;
+    let high_threshold = table_size - 1;
+    let step = (table_size >> 1) + (table_size >> 3) + 3;
+    let mask = table_size - 1;
+
+    let mut symbol_next = [0u16; 256];
+    let mut table_symbol = [0u8; 64];
+    let mut pos = high_threshold;
+    let mut high_count = 0usize;
+    let mut total = 0usize;
+
+    for (sym, &n) in norm_buf[..norm_len].iter().enumerate() {
+        if n == -1 {
+            if high_count >= table_size {
+                return Err(ZstdError::FseError("too many low-prob symbols"));
+            }
+            table_symbol[pos] = sym as u8;
+            pos = pos.wrapping_sub(1);
+            high_count += 1;
+            symbol_next[sym] = 1;
+            total += 1;
+        } else if n > 0 {
+            total += n as usize;
+        } else if n < -1 {
+            return Err(ZstdError::FseError("invalid normalized count"));
+        }
+    }
+    if total != table_size {
+        return Err(ZstdError::FseError("normalized counts do not sum to table_size"));
+    }
+
+    let limit = table_size - high_count;
+    let mut spread_pos = 0usize;
+    for (sym, &n) in norm_buf[..norm_len].iter().enumerate() {
+        if n <= 0 {
+            continue;
+        }
+        symbol_next[sym] = n as u16;
+        for _ in 0..n {
+            table_symbol[spread_pos] = sym as u8;
+            spread_pos = (spread_pos + step) & mask;
+            while spread_pos >= limit {
+                spread_pos = (spread_pos + step) & mask;
+            }
+        }
+    }
+
+    let mut table = [FseDecodeEntry {
+        symbol: 0,
+        num_bits: 0,
+        base_line: 0,
+        next_state: 0,
+    }; 64];
+    for i in 0..table_size {
+        let sym = table_symbol[i];
+        let x = symbol_next[sym as usize];
+        symbol_next[sym as usize] = x + 1;
+        let num_bits = (accuracy_log as u16 - x.ilog2() as u16) as u8;
+        let base_line = ((x as u32) << num_bits) as u16 - table_size as u16;
+        table[i] = FseDecodeEntry {
+            symbol: sym,
+            num_bits,
+            base_line,
+            next_state: x,
+        };
+    }
 
     let bitstream = &data[consumed..];
     if bitstream.is_empty() {
@@ -1318,41 +1387,45 @@ fn decode_fse_weights(data: &[u8]) -> Result<Vec<u8>> {
     }
     let mut state1 = reader.read_bits(state_bits) as usize;
     let mut state2 = reader.read_bits(state_bits) as usize;
-    let table = decode_table.table.as_slice();
+    let table_slice = &table[..table_size];
 
-    let mut weights = Vec::with_capacity(255);
+    let mut weights_len = 0usize;
     loop {
-        if weights.len() >= 255 {
+        if weights_len >= 255 {
             return Err(ZstdError::HuffmanError("too many FSE-decoded weights"));
         }
-        if state1 >= table.len() || state2 >= table.len() {
+        if state1 >= table_size || state2 >= table_size {
             return Err(ZstdError::HuffmanError("FSE weight state out of bounds"));
         }
-        let e1 = table[state1];
-        weights.push(e1.symbol);
+        let e1 = table_slice[state1];
+        weights_out[weights_len] = e1.symbol;
+        weights_len += 1;
         let nb1 = e1.num_bits as u32;
         if reader.bits_left() < nb1 {
-            weights.push(table[state2].symbol);
+            weights_out[weights_len] = table_slice[state2].symbol;
+            weights_len += 1;
             break;
         }
         let extra1 = reader.read_bits(nb1) as usize;
         state1 = e1.base_line as usize + extra1;
 
-        if weights.len() >= 255 {
+        if weights_len >= 255 {
             return Err(ZstdError::HuffmanError("too many FSE-decoded weights"));
         }
-        let e2 = table[state2];
-        weights.push(e2.symbol);
+        let e2 = table_slice[state2];
+        weights_out[weights_len] = e2.symbol;
+        weights_len += 1;
         let nb2 = e2.num_bits as u32;
         if reader.bits_left() < nb2 {
-            weights.push(table[state1].symbol);
+            weights_out[weights_len] = table_slice[state1].symbol;
+            weights_len += 1;
             break;
         }
         let extra2 = reader.read_bits(nb2) as usize;
         state2 = e2.base_line as usize + extra2;
     }
 
-    Ok(weights)
+    Ok(weights_len)
 }
 
 #[cfg(test)]

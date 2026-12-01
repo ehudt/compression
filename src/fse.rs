@@ -513,10 +513,14 @@ pub fn build_encode_table(norm: &[i16], accuracy_log: u8) -> Result<FseEncodeTab
     })
 }
 
-/// Read an FSE distribution table (NCount) from a bitstream per RFC 8878 §4.1.1.
+/// Read an FSE distribution table (NCount) from a bitstream into a caller-provided stack buffer
+/// per RFC 8878 §4.1.1 (zero heap allocation).
 ///
-/// Returns `(norm_counts, accuracy_log, bytes_consumed)`.
-pub fn read_distribution_table(data: &[u8]) -> Result<(Vec<i16>, u8, usize)> {
+/// Returns `(num_symbols, accuracy_log, bytes_consumed)`.
+pub(crate) fn read_distribution_table_into(
+    data: &[u8],
+    norm_out: &mut [i16; 256],
+) -> Result<(usize, u8, usize)> {
     if data.is_empty() {
         return Err(ZstdError::UnexpectedEof);
     }
@@ -530,23 +534,30 @@ pub fn read_distribution_table(data: &[u8]) -> Result<(Vec<i16>, u8, usize)> {
     let mut remaining = table_size + 1;
     let mut threshold = table_size;
     let mut nb_bits = accuracy_log as u32 + 1;
-    let mut norm: Vec<i16> = Vec::with_capacity(64);
+    let mut norm_len: usize = 0;
     let mut bit_pos: usize = 4; // consumed low 4 bits of data[0]
-    let total_bits = data.len() * 8;
+    let data_len = data.len();
+    let total_bits = data_len * 8;
+    let data_ptr = data.as_ptr();
 
     let peek_bits = |pos: usize| -> u32 {
         let byte_idx = pos >> 3;
         let bit_off = pos & 7;
-        let mut word = 0u64;
-        let avail = data.len().saturating_sub(byte_idx).min(8);
-        for i in 0..avail {
-            word |= (data[byte_idx + i] as u64) << (i * 8);
-        }
+        let word = if byte_idx + 8 <= data_len {
+            unsafe { u64::from_le(data_ptr.add(byte_idx).cast::<u64>().read_unaligned()) }
+        } else {
+            let mut w = 0u64;
+            let avail = data_len.saturating_sub(byte_idx);
+            for i in 0..avail {
+                w |= (unsafe { *data_ptr.add(byte_idx + i) } as u64) << (i * 8);
+            }
+            w
+        };
         (word >> bit_off) as u32
     };
 
     let mut previous0 = false;
-    while remaining > 1 && norm.len() < 256 {
+    while remaining > 1 && norm_len < 256 {
         if previous0 {
             // Zero-run RLE: read 2-bit chunks (0..=3) while == 3
             loop {
@@ -555,17 +566,18 @@ pub fn read_distribution_table(data: &[u8]) -> Result<(Vec<i16>, u8, usize)> {
                 }
                 let repeat = (peek_bits(bit_pos) & 0x3) as usize;
                 bit_pos += 2;
-                for _ in 0..repeat {
-                    if norm.len() >= 256 {
-                        return Err(ZstdError::FseError("too many symbols in NCount table"));
-                    }
-                    norm.push(0);
+                if norm_len + repeat > 256 {
+                    return Err(ZstdError::FseError("too many symbols in NCount table"));
                 }
+                for k in 0..repeat {
+                    norm_out[norm_len + k] = 0;
+                }
+                norm_len += repeat;
                 if repeat != 3 {
                     break;
                 }
             }
-            if norm.len() >= 256 {
+            if norm_len >= 256 {
                 break;
             }
         }
@@ -595,7 +607,8 @@ pub fn read_distribution_table(data: &[u8]) -> Result<(Vec<i16>, u8, usize)> {
         };
 
         let count = raw - 1; // 0 -> -1, 1 -> 0, 2 -> +1, ...
-        norm.push(count as i16);
+        norm_out[norm_len] = count as i16;
+        norm_len += 1;
         let abs_count = if count < 0 { -count } else { count };
         remaining -= abs_count;
         if remaining < 1 {
@@ -614,11 +627,20 @@ pub fn read_distribution_table(data: &[u8]) -> Result<(Vec<i16>, u8, usize)> {
     }
 
     let bytes_consumed = (bit_pos + 7) >> 3;
-    if bytes_consumed > data.len() {
+    if bytes_consumed > data_len {
         return Err(ZstdError::UnexpectedEof);
     }
 
-    Ok((norm, accuracy_log, bytes_consumed))
+    Ok((norm_len, accuracy_log, bytes_consumed))
+}
+
+/// Read an FSE distribution table (NCount) from a bitstream per RFC 8878 §4.1.1.
+///
+/// Returns `(norm_counts, accuracy_log, bytes_consumed)`.
+pub fn read_distribution_table(data: &[u8]) -> Result<(Vec<i16>, u8, usize)> {
+    let mut norm_buf = [0i16; 256];
+    let (len, accuracy_log, consumed) = read_distribution_table_into(data, &mut norm_buf)?;
+    Ok((norm_buf[..len].to_vec(), accuracy_log, consumed))
 }
 
 /// Serialize an FSE distribution table (NCount) per RFC 8878 §4.1.1 (`FSE_writeNCount`).

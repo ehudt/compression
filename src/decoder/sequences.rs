@@ -4,7 +4,7 @@
 //! Applying them reconstructs the original data.
 
 use crate::error::{Result, ZstdError};
-use crate::fse::{BitReader, FseDecodeTable, build_decode_table, read_distribution_table};
+use crate::fse::{BitReader, FseDecodeTable, build_decode_table, read_distribution_table_into};
 use crate::tables::sequences::{
     LITERALS_LENGTH_DEFAULT_ACCURACY, LITERALS_LENGTH_DEFAULT_NORM, LITERALS_LENGTH_EXTRA,
     MATCH_LENGTH_DEFAULT_ACCURACY, MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_EXTRA,
@@ -74,8 +74,132 @@ impl SeqFseTable {
     }
 
     fn rle(sym: u8, ty: TableType) -> Result<Self> {
-        let base_table = build_rle_table(sym);
-        Self::from_fse_table(&base_table, ty)
+        let mut t = Self {
+            accuracy_log: 0,
+            table: Vec::with_capacity(1),
+        };
+        t.rebuild_rle(sym, ty)?;
+        Ok(t)
+    }
+
+    fn rebuild_rle(&mut self, sym: u8, ty: TableType) -> Result<()> {
+        let (base_value, extra_bits) = seq_symbol_info(sym as usize, ty)?;
+        self.accuracy_log = 0;
+        self.table.clear();
+        self.table.push(SeqFseEntry {
+            base_value,
+            base_line: 0,
+            num_bits: 0,
+            extra_bits,
+        });
+        Ok(())
+    }
+
+    /// Build a `SeqFseTable` directly from normalized counts into `self.table` using stack scratch
+    /// (zero intermediate `FseDecodeTable` or heap allocations when `self.table` has capacity).
+    fn rebuild_from_norm(&mut self, norm: &[i16], accuracy_log: u8, ty: TableType) -> Result<()> {
+        debug_assert!(accuracy_log <= 9);
+        let table_size = 1usize << accuracy_log;
+        let high_threshold = table_size - 1;
+        let step = (table_size >> 1) + (table_size >> 3) + 3;
+        let mask = table_size - 1;
+
+        let mut symbol_next = [0u16; 256];
+        let mut table_symbol = [0u8; 512];
+
+        let mut pos = high_threshold;
+        let mut high_count = 0usize;
+        let mut total = 0usize;
+        for (sym, &n) in norm.iter().enumerate() {
+            if n == -1 {
+                // Validate symbol bounds upfront
+                seq_symbol_info(sym, ty)?;
+                if high_count >= table_size {
+                    return Err(ZstdError::FseError("too many low-prob symbols"));
+                }
+                table_symbol[pos] = sym as u8;
+                pos = pos.wrapping_sub(1);
+                high_count += 1;
+                symbol_next[sym] = 1;
+                total += 1;
+            } else if n > 0 {
+                seq_symbol_info(sym, ty)?;
+                total += n as usize;
+            } else if n < -1 {
+                return Err(ZstdError::FseError("invalid normalized count"));
+            }
+        }
+        if total != table_size {
+            return Err(ZstdError::FseError("normalized counts do not sum to table_size"));
+        }
+
+        let limit = table_size - high_count;
+        let mut spread_pos = 0usize;
+        for (sym, &n) in norm.iter().enumerate() {
+            if n <= 0 {
+                continue;
+            }
+            symbol_next[sym] = n as u16;
+            for _ in 0..n {
+                table_symbol[spread_pos] = sym as u8;
+                spread_pos = (spread_pos + step) & mask;
+                while spread_pos >= limit {
+                    spread_pos = (spread_pos + step) & mask;
+                }
+            }
+        }
+
+        self.accuracy_log = accuracy_log;
+        self.table.clear();
+        self.table.reserve(table_size);
+        for &sym_u8 in &table_symbol[..table_size] {
+            let sym = sym_u8 as usize;
+            let x = symbol_next[sym];
+            symbol_next[sym] = x + 1;
+            let num_bits = (accuracy_log as u16 - x.ilog2() as u16) as u8;
+            let base_line = ((x as u32) << num_bits) as u16 - table_size as u16;
+            let (base_value, extra_bits) = unsafe { seq_symbol_info_unchecked(sym, ty) };
+            self.table.push(SeqFseEntry {
+                base_value,
+                base_line,
+                num_bits,
+                extra_bits,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[inline(always)]
+fn seq_symbol_info(sym: usize, ty: TableType) -> Result<(u32, u8)> {
+    match ty {
+        TableType::LiteralLength => {
+            if sym >= LITERALS_LENGTH_EXTRA.len() {
+                return Err(ZstdError::SequenceError("ll_code out of range"));
+            }
+            Ok(LITERALS_LENGTH_EXTRA[sym])
+        }
+        TableType::MatchLength => {
+            if sym >= MATCH_LENGTH_EXTRA.len() {
+                return Err(ZstdError::SequenceError("ml_code out of range"));
+            }
+            Ok(MATCH_LENGTH_EXTRA[sym])
+        }
+        TableType::Offset => {
+            if sym > 31 {
+                return Err(ZstdError::SequenceError("offset code too large"));
+            }
+            Ok((1u32 << sym, sym as u8))
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn seq_symbol_info_unchecked(sym: usize, ty: TableType) -> (u32, u8) {
+    match ty {
+        TableType::LiteralLength => unsafe { *LITERALS_LENGTH_EXTRA.get_unchecked(sym) },
+        TableType::MatchLength => unsafe { *MATCH_LENGTH_EXTRA.get_unchecked(sym) },
+        TableType::Offset => (1u32 << sym, sym as u8),
     }
 }
 
@@ -616,17 +740,22 @@ fn resolve_mode_table(
             Ok(0)
         }
         1 => {
-            // RLE: single symbol
+            // RLE: single symbol (reuse owned Vec capacity when possible)
             if data.is_empty() {
                 return Err(ZstdError::UnexpectedEof);
             }
             let sym = data[0];
-            *slot = Some(SavedFseTable::Owned(SeqFseTable::rle(sym, ty)?));
+            if let Some(SavedFseTable::Owned(existing)) = slot {
+                existing.rebuild_rle(sym, ty)?;
+            } else {
+                *slot = Some(SavedFseTable::Owned(SeqFseTable::rle(sym, ty)?));
+            }
             Ok(1)
         }
         2 => {
-            // FSE-compressed table
-            let (norm, accuracy, consumed) = read_distribution_table(data)?;
+            // FSE-compressed table: decode directly into reusable SeqFseTable with zero allocs
+            let mut norm_buf = [0i16; 256];
+            let (norm_len, accuracy, consumed) = read_distribution_table_into(data, &mut norm_buf)?;
             let max_log = match ty {
                 TableType::LiteralLength => 9,
                 TableType::Offset => 8,
@@ -635,8 +764,16 @@ fn resolve_mode_table(
             if accuracy > max_log {
                 return Err(ZstdError::SequenceError("FSE table accuracy_log exceeds max"));
             }
-            let raw = build_decode_table(&norm, accuracy)?;
-            *slot = Some(SavedFseTable::Owned(SeqFseTable::from_fse_table(&raw, ty)?));
+            if let Some(SavedFseTable::Owned(existing)) = slot {
+                existing.rebuild_from_norm(&norm_buf[..norm_len], accuracy, ty)?;
+            } else {
+                let mut t = SeqFseTable {
+                    accuracy_log: 0,
+                    table: Vec::with_capacity(1usize << max_log),
+                };
+                t.rebuild_from_norm(&norm_buf[..norm_len], accuracy, ty)?;
+                *slot = Some(SavedFseTable::Owned(t));
+            }
             Ok(consumed)
         }
         3 => {
@@ -649,19 +786,6 @@ fn resolve_mode_table(
             Ok(0)
         }
         _ => Err(ZstdError::SequenceError("unknown mode")),
-    }
-}
-
-fn build_rle_table(sym: u8) -> FseDecodeTable {
-    use crate::fse::FseDecodeEntry;
-    FseDecodeTable {
-        accuracy_log: 0,
-        table: vec![FseDecodeEntry {
-            symbol: sym,
-            num_bits: 0,
-            base_line: 0,
-            next_state: 0,
-        }],
     }
 }
 
