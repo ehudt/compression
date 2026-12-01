@@ -29,23 +29,24 @@ cargo run --release --example silesia_bench -- \
 
 Reference `zstd 1.5.7` baseline captured on the same machine and corpus.
 
-## Baseline snapshot (Phase 2.5 complete)
+## Baseline snapshot (Phase 2.5 + Decoder campaign complete)
 
 | Level | Ours ratio | Ref ratio (`zstd 1.5.7`) | % of Ref | Ours comp | Ref comp | Ours decomp | Ref decomp |
 | ----- | ----------:| ------------------------:| --------:| ---------:| --------:| -----------:| ----------:|
-| `1`   | `2.846` | `2.892` | `98.4%` | `478.6 MB/s` | `773.5 MB/s` | `731.1 MB/s` | `958.9 MB/s` |
-| `2`   | `3.002` | `3.054` | `98.3%` | `397.1 MB/s` | `617.2 MB/s` | `707.4 MB/s` | `895.0 MB/s` |
-| `3`   | `3.145` | `3.201` | `98.3%` | `324.1 MB/s` | `400.4 MB/s` | `682.3 MB/s` | `859.2 MB/s` |
-| `5`   | `3.366` | `3.372` | `99.8%` | `116.2 MB/s` | `205.1 MB/s` | `736.4 MB/s` | `797.8 MB/s` |
-| `9`   | `3.559` | `3.581` | `99.4%` | `47.5 MB/s`  | `87.7 MB/s`  | `784.1 MB/s` | `878.2 MB/s` |
-| `13`  | `3.626` | `3.667` | `98.9%` | `8.6 MB/s`   | `14.9 MB/s`  | `784.4 MB/s` | `899.8 MB/s` |
-| `16`  | `3.762` | `3.833` | `98.1%` | `5.8 MB/s`   | `7.1 MB/s`   | `779.2 MB/s` | `896.3 MB/s` |
+| `1`   | `2.846` | `2.892` | `98.4%` | `478.2 MB/s` | `773.5 MB/s` | `1188.4 MB/s` | `958.9 MB/s` |
+| `2`   | `3.002` | `3.054` | `98.3%` | `391.9 MB/s` | `617.2 MB/s` | `1124.0 MB/s` | `895.0 MB/s` |
+| `3`   | `3.145` | `3.201` | `98.3%` | `317.0 MB/s` | `400.4 MB/s` | `1089.7 MB/s` | `859.2 MB/s` |
+| `5`   | `3.366` | `3.372` | `99.8%` | `122.0 MB/s` | `205.1 MB/s` | `1132.2 MB/s` | `797.8 MB/s` |
+| `9`   | `3.559` | `3.581` | `99.4%` | `49.6 MB/s`  | `87.7 MB/s`  | `1215.7 MB/s` | `878.2 MB/s` |
+| `13`  | `3.626` | `3.667` | `98.9%` | `10.4 MB/s`  | `14.9 MB/s`  | `1299.4 MB/s` | `899.8 MB/s` |
+| `16`  | `3.762` | `3.833` | `98.1%` | `6.4 MB/s`   | `7.1 MB/s`   | `1124.9 MB/s` | `896.3 MB/s` |
 
 ## Current interpretation by subsystem
 
 ### Fast (`levels 1-2`) and DFast (`levels 3-4`)
-- **State:** Ratio is `98.3-98.4%` of reference `zstd`; compression speed is now
-  `324-479 MB/s` (`62-81%` of C `zstd`, up from `251-328 MB/s`); decompression is `682-731 MB/s`.
+- **State:** Ratio is `98.3-98.4%` of reference `zstd`; compression speed is
+  `317-478 MB/s` (`62-81%` of C `zstd`); decompression is now `1090-1188 MB/s`
+  (`124-127%` of C `zstd`).
 - **Policy:** **Speed-first** while holding ratio flat (do not sacrifice >`0.5%` ratio for speed).
   Remaining leverage: `rep1` (`offset_2`) zero-literal chaining after matches,
   reusable output buffer / allocator overhead in single-shot `compress()`, and
@@ -53,27 +54,31 @@ Reference `zstd 1.5.7` baseline captured on the same machine and corpus.
 
 ### Greedy (`level 5`) and Lazy / Lazy2 (`levels 6-12`)
 - **State:** Ratio is `99.4-99.8%` of reference (`3.366` vs `3.372` at L5; `3.559` vs
-  `3.581` at L9). Compression speed is `116 MB/s` (L5) and `47.5 MB/s` (L9), ~`1.8x` behind C `zstd`.
+  `3.581` at L9). Compression speed is `122 MB/s` (L5) and `49.6 MB/s` (L9), ~`1.7x` behind C `zstd`;
+  decompression is `1132-1216 MB/s` (`138-142%` of C `zstd`).
 - **Policy:** **Throughput-first** while holding ratio flat.
   Highest leverage: deferred/lazy row-table updates (`next_to_update` watermark like
   `ZSTD_row_update`), software prefetching on row/data loads, and tuning `row_width`/skip cadence.
 
 ### BtLazy2 (`levels 13-15`)
 - **State:** Ratio is `98.9%` of reference (`3.626` vs `3.667` at L13; `3.648` at L15),
-  and compression speed is `8.6 MB/s` vs `14.9 MB/s` at L13.
+  compression speed is `10.4 MB/s` vs `14.9 MB/s` at L13, and decompression is `1299.4 MB/s`
+  (`144%` of C `zstd`).
 - **Policy:** **Balanced / Speed-first** — highest leverage is a true deferred DUBT
   update queue (`ZSTD_updateDUBT` inserting only into hash buckets until probed) so
   skipped match positions cost ~1 write instead of full tree traversal.
 
 ### Optimal BT (`levels 16-19`)
 - **State:** Ratio is `98.1%` of reference (`3.762` vs `3.833` at L16; `3.837` at L18)
-  at `5.8` vs `7.1 MB/s` (`82%` of C `zstd` speed!).
+  at `6.4` vs `7.1 MB/s` (`90%` of C `zstd` speed!), with decompression at `1124.9 MB/s`
+  (`126%` of C `zstd`).
 - **Policy:** **Balanced** — highest leverage is faster DP inner loops (pruning
   dominated lengths, faster `ml_price` LUT), dual-pass or larger DP chunk window
   (e.g. `1024-4096` like `ZSTD_OPT_NUM`), and true `ZSTD_updateDUBT` deferred BT inserts.
 
 ### Cross-cutting: Decompression (all levels)
-- **State:** `698-784 MB/s` vs reference `798-959 MB/s` (`76-92%` of C `zstd`!).
-- **Policy:** **Pure win** — highest remaining leverage is 2-symbol Huffman decoding
-  (`HUF_decompress4X2`) and SIMD/branchless 4-stream Huffman bit-refill, plus
-  inlining the non-overlapping fast path in `execute_sequences`.
+- **State:** `1090-1299 MB/s` vs reference `798-959 MB/s` (`124-144%` of C `zstd` across all levels!).
+- **Policy:** **Hold** — target surpassed across every level (`+44%` to `+66%` vs prior baseline)
+  via 16B unconditional literal/match wildcopy, exact `content_size+32` pre-reservation (zero
+  last-block `Vec` reallocation), adaptive 2-symbol `4X2` + left-aligned branchless `4X1` Huffman,
+  zero-alloc stack FSE/Huffman header decoding, and single-reload left-aligned sequence bit-reading.
