@@ -78,12 +78,30 @@ pub struct EncodedBlock {
 
 #[derive(Debug, Clone, Copy)]
 struct EncodedSequence {
-    ll_code: usize,
-    ll_extra: u32,
-    ml_code: usize,
-    ml_extra: u32,
-    of_code: usize,
     of_extra: u32,
+    ll_extra: u16,
+    ml_extra: u16,
+    ll_code: u8,
+    ml_code: u8,
+    of_code: u8,
+}
+
+/// Fused sequence-code frequency histograms collected during LZ77 parsing.
+struct SequenceCounts {
+    ll: [u32; LITERALS_LENGTH_EXTRA.len()],
+    of: [u32; 32],
+    ml: [u32; MATCH_LENGTH_EXTRA.len()],
+}
+
+impl SequenceCounts {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            ll: [0u32; LITERALS_LENGTH_EXTRA.len()],
+            of: [0u32; 32],
+            ml: [0u32; MATCH_LENGTH_EXTRA.len()],
+        }
+    }
 }
 
 /// Metadata returned by `encode_block_with_scratch` (compressed bytes live in `scratch.payload`).
@@ -104,6 +122,7 @@ struct SequenceCollector<'a> {
     data: &'a [u8],
     literals: &'a mut Vec<u8>,
     sequences: &'a mut Vec<EncodedSequence>,
+    counts: SequenceCounts,
     pending_lit_len: usize,
     repeat_offsets: [usize; 3],
     use_repeat_offsets: bool,
@@ -111,16 +130,38 @@ struct SequenceCollector<'a> {
 }
 
 impl ParseSink for SequenceCollector<'_> {
-    #[inline]
+    #[inline(always)]
     fn literals(&mut self, start: usize, end: usize) {
         if self.invalid {
             return;
         }
-        self.literals.extend_from_slice(&self.data[start..end]);
-        self.pending_lit_len += end - start;
+        let len = end - start;
+        let dst_len = self.literals.len();
+        if dst_len + len + 16 <= self.literals.capacity() {
+            unsafe {
+                let src = self.data.as_ptr().add(start);
+                let dst = self.literals.as_mut_ptr().add(dst_len);
+                if len <= 8 && start + 8 <= self.data.len() {
+                    dst.cast::<u64>()
+                        .write_unaligned(src.cast::<u64>().read_unaligned());
+                } else if len <= 16 && start + 16 <= self.data.len() {
+                    dst.cast::<u64>()
+                        .write_unaligned(src.cast::<u64>().read_unaligned());
+                    dst.add(8)
+                        .cast::<u64>()
+                        .write_unaligned(src.add(8).cast::<u64>().read_unaligned());
+                } else {
+                    std::ptr::copy_nonoverlapping(src, dst, len);
+                }
+                self.literals.set_len(dst_len + len);
+            }
+        } else {
+            self.literals.extend_from_slice(&self.data[start..end]);
+        }
+        self.pending_lit_len += len;
     }
 
-    #[inline]
+    #[inline(always)]
     fn matched(&mut self, _pos: usize, offset: usize, length: usize) {
         if self.invalid {
             return;
@@ -141,14 +182,29 @@ impl ParseSink for SequenceCollector<'_> {
             return;
         };
 
-        self.sequences.push(EncodedSequence {
-            ll_code,
-            ll_extra,
-            ml_code,
-            ml_extra,
-            of_code,
+        unsafe {
+            *self.counts.ll.get_unchecked_mut(ll_code) += 1;
+            *self.counts.ml.get_unchecked_mut(ml_code) += 1;
+            *self.counts.of.get_unchecked_mut(of_code) += 1;
+        }
+
+        let seq = EncodedSequence {
             of_extra,
-        });
+            ll_extra: ll_extra as u16,
+            ml_extra: ml_extra as u16,
+            ll_code: ll_code as u8,
+            ml_code: ml_code as u8,
+            of_code: of_code as u8,
+        };
+        let seq_len = self.sequences.len();
+        if seq_len < self.sequences.capacity() {
+            unsafe {
+                self.sequences.as_mut_ptr().add(seq_len).write(seq);
+                self.sequences.set_len(seq_len + 1);
+            }
+        } else {
+            self.sequences.push(seq);
+        }
         self.pending_lit_len = 0;
     }
 }
@@ -209,7 +265,7 @@ pub fn encode_block_with_scratch(
     }
 
     let block_data = &full_data[start..end];
-    let mut next_repeat_offsets = collect_sequences_into(
+    let (mut next_repeat_offsets, seq_counts) = collect_sequences_into(
         full_data,
         start,
         end,
@@ -220,23 +276,20 @@ pub fn encode_block_with_scratch(
         &mut scratch.sequences,
     );
     if finder.uses_optimal_prices() && !scratch.sequences.is_empty() {
-        let mut ll_counts = [0u32; 36];
-        let mut ml_counts = [0u32; 53];
-        let mut of_counts = [0u32; 32];
-        for seq in &scratch.sequences {
-            ll_counts[seq.ll_code] += 1;
-            ml_counts[seq.ml_code] += 1;
-            of_counts[seq.of_code] += 1;
-        }
         finder.update_opt_prices(
             &scratch.literals,
-            &ll_counts,
-            &ml_counts,
-            &of_counts,
+            &seq_counts.ll,
+            &seq_counts.ml,
+            &seq_counts.of,
             scratch.sequences.len(),
         );
     }
-    let mut next_fse = encode_sequences_into(&scratch.sequences, prev_fse, &mut scratch.seq_section);
+    let mut next_fse = encode_sequences_into(
+        &scratch.sequences,
+        &seq_counts,
+        prev_fse,
+        &mut scratch.seq_section,
+    );
     if should_validate_sequences() && !scratch.sequences.is_empty() {
         let prior_start = start.saturating_sub(finder.window_size());
         let prior = &full_data[prior_start..start];
@@ -251,7 +304,13 @@ pub fn encode_block_with_scratch(
             scratch.literals.clear();
             scratch.literals.extend_from_slice(block_data);
             scratch.sequences.clear();
-            encode_sequences_into(&scratch.sequences, prev_fse, &mut scratch.seq_section);
+            let empty_counts = SequenceCounts::new();
+            encode_sequences_into(
+                &scratch.sequences,
+                &empty_counts,
+                prev_fse,
+                &mut scratch.seq_section,
+            );
             next_repeat_offsets = repeat_offsets;
             next_fse = None;
         }
@@ -340,20 +399,23 @@ fn collect_sequences_into(
     use_repeat_offsets: bool,
     literals: &mut Vec<u8>,
     sequences: &mut Vec<EncodedSequence>,
-) -> [usize; 3] {
+) -> ([usize; 3], SequenceCounts) {
     let block_len = end - start;
     literals.clear();
-    if literals.capacity() < block_len {
-        literals.reserve(block_len - literals.len());
+    let lit_need = block_len + 16;
+    if literals.capacity() < lit_need {
+        literals.reserve(lit_need - literals.len());
     }
     sequences.clear();
-    if sequences.capacity() < block_len / 16 {
-        sequences.reserve(block_len / 16 - sequences.len());
+    let seq_need = block_len / 3 + 1;
+    if sequences.capacity() < seq_need {
+        sequences.reserve(seq_need - sequences.len());
     }
     let mut collector = SequenceCollector {
         data: full_data,
         literals,
         sequences,
+        counts: SequenceCounts::new(),
         pending_lit_len: 0,
         repeat_offsets,
         use_repeat_offsets,
@@ -365,9 +427,9 @@ fn collect_sequences_into(
         collector.literals.clear();
         collector.literals.extend_from_slice(&full_data[start..end]);
         collector.sequences.clear();
-        repeat_offsets
+        (repeat_offsets, SequenceCounts::new())
     } else {
-        collector.repeat_offsets
+        (collector.repeat_offsets, collector.counts)
     }
 }
 
@@ -454,6 +516,7 @@ pub(crate) fn match_length_code(value: usize) -> Option<(usize, u32)> {
     None
 }
 
+#[inline(always)]
 fn offset_code(
     offset: usize,
     lit_len: usize,
@@ -475,12 +538,28 @@ fn offset_code(
     Some((code, (raw - (1 << code)) as u32))
 }
 
+#[inline(always)]
 fn repeat_offset_raw_value(
     offset: usize,
     lit_len: usize,
     repeat_offsets: &mut [usize; 3],
 ) -> Option<usize> {
-    if lit_len == 0 {
+    if lit_len != 0 {
+        if offset == repeat_offsets[0] {
+            return Some(1);
+        }
+        if offset == repeat_offsets[1] {
+            repeat_offsets[1] = repeat_offsets[0];
+            repeat_offsets[0] = offset;
+            return Some(2);
+        }
+        if offset == repeat_offsets[2] {
+            repeat_offsets[2] = repeat_offsets[1];
+            repeat_offsets[1] = repeat_offsets[0];
+            repeat_offsets[0] = offset;
+            return Some(3);
+        }
+    } else {
         if offset + 1 == repeat_offsets[0] {
             let repeated = repeat_offsets[0];
             repeat_offsets[2] = repeat_offsets[1];
@@ -489,28 +568,15 @@ fn repeat_offset_raw_value(
             return Some(3);
         }
         if offset == repeat_offsets[1] {
-            let repeated = repeat_offsets[1];
             repeat_offsets[1] = repeat_offsets[0];
-            repeat_offsets[0] = repeated;
+            repeat_offsets[0] = offset;
             return Some(1);
         }
         if offset == repeat_offsets[2] {
-            let repeated = repeat_offsets[2];
             repeat_offsets[2] = repeat_offsets[1];
             repeat_offsets[1] = repeat_offsets[0];
-            repeat_offsets[0] = repeated;
+            repeat_offsets[0] = offset;
             return Some(2);
-        }
-    } else {
-        for rep_idx in 0..3 {
-            if offset == repeat_offsets[rep_idx] {
-                let repeated = repeat_offsets[rep_idx];
-                for i in (1..=rep_idx).rev() {
-                    repeat_offsets[i] = repeat_offsets[i - 1];
-                }
-                repeat_offsets[0] = repeated;
-                return Some(rep_idx + 1);
-            }
         }
     }
 
@@ -611,6 +677,7 @@ fn select_fse_mode(
 
 fn encode_sequences_into(
     sequences: &[EncodedSequence],
+    counts: &SequenceCounts,
     prev_fse: &EncoderFseTables,
     out: &mut Vec<u8>,
 ) -> Option<EncoderFseTables> {
@@ -620,32 +687,22 @@ fn encode_sequences_into(
         return None;
     }
 
-    let mut ll_counts = [0u32; LITERALS_LENGTH_EXTRA.len()];
-    let mut of_counts = [0u32; 32];
-    let mut ml_counts = [0u32; MATCH_LENGTH_EXTRA.len()];
-
-    for seq in sequences {
-        ll_counts[seq.ll_code] += 1;
-        of_counts[seq.of_code] += 1;
-        ml_counts[seq.ml_code] += 1;
-    }
-
     let ll_choice = select_fse_mode(
-        &ll_counts,
+        &counts.ll,
         sequences.len(),
         9,
         predefined_ll_ctable(),
         prev_fse.ll.as_ref(),
     );
     let of_choice = select_fse_mode(
-        &of_counts,
+        &counts.of,
         sequences.len(),
         8,
         predefined_of_ctable(),
         prev_fse.of.as_ref(),
     );
     let ml_choice = select_fse_mode(
-        &ml_counts,
+        &counts.ml,
         sequences.len(),
         9,
         predefined_ml_ctable(),
@@ -675,9 +732,9 @@ fn encode_sequences_into(
     out.extend_from_slice(&ml_choice.header);
 
     let last = sequences[sequences.len() - 1];
-    let mut ll_state = ll_table.init_state(last.ll_code);
-    let mut of_state = of_table.init_state(last.of_code);
-    let mut ml_state = ml_table.init_state(last.ml_code);
+    let mut ll_state = ll_table.init_state(last.ll_code as usize);
+    let mut of_state = of_table.init_state(last.of_code as usize);
+    let mut ml_state = ml_table.init_state(last.ml_code as usize);
 
     // Direct branchless u64 bitstream writer into `out`'s spare capacity.
     let bit_start = out.len();
@@ -716,25 +773,28 @@ fn encode_sequences_into(
 
     for i in (0..sequences.len()).rev() {
         let seq = unsafe { *sequences.get_unchecked(i) };
+        let ll_c = seq.ll_code as usize;
+        let ml_c = seq.ml_code as usize;
+        let of_c = seq.of_code as usize;
         if i + 1 < sequences.len() {
             // Total transition bits <= 8 + 9 + 9 = 26 (+ <=7 leftover = <=33 <= 64).
-            encode_fse_sym!(of_table, of_state, seq.of_code);
-            encode_fse_sym!(ml_table, ml_state, seq.ml_code);
-            encode_fse_sym!(ll_table, ll_state, seq.ll_code);
+            encode_fse_sym!(of_table, of_state, of_c);
+            encode_fse_sym!(ml_table, ml_state, ml_c);
+            encode_fse_sym!(ll_table, ll_state, ll_c);
             flush_u64!();
         }
         // LL extra (<=16) + ML extra (<=16) + <=7 leftover = <=39 <= 64.
-        let ll_nb = unsafe { LITERALS_LENGTH_EXTRA.get_unchecked(seq.ll_code).1 } as u32;
+        let ll_nb = unsafe { LITERALS_LENGTH_EXTRA.get_unchecked(ll_c).1 } as u32;
         pending |= (seq.ll_extra as u64) << pending_bits;
         pending_bits += ll_nb;
-        let ml_nb = unsafe { MATCH_LENGTH_EXTRA.get_unchecked(seq.ml_code).1 } as u32;
+        let ml_nb = unsafe { MATCH_LENGTH_EXTRA.get_unchecked(ml_c).1 } as u32;
         pending |= (seq.ml_extra as u64) << pending_bits;
         pending_bits += ml_nb;
         flush_u64!();
 
         // OF extra (<=31) + <=7 leftover = <=38 <= 64.
         pending |= (seq.of_extra as u64) << pending_bits;
-        pending_bits += seq.of_code as u32;
+        pending_bits += of_c as u32;
         flush_u64!();
     }
 
