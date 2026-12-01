@@ -80,10 +80,19 @@ pub fn decode_literals_into<'a>(
                 compressed
             };
 
-            let decode_table = prev_huff.as_ref().unwrap();
+            let decode_table = prev_huff.as_mut().unwrap();
             scratch.clear();
             if four_streams {
-                decode_four_streams_into(bitstream_data, decode_table, regen_size, scratch)?;
+                // Mirror ZSTD_selectDecoder: use 2-symbol 4X2 when average code length is
+                // < 6.0 bits/symbol and the block has enough literals to amortize table build
+                // (or entries2 is already cached from a previous block for treeless reuse).
+                let min_regen = if decode_table.has_x2() { 512 } else { 2048 };
+                let use_x2 =
+                    regen_size >= min_regen && bitstream_data.len() * 4 < regen_size * 3;
+                if use_x2 {
+                    decode_table.ensure_x2();
+                }
+                decode_four_streams_into(bitstream_data, decode_table, regen_size, use_x2, scratch)?;
             } else {
                 decode_table.decode_stream_into(bitstream_data, regen_size, scratch)?;
             }
@@ -196,6 +205,7 @@ fn decode_four_streams_into(
     data: &[u8],
     table: &HuffmanDecodeTable,
     total_regen: usize,
+    use_x2: bool,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     if data.len() < 6 {
@@ -218,5 +228,5 @@ fn decode_four_streams_into(
     let s3 = &data[6 + s1_size + s2_size..total_prefix];
     let s4 = &data[total_prefix..];
 
-    table.decode_four_streams_into(s1, s2, s3, s4, total_regen, out)
+    table.decode_four_streams_with_mode(s1, s2, s3, s4, total_regen, use_x2, out)
 }

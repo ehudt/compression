@@ -790,6 +790,26 @@ impl<'a> BitReader<'a> {
         self.ptr
     }
 
+    /// Current bit offset within the loaded 8-byte window.
+    #[inline(always)]
+    pub(crate) fn bits_consumed(&self) -> u32 {
+        self.bits_consumed
+    }
+
+    /// Current loaded 8-byte little-endian container.
+    #[inline(always)]
+    pub(crate) fn bit_container(&self) -> u64 {
+        self.bit_container
+    }
+
+    /// Restore `BitReader` state after a register-resident fast loop (`ptr + 8 <= data.len()`).
+    #[inline(always)]
+    pub(crate) fn set_state(&mut self, ptr: usize, bit_container: u64, bits_consumed: u32) {
+        self.ptr = ptr;
+        self.bit_container = bit_container;
+        self.bits_consumed = bits_consumed;
+    }
+
     /// Peek at the next `n` bits (1..=57) from the HIGH end without advancing.
     #[inline(always)]
     pub fn peek_bits(&self, n: u32) -> usize {

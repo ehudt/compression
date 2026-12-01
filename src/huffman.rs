@@ -44,10 +44,13 @@ fn build_packed(lengths: &[u8; MAX_SYMBOLS], codes: &[u16; MAX_SYMBOLS]) -> [u32
     packed
 }
 
-/// Fast flat lookup table for Huffman decoding (`2^max_bits` entries).
+/// Fast flat lookup table for Huffman decoding (`2^max_bits` 1-symbol entries + lazy 2048-entry
+/// 2-symbol table for `HUF_decompress4X2`).
 ///
 /// Built once per Huffman header and reused across all 4 streams and treeless blocks.
-/// Packed as `u16`: low byte = `symbol`, high byte = `code_length` (guaranteed `1..=max_bits`).
+/// - `entries`: packed as `u16`: low byte = `symbol`, high byte = `code_length` (`1..=max_bits`).
+/// - `entries2`: fixed 11-bit (`2048`-entry) 2-symbol table packed as `u32`:
+///   `sym0 | (sym1 << 8) | (nb_bits << 16) | (nb_syms << 24)`.
 #[derive(Debug, Clone)]
 pub struct HuffmanDecodeTable {
     pub max_bits: u8,
@@ -55,7 +58,15 @@ pub struct HuffmanDecodeTable {
     pub entries: Vec<u16>,
     /// True when every entry has `len >= 1` (guaranteed for complete zstd trees).
     pub complete: bool,
+    /// Lazy 11-bit (2048-entry) 2-symbol decode table (`HUF_DEltX2` equivalent).
+    entries2: Vec<u32>,
+    /// True when `entries2` is built and valid for the current `entries`.
+    has_x2: bool,
 }
+
+const X2_TABLE_LOG: u32 = MAX_CODE_LEN as u32;
+const X2_TABLE_SIZE: usize = 1usize << X2_TABLE_LOG;
+const X2_SHIFT: u32 = 64 - X2_TABLE_LOG; // 53
 
 impl HuffmanDecodeTable {
     /// Build a flat decode table from a `HuffmanTable`.
@@ -64,6 +75,8 @@ impl HuffmanDecodeTable {
             max_bits: 0,
             entries: Vec::new(),
             complete: false,
+            entries2: Vec::new(),
+            has_x2: false,
         };
         dt.rebuild_from(table);
         dt
@@ -74,6 +87,7 @@ impl HuffmanDecodeTable {
         let max_bits = table.max_bits;
         let table_size = 1usize << max_bits;
         self.max_bits = max_bits;
+        self.has_x2 = false;
         self.entries.clear();
         self.entries.resize(table_size, 0u16);
         let mut filled = 0usize;
@@ -90,6 +104,45 @@ impl HuffmanDecodeTable {
             filled += fill;
         }
         self.complete = filled == table_size;
+    }
+
+    /// Returns true if the 2-symbol table is already built for the current Huffman tree.
+    #[inline(always)]
+    pub(crate) fn has_x2(&self) -> bool {
+        self.has_x2
+    }
+
+    /// Lazily build the 2048-entry 2-symbol (`HUF_DEltX2`) lookup table from `self.entries`.
+    pub(crate) fn ensure_x2(&mut self) {
+        if self.has_x2 || !self.complete || self.max_bits == 0 || self.max_bits > MAX_CODE_LEN {
+            return;
+        }
+        if self.entries2.len() != X2_TABLE_SIZE {
+            self.entries2.resize(X2_TABLE_SIZE, 0u32);
+        }
+        let shift = (MAX_CODE_LEN - self.max_bits) as u32;
+        let e1 = self.entries.as_slice();
+        let e2 = self.entries2.as_mut_slice();
+        let mask = X2_TABLE_SIZE - 1;
+        for idx in 0..X2_TABLE_SIZE {
+            let v0 = unsafe { *e1.get_unchecked(idx >> shift) };
+            let sym0 = (v0 & 0xFF) as u32;
+            let len0 = (v0 >> 8) as u32;
+            let rem = (idx << len0) & mask;
+            let v1 = unsafe { *e1.get_unchecked(rem >> shift) };
+            let sym1 = (v1 & 0xFF) as u32;
+            let len1 = (v1 >> 8) as u32;
+            let sum_len = len0 + len1;
+            let packed = if sum_len <= X2_TABLE_LOG {
+                sym0 | (sym1 << 8) | (sum_len << 16) | (2u32 << 24)
+            } else {
+                sym0 | (len0 << 16) | (1u32 << 24)
+            };
+            unsafe {
+                *e2.get_unchecked_mut(idx) = packed;
+            }
+        }
+        self.has_x2 = true;
     }
 
     /// Decode a single backward Huffman bitstream of exact `expected_count` symbols directly into `out`.
@@ -116,23 +169,37 @@ impl HuffmanDecodeTable {
         let out_ptr = out.as_mut_ptr();
         let mut written = 0usize;
 
-        if self.complete {
-            // Fast branchless 4-symbol unrolled loop while ptr >= 8 (guarantees >= 64 bits left).
-            while written + 4 <= expected_count && reader.ptr() >= 8 {
-                let e0 = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
-                reader.skip_bits((e0 >> 8) as u32);
-                let e1 = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
-                reader.skip_bits((e1 >> 8) as u32);
-                let e2 = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
-                reader.skip_bits((e2 >> 8) as u32);
-                let e3 = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
-                reader.skip_bits((e3 >> 8) as u32);
-                reader.reload_fast();
+        if self.complete && expected_count >= 4 && reader.ptr() >= 8 {
+            let shift = 64 - max_bits;
+            let s_ptr = stream.as_ptr();
+            let mut p = reader.ptr();
+            let mut bc = reader.bits_consumed();
+            let mut buf = reader.bit_container().wrapping_shl(bc);
 
-                let word = (e0 & 0xFF) as u32
-                    | (((e1 & 0xFF) as u32) << 8)
-                    | (((e2 & 0xFF) as u32) << 16)
-                    | (((e3 & 0xFF) as u32) << 24);
+            macro_rules! sdec1 {
+                () => {{
+                    let e = unsafe { *entries.get_unchecked((buf >> shift) as usize) };
+                    let nb = (e >> 8) as u32;
+                    buf <<= nb;
+                    bc += nb;
+                    (e & 0xFF) as u32
+                }};
+            }
+
+            // Fast branchless 4-symbol unrolled loop while p >= 8 (guarantees >= 64 bits left).
+            while written + 4 <= expected_count && p >= 8 {
+                let mut word = sdec1!();
+                word |= sdec1!() << 8;
+                word |= sdec1!() << 16;
+                let e3 = unsafe { *entries.get_unchecked((buf >> shift) as usize) };
+                bc += (e3 >> 8) as u32;
+                word |= ((e3 & 0xFF) as u32) << 24;
+
+                p -= (bc >> 3) as usize;
+                bc &= 7;
+                let raw = unsafe { u64::from_le(s_ptr.add(p).cast::<u64>().read_unaligned()) };
+                buf = raw << bc;
+
                 unsafe {
                     out_ptr
                         .add(start_len + written)
@@ -140,6 +207,10 @@ impl HuffmanDecodeTable {
                         .write_unaligned(word.to_le());
                 }
                 written += 4;
+            }
+            if written > 0 {
+                let raw = unsafe { u64::from_le(s_ptr.add(p).cast::<u64>().read_unaligned()) };
+                reader.set_state(p, raw, bc);
             }
         }
 
@@ -181,6 +252,19 @@ impl HuffmanDecodeTable {
         total_regen: usize,
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        self.decode_four_streams_with_mode(s1, s2, s3, s4, total_regen, self.has_x2, out)
+    }
+
+    pub(crate) fn decode_four_streams_with_mode(
+        &self,
+        s1: &[u8],
+        s2: &[u8],
+        s3: &[u8],
+        s4: &[u8],
+        total_regen: usize,
+        use_x2: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         if total_regen == 0 {
             return Ok(());
         }
@@ -217,7 +301,7 @@ impl HuffmanDecodeTable {
         r3.reload();
         r4.reload();
 
-        out.reserve(total_regen + 4);
+        out.reserve(total_regen + 16);
         let base = out.len();
         let out_ptr = out.as_mut_ptr();
         let o1 = base;
@@ -225,56 +309,229 @@ impl HuffmanDecodeTable {
         let o3 = base + c1 + c2;
         let o4 = base + c1 + c2 + c3;
 
-        let mut i = 0usize;
-        // Branchless 4-stream x 4-symbol ILP loop (16 literals per iteration, 4 u32 stores).
-        // Checking ptr >= 8 guarantees >= 64 bits left in every reader with zero reload branches.
-        while i + 4 <= c4
-            && r1.ptr() >= 8
-            && r2.ptr() >= 8
-            && r3.ptr() >= 8
-            && r4.ptr() >= 8
-        {
+        let (k1, k2, k3, k4) = if use_x2 && self.has_x2 && c4 >= 8 {
+            let entries2 = self.entries2.as_slice();
+            let s1_ptr = s1.as_ptr();
+            let s2_ptr = s2.as_ptr();
+            let s3_ptr = s3.as_ptr();
+            let s4_ptr = s4.as_ptr();
+
+            let mut p1 = r1.ptr();
+            let mut p2 = r2.ptr();
+            let mut p3 = r3.ptr();
+            let mut p4 = r4.ptr();
+
+            let mut bc1 = r1.bits_consumed();
+            let mut bc2 = r2.bits_consumed();
+            let mut bc3 = r3.bits_consumed();
+            let mut bc4 = r4.bits_consumed();
+
+            let mut buf1 = r1.bit_container().wrapping_shl(bc1);
+            let mut buf2 = r2.bit_container().wrapping_shl(bc2);
+            let mut buf3 = r3.bit_container().wrapping_shl(bc3);
+            let mut buf4 = r4.bit_container().wrapping_shl(bc4);
+
+            let mut d1 = unsafe { out_ptr.add(o1) };
+            let mut d2 = unsafe { out_ptr.add(o2) };
+            let mut d3 = unsafe { out_ptr.add(o3) };
+            let mut d4 = unsafe { out_ptr.add(o4) };
+
+            let end1 = unsafe { out_ptr.add(o1 + c1 - 8) };
+            let end2 = unsafe { out_ptr.add(o2 + c2 - 8) };
+            let end3 = unsafe { out_ptr.add(o3 + c3 - 8) };
+            let end4 = unsafe { out_ptr.add(o4 + c4 - 8) };
+
+            macro_rules! dec2 {
+                ($buf:expr, $bc:expr, $dst:expr) => {{
+                    let e = unsafe { *entries2.get_unchecked(($buf >> X2_SHIFT) as usize) };
+                    let nb = (e >> 16) & 0xFF;
+                    $buf <<= nb;
+                    $bc += nb;
+                    unsafe {
+                        $dst.cast::<u16>().write_unaligned((e as u16).to_le());
+                        $dst = $dst.add((e >> 24) as usize);
+                    }
+                }};
+            }
+
+            macro_rules! dec2_last {
+                ($buf:expr, $bc:expr, $dst:expr) => {{
+                    let e = unsafe { *entries2.get_unchecked(($buf >> X2_SHIFT) as usize) };
+                    $bc += (e >> 16) & 0xFF;
+                    unsafe {
+                        $dst.cast::<u16>().write_unaligned((e as u16).to_le());
+                        $dst = $dst.add((e >> 24) as usize);
+                    }
+                }};
+            }
+
+            macro_rules! refill {
+                ($sptr:expr, $p:expr, $bc:expr, $buf:expr) => {{
+                    $p -= ($bc >> 3) as usize;
+                    $bc &= 7;
+                    let raw = unsafe { u64::from_le($sptr.add($p).cast::<u64>().read_unaligned()) };
+                    $buf = raw << $bc;
+                }};
+            }
+
+            // 4-stream x 4-lookup 2-symbol ILP loop (up to 32 literals per iteration).
+            while d1 <= end1
+                && d2 <= end2
+                && d3 <= end3
+                && d4 <= end4
+                && p1 >= 8
+                && p2 >= 8
+                && p3 >= 8
+                && p4 >= 8
+            {
+                dec2!(buf1, bc1, d1);
+                dec2!(buf2, bc2, d2);
+                dec2!(buf3, bc3, d3);
+                dec2!(buf4, bc4, d4);
+
+                dec2!(buf1, bc1, d1);
+                dec2!(buf2, bc2, d2);
+                dec2!(buf3, bc3, d3);
+                dec2!(buf4, bc4, d4);
+
+                dec2!(buf1, bc1, d1);
+                dec2!(buf2, bc2, d2);
+                dec2!(buf3, bc3, d3);
+                dec2!(buf4, bc4, d4);
+
+                dec2_last!(buf1, bc1, d1);
+                dec2_last!(buf2, bc2, d2);
+                dec2_last!(buf3, bc3, d3);
+                dec2_last!(buf4, bc4, d4);
+
+                refill!(s1_ptr, p1, bc1, buf1);
+                refill!(s2_ptr, p2, bc2, buf2);
+                refill!(s3_ptr, p3, bc3, buf3);
+                refill!(s4_ptr, p4, bc4, buf4);
+            }
+
+            // Finish any remaining bulk bytes of individual streams with 2-symbol decode.
+            macro_rules! drain_x2 {
+                ($sptr:expr, $p:expr, $bc:expr, $buf:expr, $d:expr, $end:expr, $r:expr, $base_off:expr) => {{
+                    while $d <= $end && $p >= 8 {
+                        dec2!($buf, $bc, $d);
+                        dec2!($buf, $bc, $d);
+                        dec2!($buf, $bc, $d);
+                        dec2_last!($buf, $bc, $d);
+                        refill!($sptr, $p, $bc, $buf);
+                    }
+                    let start_d = unsafe { out_ptr.add($base_off) };
+                    if $d != start_d {
+                        let raw =
+                            unsafe { u64::from_le($sptr.add($p).cast::<u64>().read_unaligned()) };
+                        $r.set_state($p, raw, $bc);
+                    }
+                    ($d as usize) - (start_d as usize)
+                }};
+            }
+
+            let k1 = drain_x2!(s1_ptr, p1, bc1, buf1, d1, end1, r1, o1);
+            let k2 = drain_x2!(s2_ptr, p2, bc2, buf2, d2, end2, r2, o2);
+            let k3 = drain_x2!(s3_ptr, p3, bc3, buf3, d3, end3, r3, o3);
+            let k4 = drain_x2!(s4_ptr, p4, bc4, buf4, d4, end4, r4, o4);
+            (k1, k2, k3, k4)
+        } else {
+            let shift = 64 - max_bits;
+            let s1_ptr = s1.as_ptr();
+            let s2_ptr = s2.as_ptr();
+            let s3_ptr = s3.as_ptr();
+            let s4_ptr = s4.as_ptr();
+
+            let mut p1 = r1.ptr();
+            let mut p2 = r2.ptr();
+            let mut p3 = r3.ptr();
+            let mut p4 = r4.ptr();
+
+            let mut bc1 = r1.bits_consumed();
+            let mut bc2 = r2.bits_consumed();
+            let mut bc3 = r3.bits_consumed();
+            let mut bc4 = r4.bits_consumed();
+
+            let mut buf1 = r1.bit_container().wrapping_shl(bc1);
+            let mut buf2 = r2.bit_container().wrapping_shl(bc2);
+            let mut buf3 = r3.bit_container().wrapping_shl(bc3);
+            let mut buf4 = r4.bit_container().wrapping_shl(bc4);
+
             macro_rules! dec1 {
-                ($r:expr) => {{
-                    let e = unsafe { *entries.get_unchecked($r.peek_bits(max_bits)) };
-                    $r.skip_bits((e >> 8) as u32);
+                ($buf:expr, $bc:expr) => {{
+                    let e = unsafe { *entries.get_unchecked(($buf >> shift) as usize) };
+                    let nb = (e >> 8) as u32;
+                    $buf <<= nb;
+                    $bc += nb;
                     (e & 0xFF) as u32
                 }};
             }
 
-            let mut w1 = dec1!(r1);
-            let mut w2 = dec1!(r2);
-            let mut w3 = dec1!(r3);
-            let mut w4 = dec1!(r4);
-
-            w1 |= dec1!(r1) << 8;
-            w2 |= dec1!(r2) << 8;
-            w3 |= dec1!(r3) << 8;
-            w4 |= dec1!(r4) << 8;
-
-            w1 |= dec1!(r1) << 16;
-            w2 |= dec1!(r2) << 16;
-            w3 |= dec1!(r3) << 16;
-            w4 |= dec1!(r4) << 16;
-
-            w1 |= dec1!(r1) << 24;
-            w2 |= dec1!(r2) << 24;
-            w3 |= dec1!(r3) << 24;
-            w4 |= dec1!(r4) << 24;
-
-            r1.reload_fast();
-            r2.reload_fast();
-            r3.reload_fast();
-            r4.reload_fast();
-
-            unsafe {
-                out_ptr.add(o1 + i).cast::<u32>().write_unaligned(w1.to_le());
-                out_ptr.add(o2 + i).cast::<u32>().write_unaligned(w2.to_le());
-                out_ptr.add(o3 + i).cast::<u32>().write_unaligned(w3.to_le());
-                out_ptr.add(o4 + i).cast::<u32>().write_unaligned(w4.to_le());
+            macro_rules! dec1_last {
+                ($buf:expr, $bc:expr) => {{
+                    let e = unsafe { *entries.get_unchecked(($buf >> shift) as usize) };
+                    $bc += (e >> 8) as u32;
+                    (e & 0xFF) as u32
+                }};
             }
-            i += 4;
-        }
+
+            macro_rules! refill1 {
+                ($sptr:expr, $p:expr, $bc:expr, $buf:expr) => {{
+                    $p -= ($bc >> 3) as usize;
+                    $bc &= 7;
+                    let raw = unsafe { u64::from_le($sptr.add($p).cast::<u64>().read_unaligned()) };
+                    $buf = raw << $bc;
+                }};
+            }
+
+            let mut i = 0usize;
+            // Branchless 4-stream x 4-symbol left-aligned ILP loop (16 literals per iteration, 4 u32 stores).
+            while i + 4 <= c4 && p1 >= 8 && p2 >= 8 && p3 >= 8 && p4 >= 8 {
+                let mut w1 = dec1!(buf1, bc1);
+                let mut w2 = dec1!(buf2, bc2);
+                let mut w3 = dec1!(buf3, bc3);
+                let mut w4 = dec1!(buf4, bc4);
+
+                w1 |= dec1!(buf1, bc1) << 8;
+                w2 |= dec1!(buf2, bc2) << 8;
+                w3 |= dec1!(buf3, bc3) << 8;
+                w4 |= dec1!(buf4, bc4) << 8;
+
+                w1 |= dec1!(buf1, bc1) << 16;
+                w2 |= dec1!(buf2, bc2) << 16;
+                w3 |= dec1!(buf3, bc3) << 16;
+                w4 |= dec1!(buf4, bc4) << 16;
+
+                w1 |= dec1_last!(buf1, bc1) << 24;
+                w2 |= dec1_last!(buf2, bc2) << 24;
+                w3 |= dec1_last!(buf3, bc3) << 24;
+                w4 |= dec1_last!(buf4, bc4) << 24;
+
+                refill1!(s1_ptr, p1, bc1, buf1);
+                refill1!(s2_ptr, p2, bc2, buf2);
+                refill1!(s3_ptr, p3, bc3, buf3);
+                refill1!(s4_ptr, p4, bc4, buf4);
+
+                unsafe {
+                    out_ptr.add(o1 + i).cast::<u32>().write_unaligned(w1.to_le());
+                    out_ptr.add(o2 + i).cast::<u32>().write_unaligned(w2.to_le());
+                    out_ptr.add(o3 + i).cast::<u32>().write_unaligned(w3.to_le());
+                    out_ptr.add(o4 + i).cast::<u32>().write_unaligned(w4.to_le());
+                }
+                i += 4;
+            }
+            if i > 0 {
+                let raw1 = unsafe { u64::from_le(s1_ptr.add(p1).cast::<u64>().read_unaligned()) };
+                let raw2 = unsafe { u64::from_le(s2_ptr.add(p2).cast::<u64>().read_unaligned()) };
+                let raw3 = unsafe { u64::from_le(s3_ptr.add(p3).cast::<u64>().read_unaligned()) };
+                let raw4 = unsafe { u64::from_le(s4_ptr.add(p4).cast::<u64>().read_unaligned()) };
+                r1.set_state(p1, raw1, bc1);
+                r2.set_state(p2, raw2, bc2);
+                r3.set_state(p3, raw3, bc3);
+                r4.set_state(p4, raw4, bc4);
+            }
+            (i, i, i, i)
+        };
 
         // Finish remaining tail of each of the 4 streams
         let finish_tail =
@@ -302,10 +559,10 @@ impl HuffmanDecodeTable {
                 Ok(())
             };
 
-        finish_tail(&mut r1, i, c1, o1)?;
-        finish_tail(&mut r2, i, c2, o2)?;
-        finish_tail(&mut r3, i, c3, o3)?;
-        finish_tail(&mut r4, i, c4, o4)?;
+        finish_tail(&mut r1, k1, c1, o1)?;
+        finish_tail(&mut r2, k2, c2, o2)?;
+        finish_tail(&mut r3, k3, c3, o3)?;
+        finish_tail(&mut r4, k4, c4, o4)?;
 
         unsafe {
             out.set_len(base + total_regen);
