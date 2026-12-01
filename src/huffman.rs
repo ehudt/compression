@@ -35,6 +35,15 @@ pub struct HuffmanTable {
     pub max_bits: u8,
 }
 
+#[inline]
+fn build_packed(lengths: &[u8; MAX_SYMBOLS], codes: &[u16; MAX_SYMBOLS]) -> [u32; MAX_SYMBOLS] {
+    let mut packed = [0u32; MAX_SYMBOLS];
+    for i in 0..MAX_SYMBOLS {
+        packed[i] = ((lengths[i] as u32) << 16) | (codes[i] as u32);
+    }
+    packed
+}
+
 /// Fast flat lookup table for Huffman decoding (`2^max_bits` entries).
 ///
 /// Built once per Huffman header and reused across all 4 streams and treeless blocks.
@@ -444,6 +453,126 @@ impl HuffmanTable {
         Ok(out)
     }
 
+    /// Encode `data` assuming every byte in `data` is already known to be present in `self`.
+    #[inline]
+    pub fn encode_stream_unchecked_into(&self, data: &[u8], out: &mut Vec<u8>) {
+        let packed = build_packed(&self.lengths, &self.codes);
+        Self::encode_stream_with_packed(&packed, data, out);
+    }
+
+    #[inline(always)]
+    fn encode_stream_with_packed(packed: &[u32; MAX_SYMBOLS], data: &[u8], out: &mut Vec<u8>) {
+        out.reserve(data.len() * 2 + 16);
+        let start_len = out.len();
+        let dst = unsafe { out.as_mut_ptr().add(start_len) };
+        let src = data.as_ptr();
+
+        let mut pending: u64 = 0;
+        let mut pending_bits: u32 = 0;
+        let mut written = 0usize;
+        let mut i = data.len();
+
+        while i >= 4 {
+            i -= 4;
+            let w = unsafe { u32::from_le(src.add(i).cast::<u32>().read_unaligned()) };
+            let p0 = unsafe { *packed.get_unchecked((w >> 24) as usize) };
+            let p1 = unsafe { *packed.get_unchecked(((w >> 16) & 0xFF) as usize) };
+            let p2 = unsafe { *packed.get_unchecked(((w >> 8) & 0xFF) as usize) };
+            let p3 = unsafe { *packed.get_unchecked((w & 0xFF) as usize) };
+
+            let l0 = p0 >> 16;
+            let l1 = p1 >> 16;
+            let l2 = p2 >> 16;
+            let l3 = p3 >> 16;
+            debug_assert!(l0 > 0 && l1 > 0 && l2 > 0 && l3 > 0);
+
+            let c0 = (p0 & 0xFFFF) as u64;
+            let c1 = (p1 & 0xFFFF) as u64;
+            let c2 = (p2 & 0xFFFF) as u64;
+            let c3 = (p3 & 0xFFFF) as u64;
+
+            let b01 = l0 + l1;
+            let quad = (c0 | (c1 << l0)) | ((c2 | (c3 << l2)) << b01);
+
+            pending |= quad << pending_bits;
+            pending_bits += b01 + l2 + l3;
+
+            let n_bytes = (pending_bits >> 3) as usize;
+            unsafe {
+                dst.add(written)
+                    .cast::<u64>()
+                    .write_unaligned(pending.to_le());
+            }
+            written += n_bytes;
+            pending >>= (n_bytes << 3) as u32;
+            pending_bits &= 7;
+        }
+
+        while i > 0 {
+            i -= 1;
+            let p = unsafe { *packed.get_unchecked(*src.add(i) as usize) };
+            let l = p >> 16;
+            debug_assert!(l > 0);
+            pending |= ((p & 0xFFFF) as u64) << pending_bits;
+            pending_bits += l;
+        }
+
+        pending |= 1u64 << pending_bits;
+        pending_bits += 1;
+        let rem_bytes = pending_bits.div_ceil(8) as usize;
+        unsafe {
+            dst.add(written)
+                .cast::<u64>()
+                .write_unaligned(pending.to_le());
+            out.set_len(start_len + written + rem_bytes);
+        }
+    }
+
+    /// Encode `data` as 4 RFC 8878 interleaved backward Huffman streams directly into `out`,
+    /// assuming every byte in `data` is already covered by `self`.
+    pub fn encode_four_streams_unchecked_into(
+        &self,
+        data: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let packed = build_packed(&self.lengths, &self.codes);
+        let per = data.len().div_ceil(4);
+        let s1_end = per.min(data.len());
+        let s2_end = (2 * per).min(data.len());
+        let s3_end = (3 * per).min(data.len());
+
+        let base = out.len();
+        out.reserve(data.len() * 2 + 64);
+        out.extend_from_slice(&[0u8; 6]); // placeholder jump table
+
+        let p1 = out.len();
+        Self::encode_stream_with_packed(&packed, &data[..s1_end], out);
+        let c1_len = out.len() - p1;
+
+        let p2 = out.len();
+        Self::encode_stream_with_packed(&packed, &data[s1_end..s2_end], out);
+        let c2_len = out.len() - p2;
+
+        let p3 = out.len();
+        Self::encode_stream_with_packed(&packed, &data[s2_end..s3_end], out);
+        let c3_len = out.len() - p3;
+
+        Self::encode_stream_with_packed(&packed, &data[s3_end..], out);
+
+        if c1_len > u16::MAX as usize
+            || c2_len > u16::MAX as usize
+            || c3_len > u16::MAX as usize
+        {
+            out.truncate(base);
+            return Err(ZstdError::HuffmanError("Huffman sub-stream exceeds 64 KiB"));
+        }
+
+        out[base..base + 2].copy_from_slice(&(c1_len as u16).to_le_bytes());
+        out[base + 2..base + 4].copy_from_slice(&(c2_len as u16).to_le_bytes());
+        out[base + 4..base + 6].copy_from_slice(&(c3_len as u16).to_le_bytes());
+        Ok(())
+    }
+
     /// Encode `data` as a single RFC 8878 backward Huffman bitstream, appending directly to `out`.
     ///
     /// Uses 4-symbol unrolled branchless `u64` flushing with zero intermediate allocations.
@@ -626,95 +755,96 @@ fn canonical_codes_zstd(lengths: &[u8; MAX_SYMBOLS], max_bits: u8) -> Result<[u1
 }
 
 /// Build an exact complete length-limited Huffman code-length array (<= `max_len` bits).
+///
+/// Uses zero-allocation stack-resident two-queue Huffman tree construction.
 fn build_lengths(freqs: &[u32], max_len: u8) -> Result<[u8; MAX_SYMBOLS]> {
-    let n = freqs.len().min(MAX_SYMBOLS);
+    let n_in = freqs.len().min(MAX_SYMBOLS);
     let mut lengths = [0u8; MAX_SYMBOLS];
 
-    let nodes: Vec<(u64, usize)> = freqs[..n]
-        .iter()
-        .enumerate()
-        .filter(|&(_, &f)| f > 0)
-        .map(|(i, &f)| (f as u64, i))
-        .collect();
+    let mut leaves = [(0u32, 0u8); MAX_SYMBOLS];
+    let mut num_sym = 0usize;
+    for (i, &f) in freqs[..n_in].iter().enumerate() {
+        if f > 0 {
+            leaves[num_sym] = (f, i as u8);
+            num_sym += 1;
+        }
+    }
 
-    if nodes.is_empty() {
+    if num_sym == 0 {
         return Err(ZstdError::HuffmanError("no symbols with nonzero frequency"));
     }
-    if nodes.len() == 1 {
-        lengths[nodes[0].1] = 1;
+    if num_sym == 1 {
+        lengths[leaves[0].1 as usize] = 1;
         return Ok(lengths);
     }
 
-    // Build standard Huffman tree via min-heap
-    let num_sym = nodes.len();
-    let mut tree: Vec<(u64, i32, i32)> = nodes
-        .iter()
-        .enumerate()
-        .map(|(i, &(f, _))| (f, -(i as i32 + 1), -(i as i32 + 1)))
-        .collect();
+    leaves[..num_sym].sort_unstable();
 
-    use std::cmp::Reverse;
-    use std::collections::BinaryHeap;
-    let mut heap: BinaryHeap<Reverse<(u64, usize)>> = nodes
-        .iter()
-        .enumerate()
-        .map(|(i, &(f, _))| Reverse((f, i)))
-        .collect();
+    // Two-queue linear-time Huffman construction (leaves[0..num_sym] and internal[0..num_sym-1]).
+    // Node indices: 0..num_sym are leaves, num_sym..2*num_sym-1 are internal nodes.
+    let mut internal = [0u64; MAX_SYMBOLS];
+    let mut parent = [0u16; MAX_SYMBOLS * 2];
+    let mut leaf_head = 0usize;
+    let mut int_head = 0usize;
+    let mut int_tail = 0usize;
 
-    let mut next_node = tree.len();
-    tree.resize(2 * num_sym, (0, 0, 0));
-
-    let sym_indices: Vec<usize> = nodes.iter().map(|&(_, s)| s).collect();
-
-    while heap.len() > 1 {
-        let Reverse((f1, i1)) = heap.pop().unwrap();
-        let Reverse((f2, i2)) = heap.pop().unwrap();
-        let combined = f1 + f2;
-        let parent = next_node;
-        tree[parent] = (combined, i1 as i32, i2 as i32);
-        next_node += 1;
-        heap.push(Reverse((combined, parent)));
+    let total_nodes = 2 * num_sym - 1;
+    for cur_node in num_sym..total_nodes {
+        let mut pick = || -> (u64, usize) {
+            let take_leaf = leaf_head < num_sym
+                && (int_head >= int_tail || (leaves[leaf_head].0 as u64) <= internal[int_head]);
+            if take_leaf {
+                let idx = leaf_head;
+                leaf_head += 1;
+                (leaves[idx].0 as u64, idx)
+            } else {
+                let idx = int_head;
+                int_head += 1;
+                (internal[idx], num_sym + idx)
+            }
+        };
+        let (f1, c1) = pick();
+        let (f2, c2) = pick();
+        parent[c1] = cur_node as u16;
+        parent[c2] = cur_node as u16;
+        internal[int_tail] = f1 + f2;
+        int_tail += 1;
     }
 
-    let root = next_node - 1;
-    let mut stack = vec![(root, 0u8)];
+    // Compute depths top-down in one reverse pass (root is total_nodes - 1 with depth 0).
+    let mut depth = [0u8; MAX_SYMBOLS * 2];
+    for node in (0..total_nodes - 1).rev() {
+        depth[node] = depth[parent[node] as usize] + 1;
+    }
+
     let mut any_clamped = false;
-    while let Some((node, d)) = stack.pop() {
-        if node < num_sym {
-            let sym = sym_indices[node];
-            if d > max_len {
-                lengths[sym] = max_len;
-                any_clamped = true;
-            } else {
-                lengths[sym] = d;
-            }
+    for i in 0..num_sym {
+        let sym = leaves[i].1 as usize;
+        let d = depth[i];
+        if d > max_len {
+            lengths[sym] = max_len;
+            any_clamped = true;
         } else {
-            let (_, left, right) = tree[node];
-            stack.push((left as usize, d + 1));
-            stack.push((right as usize, d + 1));
+            lengths[sym] = d;
         }
     }
 
     if any_clamped {
         // Restore exact Kraft completeness: sum(2^(max_len - len)) == 2^max_len.
-        // Sort active symbols by frequency ascending (tie-break by length descending) so we
-        // lengthen least-frequent symbols first and shorten most-frequent symbols if needed.
-        let mut active: Vec<(u32, usize)> = nodes.iter().map(|&(f, s)| (f as u32, s)).collect();
-        active.sort_unstable_by_key(|&(f, s)| (f, s));
-
+        // `leaves[..num_sym]` is already sorted ascending by `(freq, sym)`.
         let target: u64 = 1u64 << max_len;
-        let mut kraft: u64 = active
-            .iter()
-            .map(|&(_, s)| 1u64 << (max_len - lengths[s]))
-            .sum();
+        let mut kraft: u64 = 0;
+        for &(_, s) in &leaves[..num_sym] {
+            kraft += 1u64 << (max_len - lengths[s as usize]);
+        }
 
-        // While oversubscribed (kraft > target), lengthen the lowest-frequency symbol with len < max_len.
         while kraft > target {
             let mut changed = false;
-            for &(_, s) in &active {
-                if lengths[s] < max_len {
-                    let delta = 1u64 << (max_len - lengths[s] - 1);
-                    lengths[s] += 1;
+            for &(_, s) in &leaves[..num_sym] {
+                let si = s as usize;
+                if lengths[si] < max_len {
+                    let delta = 1u64 << (max_len - lengths[si] - 1);
+                    lengths[si] += 1;
                     kraft -= delta;
                     changed = true;
                     if kraft <= target {
@@ -727,14 +857,14 @@ fn build_lengths(freqs: &[u32], max_len: u8) -> Result<[u8; MAX_SYMBOLS]> {
             }
         }
 
-        // While undersubscribed (kraft < target), shorten the highest-frequency symbol that fits.
         while kraft < target {
             let mut changed = false;
-            for &(_, s) in active.iter().rev() {
-                if lengths[s] > 1 {
-                    let delta = 1u64 << (max_len - lengths[s]);
+            for &(_, s) in leaves[..num_sym].iter().rev() {
+                let si = s as usize;
+                if lengths[si] > 1 {
+                    let delta = 1u64 << (max_len - lengths[si]);
                     if kraft + delta <= target {
-                        lengths[s] -= 1;
+                        lengths[si] -= 1;
                         kraft += delta;
                         changed = true;
                         if kraft == target {

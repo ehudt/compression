@@ -884,10 +884,32 @@ fn encode_literals_into(
         return Ok(None);
     }
 
-    // Count symbol frequencies
+    // Count symbol frequencies (4-way unrolled for larger buffers to avoid store-forwarding stalls)
     let mut freqs = [0u32; MAX_SYMBOLS];
-    for &b in data {
-        freqs[b as usize] += 1;
+    if data.len() >= 256 {
+        let mut c0 = [0u32; MAX_SYMBOLS];
+        let mut c1 = [0u32; MAX_SYMBOLS];
+        let mut c2 = [0u32; MAX_SYMBOLS];
+        let mut c3 = [0u32; MAX_SYMBOLS];
+        let mut chunks = data.chunks_exact(4);
+        for chunk in &mut chunks {
+            unsafe {
+                *c0.get_unchecked_mut(*chunk.get_unchecked(0) as usize) += 1;
+                *c1.get_unchecked_mut(*chunk.get_unchecked(1) as usize) += 1;
+                *c2.get_unchecked_mut(*chunk.get_unchecked(2) as usize) += 1;
+                *c3.get_unchecked_mut(*chunk.get_unchecked(3) as usize) += 1;
+            }
+        }
+        for &b in chunks.remainder() {
+            c0[b as usize] += 1;
+        }
+        for s in 0..MAX_SYMBOLS {
+            freqs[s] = c0[s] + c1[s] + c2[s] + c3[s];
+        }
+    } else {
+        for &b in data {
+            freqs[b as usize] += 1;
+        }
     }
 
     // Single-symbol input → use RLE (type=1)
@@ -932,9 +954,10 @@ fn encode_literals_into(
         let prev = prev_huff.unwrap();
         huff_streams.clear();
         let res = if use_four_streams {
-            prev.encode_four_streams_into(data, huff_streams)
+            prev.encode_four_streams_unchecked_into(data, huff_streams)
         } else {
-            prev.encode_stream_into(data, huff_streams)
+            prev.encode_stream_unchecked_into(data, huff_streams);
+            Ok(())
         };
         if res.is_ok()
             && huff_streams.len() + 2 < data.len()
@@ -948,9 +971,10 @@ fn encode_literals_into(
         if est + 2 < data.len() {
             huff_streams.clear();
             let res = if use_four_streams {
-                table.encode_four_streams_into(data, huff_streams)
+                table.encode_four_streams_unchecked_into(data, huff_streams)
             } else {
-                table.encode_stream_into(data, huff_streams)
+                table.encode_stream_unchecked_into(data, huff_streams);
+                Ok(())
             };
             if res.is_ok() {
                 let comp_size = huff_header.len() + huff_streams.len();
