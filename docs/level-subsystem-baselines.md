@@ -29,7 +29,7 @@ cargo run --release --example silesia_bench -- \
 
 Reference `zstd 1.5.7` baseline captured on the same machine and corpus.
 
-## Baseline snapshot (Phase 2.5 + Decoder + Row/Lazy campaigns complete)
+## Baseline snapshot (Phase 2.5 + Decoder + Row/Lazy + BT/Optimal campaigns complete)
 
 | Level | Ours ratio | Ref ratio (`zstd 1.5.7`) | % of Ref | Ours comp | Ref comp | Ours decomp | Ref decomp |
 | ----- | ----------:| ------------------------:| --------:| ---------:| --------:| -----------:| ----------:|
@@ -38,8 +38,8 @@ Reference `zstd 1.5.7` baseline captured on the same machine and corpus.
 | `3`   | `3.145` | `3.201` | `98.3%` | `317.0 MB/s` | `400.4 MB/s` | `1089.7 MB/s` | `859.2 MB/s` |
 | `5`   | `3.366` | `3.372` | `99.8%` | `161.3 MB/s` | `205.1 MB/s` | `1125.5 MB/s` | `797.8 MB/s` |
 | `9`   | `3.559` | `3.581` | `99.4%` | `61.9 MB/s`  | `87.7 MB/s`  | `1263.2 MB/s` | `878.2 MB/s` |
-| `13`  | `3.626` | `3.667` | `98.9%` | `10.4 MB/s`  | `14.9 MB/s`  | `1299.4 MB/s` | `899.8 MB/s` |
-| `16`  | `3.762` | `3.833` | `98.1%` | `6.4 MB/s`   | `7.1 MB/s`   | `1124.9 MB/s` | `896.3 MB/s` |
+| `13`  | `3.640` | `3.667` | `99.3%` | `12.9 MB/s`  | `14.9 MB/s`  | `1239.7 MB/s` | `899.8 MB/s` |
+| `16`  | `3.816` | `3.833` | `99.6%` | `6.4 MB/s`   | `7.1 MB/s`   | `1175.3 MB/s` | `896.3 MB/s` |
 
 ## Current interpretation by subsystem
 
@@ -64,20 +64,24 @@ Reference `zstd 1.5.7` baseline captured on the same machine and corpus.
   row hashing (e.g., `hash_log` vs `chain_log` sizing at L9-L12).
 
 ### BtLazy2 (`levels 13-15`)
-- **State:** Ratio is `98.9%` of reference (`3.626` vs `3.667` at L13; `3.648` at L15),
-  compression speed is `10.4 MB/s` vs `14.9 MB/s` at L13, and decompression is `1299.4 MB/s`
-  (`144%` of C `zstd`).
-- **Policy:** **Balanced / Speed-first** — highest leverage is a true deferred DUBT
-  update queue (`ZSTD_updateDUBT` inserting only into hash buckets until probed) so
-  skipped match positions cost ~1 write instead of full tree traversal.
+- **State:** Ratio reached `99.3%` of reference (`3.640` vs `3.667` at L13, up from `3.626`;
+  `3.651` at L15), compression speed jumped to `12.9-13.3 MB/s` vs `14.9 MB/s` at L13
+  (`87-89%` of C `zstd`, `+42-46%` vs campaign baseline `9.1 MB/s`) and `10.7 MB/s` at L15
+  (`+33.8%` vs `8.0 MB/s`), and decompression is `1240-1288 MB/s` (`138-143%` of C `zstd`).
+- **Policy:** **Balanced / Speed-first** — true deferred DUBT (`dubt_update` + lazy
+  `dubt_sort_bucket`) eliminated the 59% `bt_skip` hotspot. Remaining leverage: checking
+  `rep1`/`rep2` in `parse_ranges_bt_lazy2` and deeper cache-friendly DUBT sorting without
+  truncating bucket depth below 16.
 
 ### Optimal BT (`levels 16-19`)
-- **State:** Ratio is `98.1%` of reference (`3.762` vs `3.833` at L16; `3.837` at L18)
-  at `6.4` vs `7.1 MB/s` (`90%` of C `zstd` speed!), with decompression at `1124.9 MB/s`
-  (`126%` of C `zstd`).
-- **Policy:** **Balanced** — highest leverage is faster DP inner loops (pruning
-  dominated lengths, faster `ml_price` LUT), dual-pass or larger DP chunk window
-  (e.g. `1024-4096` like `ZSTD_OPT_NUM`), and true `ZSTD_updateDUBT` deferred BT inserts.
+- **State:** Ratio jumped to `99.6%` of reference (`3.816` vs `3.833` at L16, up `+1.44%`
+  from `3.762`; `3.889` at L18, up `+1.43%` from `3.834`) at `6.4` vs `7.1 MB/s` (`90%` of
+  C `zstd` speed!), with decompression at `1175.3 MB/s` (`131%` of C `zstd`).
+- **Policy:** **Balanced** — online natural-cut-point `ZSTD_OPT_NUM=4096` DP, apples-to-apples
+  `ll_price` potential, precomputed `ll/ml/of` price LUTs, and repcode-first BT pruning closed
+  76% of the L16 ratio gap while speeding up L16 (`5.9 -> 6.4 MB/s`). Remaining leverage: true
+  3-byte hashing (`PRIME3BYTES`) for `min_match == 3` (`L18-19`), first-block / mid-block
+  dynamic `OptPrices` adaptation, and faster SLC-bound `bt_get_all_matches` traversal.
 
 ### Cross-cutting: Decompression (all levels)
 - **State:** `1090-1299 MB/s` vs reference `798-959 MB/s` (`124-144%` of C `zstd` across all levels!).
