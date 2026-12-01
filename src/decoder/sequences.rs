@@ -277,11 +277,15 @@ pub fn decode_and_execute_sequences(
     let of_tbl = prev_tables.of.as_ref().unwrap().as_ref();
     let ml_tbl = prev_tables.ml.as_ref().unwrap().as_ref();
 
-    // Reserve at least one full zstd block (128 KiB) + 32 bytes wildcopy slop if needed.
+    // Reserve at least literals.len() + 32B wildcopy slop if needed. When the frame header
+    // already reserved `content_size + 32`, this is a no-op even on the final block (avoiding
+    // a 2x reallocation + full-frame memcpy). Streaming frames without content_size grow in
+    // >= 128 KiB chunks via this check and `grow_output_cold`.
     const MAX_BLOCK_BYTES: usize = 128 * 1024;
     const WILDCOPY_SLOP: usize = 32;
-    if output.capacity() - output.len() < MAX_BLOCK_BYTES + WILDCOPY_SLOP {
-        output.reserve(MAX_BLOCK_BYTES + WILDCOPY_SLOP);
+    let min_reserve = literals.len().saturating_add(WILDCOPY_SLOP);
+    if output.capacity() - output.len() < min_reserve {
+        output.reserve(min_reserve.max(MAX_BLOCK_BYTES + WILDCOPY_SLOP));
     }
 
     let mut reader = BitReader::new(bitstream);
@@ -491,7 +495,7 @@ fn grow_output_cold(output: &mut Vec<u8>, out_len: usize, needed: usize) -> (usi
     unsafe {
         output.set_len(out_len);
     }
-    output.reserve(needed);
+    output.reserve(needed.max(128 * 1024 + 32));
     (output.capacity(), output.as_mut_ptr())
 }
 

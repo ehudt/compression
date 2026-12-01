@@ -389,8 +389,19 @@ fn decompress_into_with_state(
         _ => None,
     };
 
-    // Decode blocks
-    output.reserve(content_size.unwrap_or(4096) as usize);
+    // Decode blocks. Reserve `content_size + 32` (32B wildcopy slop) so even the final block
+    // never triggers a 2x Vec reallocation + full-frame memcpy.
+    const WILDCOPY_SLOP: usize = 32;
+    let initial_cap = match content_size {
+        Some(sz)
+            if sz <= (1u64 << 30)
+                || sz <= (input.len() as u64).saturating_mul(256) =>
+        {
+            (sz as usize).saturating_add(WILDCOPY_SLOP)
+        }
+        _ => 4096,
+    };
+    output.reserve(initial_cap);
     let mut repeat_offsets = [1usize, 4, 8];
     loop {
         if pos + 3 > input.len() {
