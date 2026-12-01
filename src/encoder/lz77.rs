@@ -367,11 +367,16 @@ pub struct MatchFinder {
     chain_mask: usize,
     /// `1 << cfg.window_log` — maximum match offset allowed.
     window_size: usize,
+    /// Deferred DUBT watermark: next absolute position not yet linked into `hash_table`.
+    next_to_update: usize,
     /// Dynamic per-block entropy prices for Optimal BT parsing.
     opt_prices: OptPrices,
     /// Reused Optimal BT DP scratch buffers.
     opt_scratch: OptScratch,
 }
+
+const BT_EMPTY: u32 = u32::MAX;
+const DUBT_UNSORTED_MARK: u32 = u32::MAX - 1;
 
 const HASH_PRIME: u64 = 0x9E3779B1_9E3779B1;
 const PRIME5BYTES: u64 = 889_523_592_379;
@@ -399,6 +404,7 @@ impl MatchFinder {
             row_width_log: 4,
             chain_mask: 0,
             window_size: 0,
+            next_to_update: 0,
             opt_prices: OptPrices::default(),
             opt_scratch: OptScratch::default(),
         };
@@ -449,6 +455,7 @@ impl MatchFinder {
 
         self.cfg = effective.clone();
         self.window_size = 1usize << cfg.window_log;
+        self.next_to_update = 0;
         if matches!(
             effective.strategy,
             Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
@@ -632,6 +639,224 @@ impl MatchFinder {
         }
     }
 
+    /// Deferred DUBT update (`ZSTD_updateDUBT`): link every skipped position in
+    /// `[self.next_to_update .. target_pos)` into `hash_table` as an unsorted node in O(1)/byte.
+    ///
+    /// No byte comparisons or tree traversals happen here; buckets are lazily sorted only
+    /// when later probed by `bt_find_insert_bounded` or `bt_get_all_matches`.
+    #[inline]
+    fn dubt_update(&mut self, full_data: &[u8], target_pos: usize) {
+        let mut idx = self.next_to_update;
+        if idx >= target_pos {
+            return;
+        }
+        let limit = target_pos.min(full_data.len().saturating_sub(4));
+        if idx < limit {
+            let fast_limit = limit.min(full_data.len().saturating_sub(8));
+            let shift = 64 - self.cfg.hash_log;
+            let mask = self.chain_mask;
+            let ht = self.hash_table.as_mut_ptr();
+            let ch = self.chain.as_mut_ptr();
+            let data_ptr = full_data.as_ptr();
+
+            match self.cfg.min_match {
+                5 => {
+                    while idx < fast_limit {
+                        let word = unsafe {
+                            u64::from_le(data_ptr.add(idx).cast::<u64>().read_unaligned())
+                        };
+                        let h = ((word << 24).wrapping_mul(PRIME5BYTES) >> shift) as usize;
+                        let slot = (idx & mask) << 1;
+                        unsafe {
+                            let prev = *ht.add(h);
+                            *ht.add(h) = idx as u32;
+                            *ch.add(slot) = prev;
+                            *ch.add(slot + 1) = DUBT_UNSORTED_MARK;
+                        }
+                        idx += 1;
+                    }
+                }
+                0..=4 => {
+                    while idx < fast_limit {
+                        let bytes = unsafe {
+                            u32::from_le(data_ptr.add(idx).cast::<u32>().read_unaligned())
+                        };
+                        let h = ((bytes as u64).wrapping_mul(HASH_PRIME) >> shift) as usize;
+                        let slot = (idx & mask) << 1;
+                        unsafe {
+                            let prev = *ht.add(h);
+                            *ht.add(h) = idx as u32;
+                            *ch.add(slot) = prev;
+                            *ch.add(slot + 1) = DUBT_UNSORTED_MARK;
+                        }
+                        idx += 1;
+                    }
+                }
+                _ => {
+                    while idx < fast_limit {
+                        let word = unsafe {
+                            u64::from_le(data_ptr.add(idx).cast::<u64>().read_unaligned())
+                        };
+                        let h = self.hash_mml_word(word);
+                        let slot = (idx & mask) << 1;
+                        unsafe {
+                            let prev = *ht.add(h);
+                            *ht.add(h) = idx as u32;
+                            *ch.add(slot) = prev;
+                            *ch.add(slot + 1) = DUBT_UNSORTED_MARK;
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+
+            while idx < limit {
+                let h = self.hash_mml(full_data, idx);
+                let slot = (idx & mask) << 1;
+                unsafe {
+                    let prev = *ht.add(h);
+                    *ht.add(h) = idx as u32;
+                    *ch.add(slot) = prev;
+                    *ch.add(slot + 1) = DUBT_UNSORTED_MARK;
+                }
+                idx += 1;
+            }
+        }
+        self.next_to_update = target_pos;
+    }
+
+    /// Insert a single unsorted position `u` into an already-sorted BT rooted at `tree_root`.
+    #[inline]
+    fn dubt_insert_sorted(
+        &mut self,
+        full_data: &[u8],
+        u: usize,
+        tree_root: u32,
+        min_valid_pos: usize,
+        max_searches: usize,
+    ) {
+        let mask = self.chain_mask;
+        let cmp_limit = (full_data.len() - u).min(self.cfg.target_length.max(128));
+        let ch = self.chain.as_mut_ptr();
+        let data_ptr = full_data.as_ptr();
+
+        let u_slot = (u & mask) << 1;
+        let mut smaller_write = u_slot;
+        let mut larger_write = u_slot + 1;
+        let mut match_len_smaller = 0usize;
+        let mut match_len_larger = 0usize;
+        let mut match_idx = tree_root;
+        let mut searches = max_searches;
+
+        while searches > 0 && match_idx != BT_EMPTY {
+            searches -= 1;
+            let cand = match_idx as usize;
+            if cand >= u || cand < min_valid_pos {
+                break;
+            }
+            let cand_slot = (cand & mask) << 1;
+            let start_common = match_len_smaller.min(match_len_larger);
+            let common = match_length_from(full_data, cand, u, start_common, cmp_limit);
+            if common >= cmp_limit {
+                if u + common >= full_data.len() {
+                    unsafe {
+                        *ch.add(smaller_write) = *ch.add(cand_slot);
+                        *ch.add(larger_write) = *ch.add(cand_slot + 1);
+                    }
+                } else {
+                    unsafe {
+                        *ch.add(smaller_write) = BT_EMPTY;
+                        *ch.add(larger_write) = BT_EMPTY;
+                    }
+                }
+                return;
+            }
+            let go_left =
+                unsafe { *data_ptr.add(cand + common) >= *data_ptr.add(u + common) };
+            if go_left {
+                unsafe {
+                    *ch.add(larger_write) = match_idx;
+                    larger_write = cand_slot;
+                    match_len_larger = common;
+                    match_idx = *ch.add(cand_slot);
+                }
+            } else {
+                unsafe {
+                    *ch.add(smaller_write) = match_idx;
+                    smaller_write = cand_slot + 1;
+                    match_len_smaller = common;
+                    match_idx = *ch.add(cand_slot + 1);
+                }
+            }
+        }
+
+        unsafe {
+            *ch.add(smaller_write) = BT_EMPTY;
+            *ch.add(larger_write) = BT_EMPTY;
+        }
+    }
+
+    /// Lazily sort the unsorted prefix of a DUBT hash bucket rooted at `root` (called only when
+    /// `root` is marked `DUBT_UNSORTED_MARK`). After returning, `root` is a valid sorted BT root.
+    #[inline(never)]
+    fn dubt_sort_bucket(
+        &mut self,
+        full_data: &[u8],
+        pos: usize,
+        root: u32,
+        min_valid_pos: usize,
+    ) {
+        let mask = self.chain_mask;
+        let cap = self.cfg.search_depth().min(128);
+        let mut unsorted = [0u32; 128];
+        let mut count = 0usize;
+        let mut cur = root;
+        let mut prev_pos = pos;
+        let mut sorted_root = BT_EMPTY;
+        let ch = self.chain.as_ptr();
+
+        while cur != BT_EMPTY {
+            let c = cur as usize;
+            if c >= prev_pos || c < min_valid_pos {
+                sorted_root = BT_EMPTY;
+                break;
+            }
+            let c_slot = (c & mask) << 1;
+            let right = unsafe { *ch.add(c_slot + 1) };
+            if right != DUBT_UNSORTED_MARK {
+                sorted_root = cur;
+                break;
+            }
+            if count < cap {
+                unsorted[count] = cur;
+                count += 1;
+                prev_pos = c;
+                cur = unsafe { *ch.add(c_slot) };
+            } else {
+                sorted_root = BT_EMPTY;
+                break;
+            }
+        }
+
+        let insert_depth = self.cfg.search_depth();
+        let mut tree_root = sorted_root;
+        for j in (0..count).rev() {
+            let u_u32 = unsorted[j];
+            let u = u_u32 as usize;
+            if tree_root == BT_EMPTY {
+                let u_slot = (u & mask) << 1;
+                unsafe {
+                    let ch_mut = self.chain.as_mut_ptr();
+                    *ch_mut.add(u_slot) = BT_EMPTY;
+                    *ch_mut.add(u_slot + 1) = BT_EMPTY;
+                }
+            } else {
+                self.dubt_insert_sorted(full_data, u, tree_root, min_valid_pos, insert_depth);
+            }
+            tree_root = u_u32;
+        }
+    }
+
     /// Binary-tree match finder: insert `pos` into the DUBT and return the longest match.
     ///
     /// Uses tracked left/right common-prefix bounds (`match_len_smaller`, `match_len_larger`)
@@ -651,36 +876,61 @@ impl MatchFinder {
             return None;
         }
 
+        if self.next_to_update < pos {
+            self.dubt_update(full_data, pos);
+        }
+        if self.next_to_update <= pos {
+            self.next_to_update = pos + 1;
+        }
+
         let h = self.hash_mml(full_data, pos);
-        let root = self.hash_table[h];
-        self.hash_table[h] = pos as u32;
+        let root = unsafe { *self.hash_table.get_unchecked(h) };
+        unsafe { *self.hash_table.get_unchecked_mut(h) = pos as u32 };
 
         let max_offset = self.window_size.min(self.chain_mask);
+        let min_valid_pos = pos.saturating_sub(max_offset);
+        let mask = self.chain_mask;
+        let pos_slot = (pos & mask) << 1;
+
+        if root == BT_EMPTY || (root as usize) >= pos || (root as usize) < min_valid_pos {
+            unsafe {
+                let ch = self.chain.as_mut_ptr();
+                *ch.add(pos_slot) = BT_EMPTY;
+                *ch.add(pos_slot + 1) = BT_EMPTY;
+            }
+            return None;
+        }
+
+        let root_slot = ((root as usize) & mask) << 1;
+        if unsafe { *self.chain.get_unchecked(root_slot + 1) } == DUBT_UNSORTED_MARK {
+            self.dubt_sort_bucket(full_data, pos, root, min_valid_pos);
+        }
+
         let max_len = (block_end - pos).min(self.cfg.max_match);
         let nice_len = self.cfg.target_length.max(64).min(max_len);
         let cmp_limit = full_data.len() - pos;
-        let mask = self.chain_mask;
         let mut searches = self.cfg.search_depth();
+        let ch = self.chain.as_mut_ptr();
+        let data_ptr = full_data.as_ptr();
 
-        let pos_slot = pos & mask;
-        let mut smaller_write = 2 * pos_slot;
-        let mut larger_write = 2 * pos_slot + 1;
+        let mut smaller_write = pos_slot;
+        let mut larger_write = pos_slot + 1;
         let mut match_len_smaller = 0usize;
         let mut match_len_larger = 0usize;
 
         let mut best_len = 0usize;
         let mut best_off = 0usize;
-        let mut match_idx = if root == u32::MAX { usize::MAX } else { root as usize };
+        let mut match_idx = root;
 
-        while searches > 0 && match_idx != usize::MAX {
+        while searches > 0 && match_idx != BT_EMPTY {
             searches -= 1;
 
-            let cand = match_idx;
-            if cand >= pos || pos - cand > max_offset {
+            let cand = match_idx as usize;
+            if cand >= pos || cand < min_valid_pos {
                 break;
             }
 
-            let cand_slot = cand & mask;
+            let cand_slot = (cand & mask) << 1;
             let start_common = match_len_smaller.min(match_len_larger).min(cmp_limit);
             let common = match_length_from(full_data, cand, pos, start_common, cmp_limit);
             let block_common = common.min(max_len);
@@ -696,8 +946,10 @@ impl MatchFinder {
                     best_len = block_common;
                     best_off = off;
                     if best_len >= nice_len {
-                        self.chain[smaller_write] = u32::MAX;
-                        self.chain[larger_write] = u32::MAX;
+                        unsafe {
+                            *ch.add(smaller_write) = BT_EMPTY;
+                            *ch.add(larger_write) = BT_EMPTY;
+                        }
                         return if best_len >= self.cfg.min_match {
                             Some(Match {
                                 offset: best_off,
@@ -710,26 +962,30 @@ impl MatchFinder {
                 }
             }
 
-            let go_left = pos + common >= full_data.len()
-                || full_data[cand + common] >= full_data[pos + common];
+            let go_left = common >= cmp_limit
+                || unsafe { *data_ptr.add(cand + common) >= *data_ptr.add(pos + common) };
 
             if go_left {
-                self.chain[larger_write] = cand as u32;
-                larger_write = 2 * cand_slot;
-                match_len_larger = common;
-                let next = self.chain[2 * cand_slot];
-                match_idx = if next == u32::MAX { usize::MAX } else { next as usize };
+                unsafe {
+                    *ch.add(larger_write) = match_idx;
+                    larger_write = cand_slot;
+                    match_len_larger = common;
+                    match_idx = *ch.add(cand_slot);
+                }
             } else {
-                self.chain[smaller_write] = cand as u32;
-                smaller_write = 2 * cand_slot + 1;
-                match_len_smaller = common;
-                let next = self.chain[2 * cand_slot + 1];
-                match_idx = if next == u32::MAX { usize::MAX } else { next as usize };
+                unsafe {
+                    *ch.add(smaller_write) = match_idx;
+                    smaller_write = cand_slot + 1;
+                    match_len_smaller = common;
+                    match_idx = *ch.add(cand_slot + 1);
+                }
             }
         }
 
-        self.chain[smaller_write] = u32::MAX;
-        self.chain[larger_write] = u32::MAX;
+        unsafe {
+            *ch.add(smaller_write) = BT_EMPTY;
+            *ch.add(larger_write) = BT_EMPTY;
+        }
 
         if best_len >= self.cfg.min_match {
             Some(Match {
@@ -738,109 +994,6 @@ impl MatchFinder {
             })
         } else {
             None
-        }
-    }
-
-    /// Lightweight binary-tree insertion without match tracking (keeps BT dense across skipped runs).
-    #[inline]
-    fn bt_insert_only(&mut self, full_data: &[u8], pos: usize, max_searches: usize) {
-        if pos + 4 > full_data.len() {
-            return;
-        }
-        let h = self.hash_mml(full_data, pos);
-        let root = self.hash_table[h];
-        self.hash_table[h] = pos as u32;
-
-        let max_offset = self.window_size.min(self.chain_mask);
-        let cmp_limit = (full_data.len() - pos).min(128);
-        let mask = self.chain_mask;
-        let mut searches = max_searches;
-
-        let pos_slot = pos & mask;
-        let mut smaller_write = 2 * pos_slot;
-        let mut larger_write = 2 * pos_slot + 1;
-        let mut match_len_smaller = 0usize;
-        let mut match_len_larger = 0usize;
-        let mut match_idx = if root == u32::MAX { usize::MAX } else { root as usize };
-
-        while searches > 0 && match_idx != usize::MAX {
-            searches -= 1;
-            let cand = match_idx;
-            if cand >= pos || pos - cand > max_offset {
-                break;
-            }
-            let cand_slot = cand & mask;
-            let start_common = match_len_smaller.min(match_len_larger).min(cmp_limit);
-            let common = match_length_from(full_data, cand, pos, start_common, cmp_limit);
-            if common >= cmp_limit {
-                break;
-            }
-            let go_left = full_data[cand + common] >= full_data[pos + common];
-            if go_left {
-                self.chain[larger_write] = cand as u32;
-                larger_write = 2 * cand_slot;
-                match_len_larger = common;
-                let next = self.chain[2 * cand_slot];
-                match_idx = if next == u32::MAX { usize::MAX } else { next as usize };
-            } else {
-                self.chain[smaller_write] = cand as u32;
-                smaller_write = 2 * cand_slot + 1;
-                match_len_smaller = common;
-                let next = self.chain[2 * cand_slot + 1];
-                match_idx = if next == u32::MAX { usize::MAX } else { next as usize };
-            }
-        }
-
-        self.chain[smaller_write] = u32::MAX;
-        self.chain[larger_write] = u32::MAX;
-    }
-
-    /// Populate skipped interior match positions into the binary tree with bounded search depth.
-    fn bt_skip(
-        &mut self,
-        full_data: &[u8],
-        pos: usize,
-        length: usize,
-        dense: usize,
-        max_searches: usize,
-    ) {
-        let Some(valid_len) = full_data.len().checked_sub(pos + 4).map(|tail| tail + 1) else {
-            return;
-        };
-        let limit = length.min(valid_len);
-        let sparse_step = if dense <= 2 {
-            match length {
-                0..=32 => 2,
-                33..=128 => 4,
-                _ => 8,
-            }
-        } else if dense <= 3 {
-            match length {
-                0..=48 => 2,
-                49..=160 => 4,
-                _ => 8,
-            }
-        } else {
-            match length {
-                0..=24 => 1,
-                25..=96 => 2,
-                97..=256 => 4,
-                _ => 8,
-            }
-        };
-        let prefix_end = dense.min(limit);
-        for i in 0..prefix_end {
-            self.bt_insert_only(full_data, pos + i, max_searches);
-        }
-        let middle_end = length.saturating_sub(dense).min(limit);
-        if prefix_end < middle_end {
-            let middle_start = prefix_end.next_multiple_of(sparse_step);
-            for i in (middle_start..middle_end).step_by(sparse_step) {
-                self.bt_insert_only(full_data, pos + i, max_searches);
-            }
-        }
-        for i in middle_end.max(prefix_end)..limit {
-            self.bt_insert_only(full_data, pos + i, max_searches);
         }
     }
 
@@ -860,11 +1013,36 @@ impl MatchFinder {
             return 0;
         }
 
+        if self.next_to_update < pos {
+            self.dubt_update(full_data, pos);
+        }
+        if self.next_to_update <= pos {
+            self.next_to_update = pos + 1;
+        }
+
         let h = self.hash_mml(full_data, pos);
-        let root = self.hash_table[h];
-        self.hash_table[h] = pos as u32;
+        let root = unsafe { *self.hash_table.get_unchecked(h) };
+        unsafe { *self.hash_table.get_unchecked_mut(h) = pos as u32 };
 
         let max_offset = self.window_size.min(self.chain_mask);
+        let min_valid_pos = pos.saturating_sub(max_offset);
+        let mask = self.chain_mask;
+        let pos_slot = (pos & mask) << 1;
+
+        if root == BT_EMPTY || (root as usize) >= pos || (root as usize) < min_valid_pos {
+            unsafe {
+                let ch = self.chain.as_mut_ptr();
+                *ch.add(pos_slot) = BT_EMPTY;
+                *ch.add(pos_slot + 1) = BT_EMPTY;
+            }
+            return 0;
+        }
+
+        let root_slot = ((root as usize) & mask) << 1;
+        if unsafe { *self.chain.get_unchecked(root_slot + 1) } == DUBT_UNSORTED_MARK {
+            self.dubt_sort_bucket(full_data, pos, root, min_valid_pos);
+        }
+
         let max_len = (block_end - pos).min(self.cfg.max_match);
         let sufficient_len = if self.cfg.target_length > 0 {
             self.cfg.target_length.min(max_len)
@@ -873,27 +1051,27 @@ impl MatchFinder {
         };
         let cmp_limit = full_data.len() - pos;
         let min_match = self.cfg.min_match;
-        let mask = self.chain_mask;
         let mut searches = self.cfg.search_depth();
+        let ch = self.chain.as_mut_ptr();
+        let data_ptr = full_data.as_ptr();
 
-        let pos_slot = pos & mask;
-        let mut smaller_write = 2 * pos_slot;
-        let mut larger_write = 2 * pos_slot + 1;
+        let mut smaller_write = pos_slot;
+        let mut larger_write = pos_slot + 1;
         let mut match_len_smaller = 0usize;
         let mut match_len_larger = 0usize;
 
         let mut best_len = min_match.saturating_sub(1);
-        let mut match_idx = if root == u32::MAX { usize::MAX } else { root as usize };
+        let mut match_idx = root;
 
-        while searches > 0 && match_idx != usize::MAX {
+        while searches > 0 && match_idx != BT_EMPTY {
             searches -= 1;
 
-            let cand = match_idx;
-            if cand >= pos || pos - cand > max_offset {
+            let cand = match_idx as usize;
+            if cand >= pos || cand < min_valid_pos {
                 break;
             }
 
-            let cand_slot = cand & mask;
+            let cand_slot = (cand & mask) << 1;
             let start_common = match_len_smaller.min(match_len_larger).min(cmp_limit);
             let common = match_length_from(full_data, cand, pos, start_common, cmp_limit);
             let block_common = common.min(max_len);
@@ -905,32 +1083,38 @@ impl MatchFinder {
                     length: block_common,
                 });
                 if best_len >= sufficient_len {
-                    self.chain[smaller_write] = u32::MAX;
-                    self.chain[larger_write] = u32::MAX;
+                    unsafe {
+                        *ch.add(smaller_write) = BT_EMPTY;
+                        *ch.add(larger_write) = BT_EMPTY;
+                    }
                     return best_len;
                 }
             }
 
-            let go_left = pos + common >= full_data.len()
-                || full_data[cand + common] >= full_data[pos + common];
+            let go_left = common >= cmp_limit
+                || unsafe { *data_ptr.add(cand + common) >= *data_ptr.add(pos + common) };
 
             if go_left {
-                self.chain[larger_write] = cand as u32;
-                larger_write = 2 * cand_slot;
-                match_len_larger = common;
-                let next = self.chain[2 * cand_slot];
-                match_idx = if next == u32::MAX { usize::MAX } else { next as usize };
+                unsafe {
+                    *ch.add(larger_write) = match_idx;
+                    larger_write = cand_slot;
+                    match_len_larger = common;
+                    match_idx = *ch.add(cand_slot);
+                }
             } else {
-                self.chain[smaller_write] = cand as u32;
-                smaller_write = 2 * cand_slot + 1;
-                match_len_smaller = common;
-                let next = self.chain[2 * cand_slot + 1];
-                match_idx = if next == u32::MAX { usize::MAX } else { next as usize };
+                unsafe {
+                    *ch.add(smaller_write) = match_idx;
+                    smaller_write = cand_slot + 1;
+                    match_len_smaller = common;
+                    match_idx = *ch.add(cand_slot + 1);
+                }
             }
         }
 
-        self.chain[smaller_write] = u32::MAX;
-        self.chain[larger_write] = u32::MAX;
+        unsafe {
+            *ch.add(smaller_write) = BT_EMPTY;
+            *ch.add(larger_write) = BT_EMPTY;
+        }
 
         if best_len >= min_match { best_len } else { 0 }
     }
@@ -2638,11 +2822,6 @@ fn parse_ranges_bt_lazy2(
     let data = &full_data[..end];
     let early_accept = finder.cfg.target_length.max(64);
     let max_match = finder.cfg.max_match;
-    let (skip_dense, skip_searches) = match finder.cfg.search_log {
-        0..=4 => (4usize, 8usize),
-        5 => (5usize, 10usize),
-        _ => (6usize, 12usize),
-    };
     let mut pos = start;
     let mut lit_start = start;
     let mut rep = initial_rep;
@@ -2661,7 +2840,6 @@ fn parse_ranges_bt_lazy2(
         };
 
         let mut best_pos = pos;
-        let mut last_inserted = pos;
 
         while best.length < early_accept {
             let mut improved = false;
@@ -2671,7 +2849,6 @@ fn parse_ranges_bt_lazy2(
                     break;
                 }
                 let bt_m = finder.bt_find_insert_bounded(full_data, end, cand_pos);
-                last_inserted = cand_pos;
                 let rep_m = probe_rep_offset(data, cand_pos, end, rep[0], max_match);
                 if let Some((cand, cand_is_rep)) = pick_best_candidate(bt_m, rep_m) {
                     if prefer_match_rep(cand, cand_is_rep, best, best_is_rep) {
@@ -2710,18 +2887,7 @@ fn parse_ranges_bt_lazy2(
         sink.matched(best_pos, best.offset, best.length);
         update_repcodes(&mut rep, best.offset, has_lits);
 
-        let skip_start = (last_inserted + 1).max(best_pos + 1);
-        let match_end = best_pos + best.length;
-        if skip_start < match_end {
-            finder.bt_skip(
-                full_data,
-                skip_start,
-                match_end - skip_start,
-                skip_dense,
-                skip_searches,
-            );
-        }
-        pos = match_end;
+        pos = best_pos + best.length;
         lit_start = pos;
     }
 
@@ -3003,9 +3169,6 @@ fn parse_ranges_optimal(
                 advance_rep_with_code(chunk_rep, long_match.offset as u32, pending_lits);
             chunk_rep = next_rep;
 
-            if long_match.length > 1 {
-                finder.bt_skip(full_data, pos + 1, long_match.length - 1, 3, 6);
-            }
             pos += long_match.length;
             lit_start = pos;
             chunk_abs_start = pos;
