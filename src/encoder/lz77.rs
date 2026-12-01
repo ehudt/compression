@@ -127,7 +127,9 @@ impl MatchConfig {
 ///   `chain[2 * (p & chain_mask)]` (left child) and `chain[2 * (p & chain_mask) + 1]`
 ///   (right child). Allocated at **double** the normal size for these strategies.
 /// 16-slot cache-colocated row for the NEON/SWAR row-based hash matcher (L5-9).
-#[repr(C, align(16))]
+/// Aligned to 128 bytes (one Apple Silicon cache line) so zero rows straddle cache lines
+/// and indexing compiles to `row_idx << 7`.
+#[repr(C, align(128))]
 #[derive(Clone, Copy)]
 struct Row16 {
     tags: [u8; 16],
