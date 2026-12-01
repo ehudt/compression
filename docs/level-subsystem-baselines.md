@@ -33,9 +33,9 @@ Reference `zstd 1.5.7` baseline captured on the same machine and corpus.
 
 | Level | Ours ratio | Ref ratio (`zstd 1.5.7`) | % of Ref | Ours comp | Ref comp | Ours decomp | Ref decomp |
 | ----- | ----------:| ------------------------:| --------:| ---------:| --------:| -----------:| ----------:|
-| `1`   | `2.846` | `2.892` | `98.4%` | `328.0 MB/s` | `773.5 MB/s` | `732.4 MB/s` | `958.9 MB/s` |
-| `2`   | `3.002` | `3.054` | `98.3%` | `268.8 MB/s` | `617.2 MB/s` | `718.2 MB/s` | `895.0 MB/s` |
-| `3`   | `3.145` | `3.201` | `98.3%` | `250.7 MB/s` | `400.4 MB/s` | `697.8 MB/s` | `859.2 MB/s` |
+| `1`   | `2.846` | `2.892` | `98.4%` | `478.6 MB/s` | `773.5 MB/s` | `731.1 MB/s` | `958.9 MB/s` |
+| `2`   | `3.002` | `3.054` | `98.3%` | `397.1 MB/s` | `617.2 MB/s` | `707.4 MB/s` | `895.0 MB/s` |
+| `3`   | `3.145` | `3.201` | `98.3%` | `324.1 MB/s` | `400.4 MB/s` | `682.3 MB/s` | `859.2 MB/s` |
 | `5`   | `3.366` | `3.372` | `99.8%` | `116.2 MB/s` | `205.1 MB/s` | `736.4 MB/s` | `797.8 MB/s` |
 | `9`   | `3.559` | `3.581` | `99.4%` | `47.5 MB/s`  | `87.7 MB/s`  | `784.1 MB/s` | `878.2 MB/s` |
 | `13`  | `3.626` | `3.667` | `98.9%` | `8.6 MB/s`   | `14.9 MB/s`  | `784.4 MB/s` | `899.8 MB/s` |
@@ -44,11 +44,12 @@ Reference `zstd 1.5.7` baseline captured on the same machine and corpus.
 ## Current interpretation by subsystem
 
 ### Fast (`levels 1-2`) and DFast (`levels 3-4`)
-- **State:** Ratio is `98.3-98.4%` of reference `zstd`; compression speed is
-  `251-328 MB/s` (`1.6-2.4x` behind C `zstd`); decompression is `698-732 MB/s`.
+- **State:** Ratio is `98.3-98.4%` of reference `zstd`; compression speed is now
+  `324-479 MB/s` (`62-81%` of C `zstd`, up from `251-328 MB/s`); decompression is `682-731 MB/s`.
 - **Policy:** **Speed-first** while holding ratio flat (do not sacrifice >`0.5%` ratio for speed).
-  Highest leverage: `ZSTD_compressBlock_fast` 2-step batch loop / prefetching,
-  single-pass sequence+frequency histogramming, and faster Huffman weight/tree building.
+  Remaining leverage: `rep1` (`offset_2`) zero-literal chaining after matches,
+  reusable output buffer / allocator overhead in single-shot `compress()`, and
+  fast Huffman weight serialization / treeless early-accept heuristics.
 
 ### Greedy (`level 5`) and Lazy / Lazy2 (`levels 6-12`)
 - **State:** Ratio is `99.4-99.8%` of reference (`3.366` vs `3.372` at L5; `3.559` vs

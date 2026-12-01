@@ -21,6 +21,7 @@ listed in `Reopen only if` has landed.
 | Encoder scratch & Fast/DFast speed | `BlockScratch` zero-alloc per-block buffer reuse, 128B length-code LUTs, unchecked Fast/DFast hot loops, small-input `<256 KiB` table clamping | L1 `267 -> 328 MB/s`, L3 `183 -> 251 MB/s` |
 | NEON/SWAR row-based matcher (L5-12) | Cache-colocated `Row16`/`Row32` structs, NEON `vceqq_u8` + SWAR 7-bit tag matching, repcode probing, backward extension, cascading lazy lookahead | L5 `3.299/85 -> 3.366/116 MB/s`, L9 `3.447/23 -> 3.559/47.5 MB/s` |
 | BtLazy2 & Optimal BT dynamic pricing | `BtLazy2` repcodes + cascading lazy + bounded `bt_skip`; `Optimal BT` dynamic per-block `OptPrices` (LL/ML/OF/lit quarter-bits), 3-byte repcodes & match splitting, `sufficient_len` BT early exit, packed `DpNode` + reused `OptScratch` | L13 `3.412 -> 3.626`, L16 `3.734/5.3 -> 3.762/5.8 MB/s`, L18 `3.837` |
+| Fast / DFast speed campaign | 12B packed `EncodedSequence`, fused sequence counts, `ParseSink::sequence` 16B wildcopy fast path, branchless `xor+ctz` `match_length`, const-generic `MIN_MATCH`, 0-sentinel hash table, `word>>8` rep0 reuse, unchecked tree-reduced `u32` Huffman encoder, zero-alloc stack two-queue `build_lengths`, 4-way literal histogram | L1 `321 -> 479 MB/s` (+49%), L2 `261 -> 397 MB/s` (+52%), L3 `237 -> 324 MB/s` (+37%) with identical ratios |
 
 ---
 
@@ -29,12 +30,10 @@ listed in `Reopen only if` has landed.
 | Priority | Target | Idea | Expected axis | Notes |
 |---|---|---|---|---|
 | P0 | Decoder (all levels) | 2-symbol Huffman decode table (`HUF_decompress4X2`, 2 symbols per lookup) + fast non-overlapping match replay | Decompress | Remaining ~10-20% decomp gap to C `zstd` (`700-784` vs `800-959 MB/s`) |
-| P0 | Fast / DFast (`1-4`) | Unroll / batch `parse_ranges_fast` & `dfast` + fuse sequence-count histogramming into `SequenceCollector` + faster Huffman tree/weight building | Compress speed | Ratio is `98.3-98.4%` of ref; main remaining gap is comp speed (`251-328` vs `400-773 MB/s`) |
 | P0 | Greedy / Lazy (`5-12`) | Deferred/lazy row updates (`next_to_update` watermark like `ZSTD_row_update`) + prefetch next row/candidate | Compress speed | Ratio is already `99.4-99.8%` of ref; `skip` currently inserts immediately on every match |
 | P1 | BtLazy2 (`13-15`) | True DUBT deferred tree insertion (`ZSTD_updateDUBT`: only link into `hash_table`, sort into BT lazily on search) | Compress speed & ratio | Would speed up L13 from `8.6` toward `15+ MB/s` while keeping or improving `3.626` ratio |
 | P1 | Optimal BT (`16-19`) | Larger DP chunk (`1024-4096`, `ZSTD_OPT_NUM`), precomputed `ml_price` table (128 entries), and DUBT deferred insertion | Ratio & speed | L16 is `3.762 @ 5.8 MB/s` vs ref `3.833 @ 7.1 MB/s` |
-| P2 | Encoder (all levels) | Faster FSE table mode selection (skip full `FseCTable` build when heuristic shows Repeat/Predefined clearly wins) + fast `build_huffman_table` | Compress speed | Cuts per-block entropy-coding overhead across L1-L5 |
-| P2 | Fast / DFast (`1-4`) | 2-repcode (`rep0`/`rep1`) or `pos+2` rep check in `DFast`, and `hash_table` 32-bit base-relative offsets | Ratio / speed | Small ratio lift on L1-L4 (`98.3% -> ~99%`) if speed stays neutral |
+| P2 | Fast / DFast (`1-4`) | `rep1` (`offset_2`) zero-literal chaining after matches + fast treeless Huffman reuse heuristic in `encode_literals_into` | Ratio & speed | L1-L3 now at `324-479 MB/s` (62-81% of C `zstd`); `rep1` chaining can lift ratio (`98.3% -> ~99%`) and skip hash probes |
 | P3 | Frame / CLI | Long-distance matching (`--long` / LDM) for large repetitive inputs (>8 MiB windows) | Ratio (large files) | Orthogonal feature; not needed for Silesia 12-file baseline |
 
 ---
@@ -54,3 +53,7 @@ listed in `Reopen only if` has landed.
 | Deferring `Vec::set_len` inside overlapping match replay | Decoder | 1 | Regressed 1-3% vs chunked pointer copy (superseded by wildcopy buffer) | Superseded — already implemented |
 | Replacing DFast with Greedy wholesale at L3-4 | DFast | 1 | Cut L3/L4 speed in half | Never |
 | Synthetic `weighted`-only micro-optimizations | Cross-cutting | 10+ | Repeatedly false-positived on tiny synthetic buffers while Silesia stayed flat | Never trust `weighted` without Silesia |
+| Direct-to-`out` block writes bypassing `scratch.payload`/`seq_section` | Frame / Encoder | 1 | Regressed L1-L3 (-0.7% to -3.5%): unaligned bitstream writes into cold mmap pages lose to hot L2 scratch + contiguous memcpy | Caller reuses pre-faulted output buffer |
+| 5-bit hash tags packed in Fast/DFast `u32` hash tables & 2-step Fast miss unrolling | Fast / DFast | 2 | Extra ALU/branch overhead hurt or stayed `<2%` on Apple Silicon (large L2 already caches 1-2 MiB windows; 2-step wasted speculative hash work on hits) | Smaller-L2 targets or full C-zstd pipeline rewrite |
+| Dropping `m_pos + 2` post-match hash inserts in Fast/DFast | Fast / DFast | 1 | Unbudgeted ratio loss (-0.6% L2, -1.3% L3) for `<1%` L2/L3 speed gain | Never without compensating ratio lift |
+| Simultaneous 4-stream ILP Huffman encoding with compaction pass | Encoder | 1 | Regressed L1/L2 (-1.5%/-3.5%): 24+ live GPRs spilled and added compaction copy vs sequential tree-reduced `u32` encoder | Architecture with 32+ GPRs or zero-compaction layout |
