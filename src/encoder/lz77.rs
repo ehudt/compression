@@ -1285,15 +1285,30 @@ pub enum Event {
 pub trait ParseSink {
     fn literals(&mut self, start: usize, end: usize);
     fn matched(&mut self, pos: usize, offset: usize, length: usize);
+
+    #[inline(always)]
+    fn sequence(&mut self, lit_start: usize, lit_end: usize, offset: usize, length: usize) {
+        if lit_start < lit_end {
+            self.literals(lit_start, lit_end);
+        }
+        self.matched(lit_end, offset, length);
+    }
 }
 
 impl<T: ParseSink + ?Sized> ParseSink for &mut T {
+    #[inline(always)]
     fn literals(&mut self, start: usize, end: usize) {
         (**self).literals(start, end);
     }
 
+    #[inline(always)]
     fn matched(&mut self, pos: usize, offset: usize, length: usize) {
         (**self).matched(pos, offset, length);
+    }
+
+    #[inline(always)]
+    fn sequence(&mut self, lit_start: usize, lit_end: usize, offset: usize, length: usize) {
+        (**self).sequence(lit_start, lit_end, offset, length);
     }
 }
 
@@ -1628,8 +1643,7 @@ fn parse_ranges_fast_impl<const MIN_MATCH: usize>(
         if rep_pos >= rep0 && load_u32(data, rep_pos - rep0) == (word >> 8) as u32 {
             let max_len = (end - rep_pos).min(max_match);
             let len = match_length(data, rep_pos - rep0, rep_pos, max_len);
-            sink.literals(lit_start, rep_pos);
-            sink.matched(rep_pos, rep0, len);
+            sink.sequence(lit_start, rep_pos, rep0, len);
             let match_end = rep_pos + len;
             if match_end >= 2 && match_end - 2 + 8 <= end && len >= 6 {
                 let p = match_end - 2;
@@ -1658,10 +1672,7 @@ fn parse_ranges_fast_impl<const MIN_MATCH: usize>(
                 let max_len = (end - m_pos).min(max_match);
                 let len = match_length(data, m_cand, m_pos, max_len);
                 let offset = m_pos - m_cand;
-                if lit_start < m_pos {
-                    sink.literals(lit_start, m_pos);
-                }
-                sink.matched(m_pos, offset, len);
+                sink.sequence(lit_start, m_pos, offset, len);
                 rep0 = offset;
 
                 let match_end = m_pos + len;
@@ -1755,8 +1766,7 @@ fn parse_ranges_dfast_impl<const MIN_MATCH: usize>(
         if rep_pos >= rep0 && load_u32(data, rep_pos - rep0) == (word >> 8) as u32 {
             let max_len = (end - rep_pos).min(max_match);
             let len = match_length(data, rep_pos - rep0, rep_pos, max_len);
-            sink.literals(lit_start, rep_pos);
-            sink.matched(rep_pos, rep0, len);
+            sink.sequence(lit_start, rep_pos, rep0, len);
             let match_end = rep_pos + len;
             if match_end >= 2 && match_end - 2 + 8 <= end {
                 let p = match_end - 2;
@@ -1817,10 +1827,7 @@ fn parse_ranges_dfast_impl<const MIN_MATCH: usize>(
             let max_len = (end - m_pos).min(max_match);
             let len = match_length(data, m_cand, m_pos, max_len);
             let offset = m_pos - m_cand;
-            if lit_start < m_pos {
-                sink.literals(lit_start, m_pos);
-            }
-            sink.matched(m_pos, offset, len);
+            sink.sequence(lit_start, m_pos, offset, len);
             rep0 = offset;
 
             let match_end = m_pos + len;

@@ -207,6 +207,115 @@ impl ParseSink for SequenceCollector<'_> {
         }
         self.pending_lit_len = 0;
     }
+
+    #[inline(always)]
+    fn sequence(&mut self, lit_start: usize, lit_end: usize, offset: usize, length: usize) {
+        let lit_len = lit_end - lit_start;
+        // Fast path for the 99.999% common case: valid block-bounded lengths & pre-reserved buffers.
+        if !self.invalid
+            && self.pending_lit_len == 0
+            && lit_len <= 131_071
+            && (3..=131_074).contains(&length)
+            && offset > 0
+            && offset < (1 << 28)
+        {
+            if lit_len > 0 {
+                let dst_len = self.literals.len();
+                let cap = self.literals.capacity();
+                if dst_len + lit_len + 16 <= cap && lit_end + 16 <= self.data.len() {
+                    unsafe {
+                        let mut src = self.data.as_ptr().add(lit_start);
+                        let mut dst = self.literals.as_mut_ptr().add(dst_len);
+                        let end_dst = dst.add(lit_len);
+                        // 16-byte wildcopy loop (1 iteration for ~85% of LZ77 literal runs).
+                        loop {
+                            dst.cast::<u128>()
+                                .write_unaligned(src.cast::<u128>().read_unaligned());
+                            dst = dst.add(16);
+                            if dst >= end_dst {
+                                break;
+                            }
+                            src = src.add(16);
+                        }
+                        self.literals.set_len(dst_len + lit_len);
+                    }
+                } else if dst_len + lit_len <= cap {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            self.data.as_ptr().add(lit_start),
+                            self.literals.as_mut_ptr().add(dst_len),
+                            lit_len,
+                        );
+                        self.literals.set_len(dst_len + lit_len);
+                    }
+                } else {
+                    self.literals.extend_from_slice(&self.data[lit_start..lit_end]);
+                }
+            }
+
+            let (ll_code, ll_extra) = if lit_len < 16 {
+                (lit_len, 0u16)
+            } else if lit_len < 128 {
+                let c = unsafe { *LL_SMALL_CODE.get_unchecked(lit_len) } as usize;
+                let base = unsafe { LITERALS_LENGTH_EXTRA.get_unchecked(c).0 };
+                (c, (lit_len as u32 - base) as u16)
+            } else {
+                let log2 = lit_len.ilog2() as usize;
+                (25 + (log2 - 6), (lit_len - (1usize << log2)) as u16)
+            };
+
+            let adj = length - 3;
+            let (ml_code, ml_extra) = if adj < 32 {
+                (adj, 0u16)
+            } else if adj < 128 {
+                let c = unsafe { *ML_SMALL_CODE.get_unchecked(adj) } as usize;
+                let base = unsafe { MATCH_LENGTH_EXTRA.get_unchecked(c).0 };
+                (c, (length as u32 - base) as u16)
+            } else {
+                let log2 = adj.ilog2() as usize;
+                (43 + (log2 - 7), (adj - (1usize << log2)) as u16)
+            };
+
+            let raw = if self.use_repeat_offsets {
+                repeat_offset_raw_value(offset, lit_len, &mut self.repeat_offsets)
+                    .unwrap_or(offset + 3)
+            } else {
+                offset + 3
+            };
+            let of_code = usize::BITS as usize - 1 - raw.leading_zeros() as usize;
+            let of_extra = (raw - (1usize << of_code)) as u32;
+
+            unsafe {
+                *self.counts.ll.get_unchecked_mut(ll_code) += 1;
+                *self.counts.ml.get_unchecked_mut(ml_code) += 1;
+                *self.counts.of.get_unchecked_mut(of_code) += 1;
+            }
+
+            let seq = EncodedSequence {
+                of_extra,
+                ll_extra,
+                ml_extra,
+                ll_code: ll_code as u8,
+                ml_code: ml_code as u8,
+                of_code: of_code as u8,
+            };
+            let seq_len = self.sequences.len();
+            if seq_len < self.sequences.capacity() {
+                unsafe {
+                    self.sequences.as_mut_ptr().add(seq_len).write(seq);
+                    self.sequences.set_len(seq_len + 1);
+                }
+            } else {
+                self.sequences.push(seq);
+            }
+            return;
+        }
+
+        if lit_len > 0 {
+            self.literals(lit_start, lit_end);
+        }
+        self.matched(lit_end, offset, length);
+    }
 }
 
 /// Encode a block of data into compressed form (allocating temporary buffers).
