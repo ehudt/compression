@@ -29,15 +29,15 @@ cargo run --release --example silesia_bench -- \
 
 Reference `zstd 1.5.7` baseline captured on the same machine and corpus.
 
-## Baseline snapshot (Phase 2.5 + Decoder campaign complete)
+## Baseline snapshot (Phase 2.5 + Decoder + Row/Lazy campaigns complete)
 
 | Level | Ours ratio | Ref ratio (`zstd 1.5.7`) | % of Ref | Ours comp | Ref comp | Ours decomp | Ref decomp |
 | ----- | ----------:| ------------------------:| --------:| ---------:| --------:| -----------:| ----------:|
 | `1`   | `2.846` | `2.892` | `98.4%` | `478.2 MB/s` | `773.5 MB/s` | `1188.4 MB/s` | `958.9 MB/s` |
 | `2`   | `3.002` | `3.054` | `98.3%` | `391.9 MB/s` | `617.2 MB/s` | `1124.0 MB/s` | `895.0 MB/s` |
 | `3`   | `3.145` | `3.201` | `98.3%` | `317.0 MB/s` | `400.4 MB/s` | `1089.7 MB/s` | `859.2 MB/s` |
-| `5`   | `3.366` | `3.372` | `99.8%` | `122.0 MB/s` | `205.1 MB/s` | `1132.2 MB/s` | `797.8 MB/s` |
-| `9`   | `3.559` | `3.581` | `99.4%` | `49.6 MB/s`  | `87.7 MB/s`  | `1215.7 MB/s` | `878.2 MB/s` |
+| `5`   | `3.366` | `3.372` | `99.8%` | `161.3 MB/s` | `205.1 MB/s` | `1125.5 MB/s` | `797.8 MB/s` |
+| `9`   | `3.559` | `3.581` | `99.4%` | `61.9 MB/s`  | `87.7 MB/s`  | `1263.2 MB/s` | `878.2 MB/s` |
 | `13`  | `3.626` | `3.667` | `98.9%` | `10.4 MB/s`  | `14.9 MB/s`  | `1299.4 MB/s` | `899.8 MB/s` |
 | `16`  | `3.762` | `3.833` | `98.1%` | `6.4 MB/s`   | `7.1 MB/s`   | `1124.9 MB/s` | `896.3 MB/s` |
 
@@ -54,11 +54,14 @@ Reference `zstd 1.5.7` baseline captured on the same machine and corpus.
 
 ### Greedy (`level 5`) and Lazy / Lazy2 (`levels 6-12`)
 - **State:** Ratio is `99.4-99.8%` of reference (`3.366` vs `3.372` at L5; `3.559` vs
-  `3.581` at L9). Compression speed is `122 MB/s` (L5) and `49.6 MB/s` (L9), ~`1.7x` behind C `zstd`;
-  decompression is `1132-1216 MB/s` (`138-142%` of C `zstd`).
-- **Policy:** **Throughput-first** while holding ratio flat.
-  Highest leverage: deferred/lazy row-table updates (`next_to_update` watermark like
-  `ZSTD_row_update`), software prefetching on row/data loads, and tuning `row_width`/skip cadence.
+  `3.581` at L9; `3.600` at L12). Compression speed reached `159.8-164.0 MB/s` at L5
+  (`~79%` of C `zstd`), `56.7-61.9 MB/s` at L9 (`~68-71%` of C `zstd`), and
+  `39.5-42.5 MB/s` at L12 (+39-42% L5, +11-21% L9, +14-23% L12 vs campaign baseline)
+  with bit-exact ratios; decompression is `1126-1263 MB/s` (`141-144%` of C `zstd`).
+- **Policy:** **Throughput-first** while holding ratio flat (`<= 0.3%` budget).
+  Remaining leverage: `ZSTD_ROW_HASH_CACHE` circular 8-entry hash cache (eliminating
+  recomputed hashes on lookahead/prefetch) and tighter multi-block/window-relative
+  row hashing (e.g., `hash_log` vs `chain_log` sizing at L9-L12).
 
 ### BtLazy2 (`levels 13-15`)
 - **State:** Ratio is `98.9%` of reference (`3.626` vs `3.667` at L13; `3.648` at L15),
