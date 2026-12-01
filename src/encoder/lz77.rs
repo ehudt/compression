@@ -1020,23 +1020,43 @@ impl MatchFinder {
     }
 
     /// Specialized 16-slot row search + insert for `MIN_MATCH = 5` (L5-L9), assuming `pos + 8 <= data.len()`.
+    /// Only returns matches with `length >= min_len` (used to prune lazy lookahead candidates in O(1)).
     #[inline(always)]
-    fn row_find_match16_m5(&mut self, data: &[u8], pos: usize, word: u64) -> Option<Match> {
+    fn row_find_match16_m5(
+        &mut self,
+        data: &[u8],
+        pos: usize,
+        word: u64,
+        min_len: usize,
+    ) -> Option<Match> {
         let (row_idx, tag) = self.row_hash_word::<5>(word);
-        let max_offset = self.window_size;
         let max_len = (data.len() - pos).min(self.cfg.max_match);
-        let nice_len = self.cfg.target_length.max(64).min(max_len);
 
         let row = unsafe { self.rows16.get_unchecked_mut(row_idx) };
         let head = row.head as usize;
+
+        if min_len > max_len {
+            let new_head = head.wrapping_sub(1) & 15;
+            row.head = new_head as u32;
+            unsafe {
+                *row.tags.get_unchecked_mut(new_head) = tag;
+                *row.entries.get_unchecked_mut(new_head) = pos as u32;
+            }
+            return None;
+        }
+
+        let max_offset = self.window_size;
+        let nice_len = self.cfg.target_length.max(64).min(max_len);
         let mut matches = match_tags_16_nibble(row.tags.as_ptr(), tag)
             .rotate_right((head * 4) as u32);
 
         let mut best_len = 0usize;
         let mut best_off = 0usize;
+        let mut best_off_bits = 0i32;
 
         if matches != 0 {
-            let mut best_tail4 = 0u32;
+            let mut tail_off = min_len - 4;
+            let mut tail4 = load_u32(data, pos + tail_off);
             while matches != 0 {
                 let rel = (matches.trailing_zeros() >> 2) as usize;
                 matches &= matches - 1;
@@ -1047,54 +1067,36 @@ impl MatchFinder {
                 if off.wrapping_sub(1) >= max_offset {
                     continue;
                 }
-
-                if best_len == 0 {
-                    let diff = load_u64(data, cand_pos) ^ word;
-                    if (diff & 0x00FF_FFFF_FFFF) != 0 {
-                        continue;
-                    }
-                    let len = if diff != 0 {
-                        (diff.trailing_zeros() >> 3) as usize
-                    } else {
-                        match_length_from(data, cand_pos, pos, 8, max_len)
-                    };
-                    best_len = len;
-                    best_off = off;
-                    if best_len >= nice_len {
-                        break;
-                    }
-                    if best_len < max_len {
-                        best_tail4 = load_u32(data, pos + best_len - 3);
-                    }
+                if load_u32(data, cand_pos + tail_off) != tail4 {
+                    continue;
+                }
+                let diff = load_u64(data, cand_pos) ^ word;
+                if (diff & 0x00FF_FFFF_FFFF) != 0 {
+                    continue;
+                }
+                let len = if diff != 0 {
+                    (diff.trailing_zeros() >> 3) as usize
                 } else {
-                    if best_len >= max_len
-                        || load_u32(data, cand_pos + best_len - 3) != best_tail4
-                    {
-                        continue;
-                    }
-                    let diff = load_u64(data, cand_pos) ^ word;
-                    if (diff & 0x00FF_FFFF_FFFF) != 0 {
-                        continue;
-                    }
-                    let len = if diff != 0 {
-                        (diff.trailing_zeros() >> 3) as usize
+                    match_length_from(data, cand_pos, pos, 8, max_len)
+                };
+                if len >= min_len {
+                    let accept = if best_len == 0 {
+                        true
+                    } else if len > best_len {
+                        let off_bits = offset_code_bits(off) as i32;
+                        4 * (len - best_len) as i32 > (off_bits - best_off_bits)
                     } else {
-                        match_length_from(data, cand_pos, pos, 8, max_len)
+                        false
                     };
-                    if len > best_len
-                        && prefer_match(
-                            Match { offset: off, length: len },
-                            Match { offset: best_off, length: best_len },
-                        )
-                    {
+                    if accept {
                         best_len = len;
                         best_off = off;
+                        best_off_bits = offset_code_bits(off) as i32;
                         if best_len >= nice_len {
                             break;
                         }
-                        if best_len < max_len {
-                            best_tail4 = load_u32(data, pos + best_len - 3);
-                        }
+                        tail_off = best_len - 3;
+                        tail4 = load_u32(data, pos + tail_off);
                     }
                 }
             }
@@ -1107,7 +1109,7 @@ impl MatchFinder {
             *row.entries.get_unchecked_mut(new_head) = pos as u32;
         }
 
-        if best_len >= 5 {
+        if best_len >= min_len {
             Some(Match {
                 offset: best_off,
                 length: best_len,
@@ -1118,15 +1120,33 @@ impl MatchFinder {
     }
 
     /// Specialized 32-slot row search + insert for `MIN_MATCH = 5` (L10-L12), assuming `pos + 8 <= data.len()`.
+    /// Only returns matches with `length >= min_len` (used to prune lazy lookahead candidates in O(1)).
     #[inline(always)]
-    fn row_find_match32_m5(&mut self, data: &[u8], pos: usize, word: u64) -> Option<Match> {
+    fn row_find_match32_m5(
+        &mut self,
+        data: &[u8],
+        pos: usize,
+        word: u64,
+        min_len: usize,
+    ) -> Option<Match> {
         let (row_idx, tag) = self.row_hash_word::<5>(word);
-        let max_offset = self.window_size;
         let max_len = (data.len() - pos).min(self.cfg.max_match);
-        let nice_len = self.cfg.target_length.max(64).min(max_len);
 
         let row = unsafe { self.rows32.get_unchecked_mut(row_idx) };
         let head = row.head as usize;
+
+        if min_len > max_len {
+            let new_head = head.wrapping_sub(1) & 31;
+            row.head = new_head as u32;
+            unsafe {
+                *row.tags.get_unchecked_mut(new_head) = tag;
+                *row.entries.get_unchecked_mut(new_head) = pos as u32;
+            }
+            return None;
+        }
+
+        let max_offset = self.window_size;
+        let nice_len = self.cfg.target_length.max(64).min(max_len);
         let tags_ptr = row.tags.as_ptr();
         let lo = match_tags_16(tags_ptr, tag) as u32;
         let hi = match_tags_16(unsafe { tags_ptr.add(16) }, tag) as u32;
@@ -1134,9 +1154,11 @@ impl MatchFinder {
 
         let mut best_len = 0usize;
         let mut best_off = 0usize;
+        let mut best_off_bits = 0i32;
 
         if matches != 0 {
-            let mut best_tail4 = 0u32;
+            let mut tail_off = min_len - 4;
+            let mut tail4 = load_u32(data, pos + tail_off);
             while matches != 0 {
                 let rel = matches.trailing_zeros() as usize;
                 matches &= matches - 1;
@@ -1147,54 +1169,36 @@ impl MatchFinder {
                 if off.wrapping_sub(1) >= max_offset {
                     continue;
                 }
-
-                if best_len == 0 {
-                    let diff = load_u64(data, cand_pos) ^ word;
-                    if (diff & 0x00FF_FFFF_FFFF) != 0 {
-                        continue;
-                    }
-                    let len = if diff != 0 {
-                        (diff.trailing_zeros() >> 3) as usize
-                    } else {
-                        match_length_from(data, cand_pos, pos, 8, max_len)
-                    };
-                    best_len = len;
-                    best_off = off;
-                    if best_len >= nice_len {
-                        break;
-                    }
-                    if best_len < max_len {
-                        best_tail4 = load_u32(data, pos + best_len - 3);
-                    }
+                if load_u32(data, cand_pos + tail_off) != tail4 {
+                    continue;
+                }
+                let diff = load_u64(data, cand_pos) ^ word;
+                if (diff & 0x00FF_FFFF_FFFF) != 0 {
+                    continue;
+                }
+                let len = if diff != 0 {
+                    (diff.trailing_zeros() >> 3) as usize
                 } else {
-                    if best_len >= max_len
-                        || load_u32(data, cand_pos + best_len - 3) != best_tail4
-                    {
-                        continue;
-                    }
-                    let diff = load_u64(data, cand_pos) ^ word;
-                    if (diff & 0x00FF_FFFF_FFFF) != 0 {
-                        continue;
-                    }
-                    let len = if diff != 0 {
-                        (diff.trailing_zeros() >> 3) as usize
+                    match_length_from(data, cand_pos, pos, 8, max_len)
+                };
+                if len >= min_len {
+                    let accept = if best_len == 0 {
+                        true
+                    } else if len > best_len {
+                        let off_bits = offset_code_bits(off) as i32;
+                        4 * (len - best_len) as i32 > (off_bits - best_off_bits)
                     } else {
-                        match_length_from(data, cand_pos, pos, 8, max_len)
+                        false
                     };
-                    if len > best_len
-                        && prefer_match(
-                            Match { offset: off, length: len },
-                            Match { offset: best_off, length: best_len },
-                        )
-                    {
+                    if accept {
                         best_len = len;
                         best_off = off;
+                        best_off_bits = offset_code_bits(off) as i32;
                         if best_len >= nice_len {
                             break;
                         }
-                        if best_len < max_len {
-                            best_tail4 = load_u32(data, pos + best_len - 3);
-                        }
+                        tail_off = best_len - 3;
+                        tail4 = load_u32(data, pos + tail_off);
                     }
                 }
             }
@@ -1207,7 +1211,7 @@ impl MatchFinder {
             *row.entries.get_unchecked_mut(new_head) = pos as u32;
         }
 
-        if best_len >= 5 {
+        if best_len >= min_len {
             Some(Match {
                 offset: best_off,
                 length: best_len,
@@ -1226,9 +1230,9 @@ impl MatchFinder {
         if self.cfg.min_match == 5 && pos + 8 <= data.len() {
             let word = load_u64(data, pos);
             return if self.row_width_log == 4 {
-                self.row_find_match16_m5(data, pos, word)
+                self.row_find_match16_m5(data, pos, word, 5)
             } else {
-                self.row_find_match32_m5(data, pos, word)
+                self.row_find_match32_m5(data, pos, word, 5)
             };
         }
 
@@ -1919,18 +1923,19 @@ fn parse_ranges_greedy_m5<const ROW16: bool>(
                 }
                 Some((rm, true))
             } else {
+                let min_len = (rm.length + 1).max(5);
                 let hash_m = if ROW16 {
-                    finder.row_find_match16_m5(data, pos, word)
+                    finder.row_find_match16_m5(data, pos, word, min_len)
                 } else {
-                    finder.row_find_match32_m5(data, pos, word)
+                    finder.row_find_match32_m5(data, pos, word, min_len)
                 };
                 pick_best_candidate(hash_m, Some(rm))
             }
         } else {
             let hash_m = if ROW16 {
-                finder.row_find_match16_m5(data, pos, word)
+                finder.row_find_match16_m5(data, pos, word, 5)
             } else {
-                finder.row_find_match32_m5(data, pos, word)
+                finder.row_find_match32_m5(data, pos, word, 5)
             };
             hash_m.map(|m| (m, false))
         };
@@ -2404,18 +2409,19 @@ fn parse_ranges_lazy_m5<const ROW16: bool, const MAX_LA: usize>(
                 }
                 Some((rm, true))
             } else {
+                let min_len = (rm.length + 1).max(5);
                 let hash0_m = if ROW16 {
-                    finder.row_find_match16_m5(data, pos, word)
+                    finder.row_find_match16_m5(data, pos, word, min_len)
                 } else {
-                    finder.row_find_match32_m5(data, pos, word)
+                    finder.row_find_match32_m5(data, pos, word, min_len)
                 };
                 pick_best_candidate(hash0_m, Some(rm))
             }
         } else {
             let hash0_m = if ROW16 {
-                finder.row_find_match16_m5(data, pos, word)
+                finder.row_find_match16_m5(data, pos, word, 5)
             } else {
-                finder.row_find_match32_m5(data, pos, word)
+                finder.row_find_match32_m5(data, pos, word, 5)
             };
             hash0_m.map(|m| (m, false))
         };
@@ -2431,6 +2437,12 @@ fn parse_ranges_lazy_m5<const ROW16: bool, const MAX_LA: usize>(
         // Cascading lazy lookahead: keep advancing as long as pos+1..=pos+MAX_LA improves best.
         while best.length < early_accept {
             let mut improved = false;
+            let best_bits = if best_is_rep {
+                1usize
+            } else {
+                offset_code_bits(best.offset)
+            };
+            let base_min_needed = (best.length + 1).saturating_sub(best_bits >> 2).max(5);
             for la in 1..=MAX_LA {
                 let cand_pos = best_pos + la;
                 if cand_pos + 8 > end {
@@ -2454,18 +2466,19 @@ fn parse_ranges_lazy_m5<const ROW16: bool, const MAX_LA: usize>(
                         }
                         Some((rm, true))
                     } else {
+                        let min_needed = base_min_needed.max(rm.length + 1);
                         let hash_m = if ROW16 {
-                            finder.row_find_match16_m5(data, cand_pos, cand_word)
+                            finder.row_find_match16_m5(data, cand_pos, cand_word, min_needed)
                         } else {
-                            finder.row_find_match32_m5(data, cand_pos, cand_word)
+                            finder.row_find_match32_m5(data, cand_pos, cand_word, min_needed)
                         };
                         pick_best_candidate(hash_m, Some(rm))
                     }
                 } else {
                     let hash_m = if ROW16 {
-                        finder.row_find_match16_m5(data, cand_pos, cand_word)
+                        finder.row_find_match16_m5(data, cand_pos, cand_word, base_min_needed)
                     } else {
-                        finder.row_find_match32_m5(data, cand_pos, cand_word)
+                        finder.row_find_match32_m5(data, cand_pos, cand_word, base_min_needed)
                     };
                     hash_m.map(|m| (m, false))
                 };
