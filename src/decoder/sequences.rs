@@ -277,9 +277,9 @@ pub fn decode_and_execute_sequences(
     let of_tbl = prev_tables.of.as_ref().unwrap().as_ref();
     let ml_tbl = prev_tables.ml.as_ref().unwrap().as_ref();
 
-    // Reserve at least one full zstd block (128 KiB) + 16 bytes wildcopy slop if needed.
+    // Reserve at least one full zstd block (128 KiB) + 32 bytes wildcopy slop if needed.
     const MAX_BLOCK_BYTES: usize = 128 * 1024;
-    const WILDCOPY_SLOP: usize = 16;
+    const WILDCOPY_SLOP: usize = 32;
     if output.capacity() - output.len() < MAX_BLOCK_BYTES + WILDCOPY_SLOP {
         output.reserve(MAX_BLOCK_BYTES + WILDCOPY_SLOP);
     }
@@ -405,21 +405,16 @@ pub fn decode_and_execute_sequences(
             }
         };
 
-        // Ensure spare capacity + 16-byte wildcopy slop (cold path)
+        // Ensure spare capacity + 32-byte wildcopy slop (cold path)
         let needed = literal_length
             .checked_add(match_length)
             .and_then(|n| n.checked_add(WILDCOPY_SLOP))
             .ok_or(ZstdError::CorruptData("decoded block size overflow"))?;
         if out_cap - out_len < needed {
-            unsafe {
-                output.set_len(out_len);
-            }
-            output.reserve(needed);
-            out_cap = output.capacity();
-            out_ptr = output.as_mut_ptr();
+            (out_cap, out_ptr) = grow_output_cold(output, out_len, needed);
         }
 
-        // Copy literals (fast 8/16-byte wildcopy when in-bounds, memcpy fallback)
+        // Copy literals (unconditional 16-byte wildcopy for 0..=16 eliminates ll==0 and ll<=8 branches)
         let lit_end = lit_pos
             .checked_add(literal_length)
             .ok_or(ZstdError::CorruptData("literal position overflow"))?;
@@ -429,28 +424,20 @@ pub fn decode_and_execute_sequences(
             }
             return Err(ZstdError::CorruptData("literal position out of bounds"));
         }
-        if literal_length > 0 {
-            unsafe {
-                let dst = out_ptr.add(out_len);
-                let src = lit_ptr.add(lit_pos);
-                if literal_length <= 8 && lit_pos + 8 <= lit_len_total {
-                    dst.cast::<u64>()
-                        .write_unaligned(src.cast::<u64>().read_unaligned());
-                } else if literal_length <= 16 && lit_pos + 16 <= lit_len_total {
-                    dst.cast::<u64>()
-                        .write_unaligned(src.cast::<u64>().read_unaligned());
-                    dst.add(8)
-                        .cast::<u64>()
-                        .write_unaligned(src.add(8).cast::<u64>().read_unaligned());
-                } else {
-                    std::ptr::copy_nonoverlapping(src, dst, literal_length);
-                }
+        unsafe {
+            let dst = out_ptr.add(out_len);
+            let src = lit_ptr.add(lit_pos);
+            if literal_length <= 16 && lit_pos + 16 <= lit_len_total {
+                dst.cast::<u128>()
+                    .write_unaligned(src.cast::<u128>().read_unaligned());
+            } else {
+                copy_literals_slow(src, dst, literal_length);
             }
-            out_len += literal_length;
-            lit_pos = lit_end;
         }
+        out_len += literal_length;
+        lit_pos = lit_end;
 
-        // Copy match bytes (fast 8/16-byte wildcopy for offset >= 8)
+        // Copy match bytes (unconditional 16-byte wildcopy for offset >= 16 eliminates ml<=8 branch)
         if seq_offset == 0 || seq_offset > out_len {
             unsafe {
                 output.set_len(out_len);
@@ -464,39 +451,20 @@ pub fn decode_and_execute_sequences(
         unsafe {
             let src = out_ptr.add(out_len - seq_offset);
             let dst = out_ptr.add(out_len);
-            if seq_offset >= 8 {
-                if match_length <= 8 {
-                    dst.cast::<u64>()
-                        .write_unaligned(src.cast::<u64>().read_unaligned());
-                } else if match_length <= 16 {
-                    dst.cast::<u64>()
-                        .write_unaligned(src.cast::<u64>().read_unaligned());
-                    dst.add(8)
-                        .cast::<u64>()
-                        .write_unaligned(src.add(8).cast::<u64>().read_unaligned());
-                } else if seq_offset >= match_length {
-                    std::ptr::copy_nonoverlapping(src, dst, match_length);
-                } else {
-                    // Overlapping with offset >= 8: 8-byte wildcopy loop
-                    let mut off = 0usize;
+            if seq_offset >= 16 {
+                dst.cast::<u128>()
+                    .write_unaligned(src.cast::<u128>().read_unaligned());
+                if match_length > 16 {
+                    let mut off = 16usize;
                     while off < match_length {
                         dst.add(off)
-                            .cast::<u64>()
-                            .write_unaligned(src.add(off).cast::<u64>().read_unaligned());
-                        off += 8;
+                            .cast::<u128>()
+                            .write_unaligned(src.add(off).cast::<u128>().read_unaligned());
+                        off += 16;
                     }
                 }
-            } else if seq_offset == 1 {
-                std::ptr::write_bytes(dst, *src, match_length);
             } else {
-                // Small overlapping offset (2..=7): seed `seq_offset` bytes then double-copy
-                std::ptr::copy_nonoverlapping(src, dst, seq_offset);
-                let mut copied = seq_offset;
-                while copied < match_length {
-                    let chunk = copied.min(match_length - copied);
-                    std::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
-                    copied += chunk;
-                }
+                copy_match_small_offset(src, dst, seq_offset, match_length);
             }
         }
         out_len += match_length;
@@ -515,6 +483,58 @@ pub fn decode_and_execute_sequences(
     }
 
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn grow_output_cold(output: &mut Vec<u8>, out_len: usize, needed: usize) -> (usize, *mut u8) {
+    unsafe {
+        output.set_len(out_len);
+    }
+    output.reserve(needed);
+    (output.capacity(), output.as_mut_ptr())
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn copy_literals_slow(src: *const u8, dst: *mut u8, len: usize) {
+    if len > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, dst, len);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn copy_match_small_offset(
+    src: *const u8,
+    dst: *mut u8,
+    seq_offset: usize,
+    match_length: usize,
+) {
+    unsafe {
+        if seq_offset >= 8 {
+            let mut off = 0usize;
+            while off < match_length {
+                dst.add(off)
+                    .cast::<u64>()
+                    .write_unaligned(src.add(off).cast::<u64>().read_unaligned());
+                off += 8;
+            }
+        } else if seq_offset == 1 {
+            std::ptr::write_bytes(dst, *src, match_length);
+        } else {
+            // Small overlapping offset (2..=7): seed `seq_offset` bytes then double-copy
+            std::ptr::copy_nonoverlapping(src, dst, seq_offset);
+            let mut copied = seq_offset;
+            while copied < match_length {
+                let chunk = copied.min(match_length - copied);
+                std::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
+                copied += chunk;
+            }
+        }
+    }
 }
 
 fn read_sequence_count(data: &[u8]) -> Result<(usize, usize)> {
