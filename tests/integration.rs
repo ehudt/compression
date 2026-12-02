@@ -16,8 +16,8 @@ use zstd_rs::tables::sequences::{
 };
 use zstd_rs::{
     CompressOptions, Compressor, DICT_MAGIC, Decoder, DecompressOptions, Decompressor, Dictionary,
-    Encoder, StreamDecoder, StreamEncoder, compress, compress_bound, compress_with_dict, decompress,
-    decompress_with_dict, decompress_with_dict_and_limit, decompress_with_limit,
+    Encoder, StreamDecoder, StreamEncoder, compress, compress_bound, compress_with_dict,
+    decompress, decompress_with_dict, decompress_with_dict_and_limit, decompress_with_limit,
 };
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -43,8 +43,12 @@ fn profile_test(test_name: &str) -> ProfileSession {
     ProfileSession::from_test_env(test_name).unwrap_or_else(|message| panic!("{message}"))
 }
 
-fn silesia_dickens() -> &'static [u8] {
-    include_bytes!(concat!(env!("HOME"), "/silesia/dickens"))
+fn load_silesia_dickens() -> Option<Vec<u8>> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let path = std::path::PathBuf::from(home)
+        .join("silesia")
+        .join("dickens");
+    std::fs::read(path).ok()
 }
 
 // ── Empty / trivial ──────────────────────────────────────────────────────────
@@ -186,9 +190,12 @@ fn roundtrip_high_levels() {
 #[test]
 fn roundtrip_silesia_dickens_regression_levels() {
     let _profile = profile_test("roundtrip_silesia_dickens_regression_levels");
-    let data = silesia_dickens();
+    let Some(data) = load_silesia_dickens() else {
+        eprintln!("SKIP: ~/silesia/dickens not found — skipping optional Silesia regression test");
+        return;
+    };
     for level in [1, 3, 9, 19] {
-        roundtrip(data, level);
+        roundtrip(&data, level);
     }
 }
 
@@ -402,8 +409,7 @@ fn frame_header_prefix(fhd: u8, wd: Option<u8>, fcs: &[u8]) -> Vec<u8> {
 }
 
 fn push_block_header(buf: &mut Vec<u8>, last: bool, block_type: u8, block_size: usize) {
-    let header_val: u32 =
-        (last as u32) | ((block_type as u32) << 1) | ((block_size as u32) << 3);
+    let header_val: u32 = (last as u32) | ((block_type as u32) << 1) | ((block_size as u32) << 3);
     buf.extend_from_slice(&header_val.to_le_bytes()[..3]);
 }
 
@@ -500,8 +506,7 @@ fn intra_block_sequence_zip_bomb_rejected() {
     //   ML RLE sym=52 (base=65539, 16 extra bits -> 131_074 when all-1s).
     let mut block = vec![
         0x08, // raw literals, len=1
-        b'A',
-        4,    // num_sequences = 4
+        b'A', 4,    // num_sequences = 4
         0x54, // LL=RLE, OF=RLE, ML=RLE, reserved=0
         0,    // LL sym 0
         0,    // OF sym 0 (rep0 = 1)
@@ -515,10 +520,7 @@ fn intra_block_sequence_zip_bomb_rejected() {
     push_block_header(&mut frame, true, 2, block.len());
     frame.extend_from_slice(&block);
 
-    assert!(matches!(
-        decompress(&frame),
-        Err(ZstdError::CorruptData(_))
-    ));
+    assert!(matches!(decompress(&frame), Err(ZstdError::CorruptData(_))));
 }
 
 #[test]
@@ -808,11 +810,17 @@ fn skippable_frames_all_positions_and_errors() {
     // Skippable magic boundaries: magic - 1 and magic + 1 are rejected as InvalidMagic.
     let mut below = (SKIPPABLE_MAGIC_START - 1).to_le_bytes().to_vec();
     below.extend_from_slice(&0u32.to_le_bytes());
-    assert!(matches!(decompress(&below), Err(ZstdError::InvalidMagic(_))));
+    assert!(matches!(
+        decompress(&below),
+        Err(ZstdError::InvalidMagic(_))
+    ));
 
     let mut above = (SKIPPABLE_MAGIC_END + 1).to_le_bytes().to_vec();
     above.extend_from_slice(&0u32.to_le_bytes());
-    assert!(matches!(decompress(&above), Err(ZstdError::InvalidMagic(_))));
+    assert!(matches!(
+        decompress(&above),
+        Err(ZstdError::InvalidMagic(_))
+    ));
 
     // Truncated skippable header (only 4..7 bytes).
     for len in 4..8 {
@@ -859,7 +867,12 @@ fn raw_dictionary_roundtrip_all_levels_and_ratio() {
     let mut decomp = Decompressor::new();
 
     for &level in &[1, 3, 5, 9, 13, 16] {
-        for payload in [&b""[..], &b"x"[..], &small_payload[..], &multi_block_payload[..]] {
+        for payload in [
+            &b""[..],
+            &b"x"[..],
+            &small_payload[..],
+            &multi_block_payload[..],
+        ] {
             let compressed = comp.compress_with_dict(payload, level, &dict).unwrap();
             let decoded = decomp.decompress_with_dict(&compressed, &dict).unwrap();
             assert_eq!(
@@ -957,7 +970,10 @@ fn dictionary_boundary_crossing_and_window_eviction_safety() {
         push_block_header(&mut frame, true, 2, blk.len());
         frame.extend_from_slice(&blk);
         let decoded = decompress_with_dict(&frame, &dict).unwrap();
-        assert_eq!(decoded, expected, "boundary-crossing match failed for offset={offset}");
+        assert_eq!(
+            decoded, expected,
+            "boundary-crossing match failed for offset={offset}"
+        );
     }
 
     // 2. Offset crossing dict boundary with ml > offset for offset >= 16 (offset=18, ml=34).
@@ -969,7 +985,12 @@ fn dictionary_boundary_crossing_and_window_eviction_safety() {
         push_block_header(&mut frame, true, 2, blk.len());
         frame.extend_from_slice(&blk);
         let decoded = decompress_with_dict(&frame, &dict).unwrap();
-        let expected: Vec<u8> = b"IJKLMNOPQRSTUVWXYZ".iter().copied().cycle().take(34).collect();
+        let expected: Vec<u8> = b"IJKLMNOPQRSTUVWXYZ"
+            .iter()
+            .copied()
+            .cycle()
+            .take(34)
+            .collect();
         assert_eq!(decoded, expected);
     }
 
@@ -1108,7 +1129,10 @@ impl Read for ChunkedReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.calls += 1;
         if self.inject_eintr && self.calls.is_multiple_of(19) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated eintr"));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "simulated eintr",
+            ));
         }
         let rem = self.data.len() - self.pos;
         if rem == 0 {
@@ -1153,7 +1177,9 @@ fn make_streaming_corpus(size: usize) -> Vec<u8> {
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
     let phrase = b"streaming-zstd-block-history-pattern-0123456789 ";
     while out.len() < size {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let mode = (state >> 60) as u8;
         let rem = size - out.len();
         if mode < 10 {
@@ -1217,7 +1243,8 @@ fn streaming_partial_read_write_stress() {
                 decoded.extend_from_slice(&read_buf[..n]);
             }
             assert_eq!(
-                &decoded, data,
+                &decoded,
+                data,
                 "streaming mismatch for input={name} (len={}), chunk={chunk}",
                 data.len()
             );
@@ -1381,7 +1408,10 @@ fn streaming_concatenated_and_skippable_frames_via_decoder() {
             }
             out.extend_from_slice(&buf[..n]);
         }
-        assert_eq!(out, expected, "concatenated streaming decode failed at chunk={chunk}");
+        assert_eq!(
+            out, expected,
+            "concatenated streaming decode failed at chunk={chunk}"
+        );
     }
 
     // Skippable-only stream decodes to empty cleanly.
@@ -1446,7 +1476,8 @@ fn streaming_dictionary_raw_and_formatted_and_options() {
 
             // Decode via streaming Decoder<R> with 13-byte chunking
             let dec_opts = DecompressOptions::new().dictionary(dict.clone());
-            let mut dec = Decoder::with_options(ChunkedReader::new(&compressed, 13, false), dec_opts);
+            let mut dec =
+                Decoder::with_options(ChunkedReader::new(&compressed, 13, false), dec_opts);
             let mut decoded = Vec::new();
             dec.read_to_end(&mut decoded).unwrap();
             assert_eq!(decoded, payload);
@@ -1541,10 +1572,8 @@ fn streaming_error_handling_and_limits() {
     assert!(matches!(zerr, ZstdError::ChecksumMismatch { .. }));
 
     // 4. max_window_log enforced mid-stream (frame uses window_log = 18 -> 256 KiB)
-    let mut dec_win = Decoder::with_options(
-        &compressed[..],
-        DecompressOptions::new().max_window_log(17),
-    );
+    let mut dec_win =
+        Decoder::with_options(&compressed[..], DecompressOptions::new().max_window_log(17));
     let mut out = Vec::new();
     let err = dec_win.read_to_end(&mut out).unwrap_err();
     let zerr = err.get_ref().unwrap().downcast_ref::<ZstdError>().unwrap();

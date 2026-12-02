@@ -84,7 +84,9 @@ impl FseCTable {
     /// Build a fast FSE compression table from normalized counts (`sum(|norm|) == 1 << accuracy_log`).
     pub fn from_norm(norm: &[i16], accuracy_log: u8) -> Result<Self> {
         if !(FSE_MIN_TABLELOG..=FSE_MAX_TABLELOG).contains(&accuracy_log) {
-            return Err(ZstdError::FseError("accuracy_log out of range for FseCTable"));
+            return Err(ZstdError::FseError(
+                "accuracy_log out of range for FseCTable",
+            ));
         }
         let table_size = 1usize << accuracy_log;
         let high_threshold = table_size - 1;
@@ -115,7 +117,9 @@ impl FseCTable {
         }
 
         if cumul[norm.len()] != table_size {
-            return Err(ZstdError::FseError("normalized counts do not sum to table_size"));
+            return Err(ZstdError::FseError(
+                "normalized counts do not sum to table_size",
+            ));
         }
 
         let limit = table_size - high_count;
@@ -287,7 +291,9 @@ pub fn normalize_counts(counts: &[u32], total: u32, accuracy_log: u8) -> Result<
         return Err(ZstdError::FseError("empty frequency distribution"));
     }
     if active > table_size as usize {
-        return Err(ZstdError::FseError("more active symbols than FSE table slots"));
+        return Err(ZstdError::FseError(
+            "more active symbols than FSE table slots",
+        ));
     }
 
     let mut norm = vec![0i16; counts.len()];
@@ -368,7 +374,9 @@ pub fn normalize_counts(counts: &[u32], total: u32, accuracy_log: u8) -> Result<
                     }
                 }
                 let Some(idx) = best else {
-                    return Err(ZstdError::FseError("unable to normalize counts to table_size"));
+                    return Err(ZstdError::FseError(
+                        "unable to normalize counts to table_size",
+                    ));
                 };
                 norm[idx] -= 1;
                 excess -= 1;
@@ -423,7 +431,9 @@ pub fn build_decode_table(norm: &[i16], accuracy_log: u8) -> Result<FseDecodeTab
         }
     }
     if total != table_size {
-        return Err(ZstdError::FseError("normalized counts do not sum to table_size"));
+        return Err(ZstdError::FseError(
+            "normalized counts do not sum to table_size",
+        ));
     }
 
     // Spread remaining symbols
@@ -602,11 +612,7 @@ pub(crate) fn read_distribution_table_into(
             }
             bit_pos += nb_bits as usize;
             let full = (bits & ((2 * threshold - 1) as u32)) as i32;
-            if full >= threshold {
-                full - max
-            } else {
-                full
-            }
+            if full >= threshold { full - max } else { full }
         };
 
         let count = raw - 1; // 0 -> -1, 1 -> 0, 2 -> +1, ...
@@ -676,7 +682,9 @@ pub fn write_distribution_table(norm: &[i16], accuracy_log: u8) -> Result<Vec<u8
         let max = (2 * threshold - 1) - remaining;
         let val = count + 1; // -1 -> 0, 0 -> 1, +1 -> 2, ...
         if val < 0 || val > remaining {
-            return Err(ZstdError::FseError("norm count out of range during NCount write"));
+            return Err(ZstdError::FseError(
+                "norm count out of range during NCount write",
+            ));
         }
 
         if val < max {
@@ -736,7 +744,7 @@ pub fn write_distribution_table(norm: &[i16], accuracy_log: u8) -> Result<Vec<u8
 /// A bit-stream reader used during FSE decoding.
 ///
 /// Implements the zstd backward bitstream format: bytes are loaded as a
-/// little-endian integer (byte[0] at bit 0, byte[last] at high bits).
+/// little-endian integer (`byte[0]` at bit 0, `byte[last]` at high bits).
 /// The sentinel bit (highest set bit in the stream) is stripped on init.
 /// Bits are then read from the HIGH end downward (MSB-first).
 pub struct BitReader<'a> {
@@ -811,7 +819,13 @@ impl<'a> BitReader<'a> {
         // SAFETY: `self.ptr > 0` before decrementing implies `self.data.len() >= 8` (set in `new`
         // and maintained monotonically downward), so `self.ptr + 8 <= self.data.len()`.
         self.bit_container = unsafe {
-            u64::from_le(self.data.as_ptr().add(self.ptr).cast::<u64>().read_unaligned())
+            u64::from_le(
+                self.data
+                    .as_ptr()
+                    .add(self.ptr)
+                    .cast::<u64>()
+                    .read_unaligned(),
+            )
         };
     }
 
@@ -841,7 +855,13 @@ impl<'a> BitReader<'a> {
         // SAFETY: Caller guarantees `full_bytes <= 8 <= old_ptr` and `old_ptr + 8 <= data.len()`,
         // so `self.ptr + 8 <= self.data.len()` holds for an unaligned 8-byte read.
         self.bit_container = unsafe {
-            u64::from_le(self.data.as_ptr().add(self.ptr).cast::<u64>().read_unaligned())
+            u64::from_le(
+                self.data
+                    .as_ptr()
+                    .add(self.ptr)
+                    .cast::<u64>()
+                    .read_unaligned(),
+            )
         };
     }
 
@@ -904,9 +924,10 @@ impl<'a> BitReader<'a> {
 
     /// Number of bits still available.
     pub fn bits_left(&self) -> u32 {
+        let ptr_bytes = u32::try_from(self.ptr).unwrap_or(u32::MAX);
         64u32
             .saturating_sub(self.bits_consumed)
-            .saturating_add((self.ptr as u32).saturating_mul(8))
+            .saturating_add(ptr_bytes.saturating_mul(8))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -966,7 +987,8 @@ impl BitWriter {
         self.pending |= val << self.pending_bits;
         self.pending_bits += n;
         if self.pending_bits >= 32 {
-            self.buf.extend_from_slice(&(self.pending as u32).to_le_bytes());
+            self.buf
+                .extend_from_slice(&(self.pending as u32).to_le_bytes());
             self.pending >>= 32;
             self.pending_bits -= 32;
         }
@@ -1047,7 +1069,10 @@ mod tests {
         };
 
         let cases: &[(&[i16], u8)] = &[
-            (&LITERALS_LENGTH_DEFAULT_NORM, LITERALS_LENGTH_DEFAULT_ACCURACY),
+            (
+                &LITERALS_LENGTH_DEFAULT_NORM,
+                LITERALS_LENGTH_DEFAULT_ACCURACY,
+            ),
             (&MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_DEFAULT_ACCURACY),
             (&OFFSET_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY),
             (&[10, 0, 0, 0, 0, 0, 12, -1, 0, -1, 8], 5),

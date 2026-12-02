@@ -181,9 +181,12 @@ impl ParseSink for SequenceCollector<'_> {
             self.invalid = true;
             return;
         };
-        let Some((of_code, of_extra)) =
-            offset_code(offset, lit_len, &mut self.repeat_offsets, self.use_repeat_offsets)
-        else {
+        let Some((of_code, of_extra)) = offset_code(
+            offset,
+            lit_len,
+            &mut self.repeat_offsets,
+            self.use_repeat_offsets,
+        ) else {
             self.invalid = true;
             return;
         };
@@ -263,7 +266,8 @@ impl ParseSink for SequenceCollector<'_> {
                         self.literals.set_len(dst_len + lit_len);
                     }
                 } else {
-                    self.literals.extend_from_slice(&self.data[lit_start..lit_end]);
+                    self.literals
+                        .extend_from_slice(&self.data[lit_start..lit_end]);
                 }
             }
 
@@ -498,9 +502,18 @@ fn validate_sequences(
     std::panic::catch_unwind(|| {
         let mut rep = initial_repeat_offsets;
         let mut dec_fse = DecoderFseTables {
-            ll: prev_fse.ll.as_ref().and_then(|t| saved_encoder_to_decoder(t, 0)),
-            of: prev_fse.of.as_ref().and_then(|t| saved_encoder_to_decoder(t, 1)),
-            ml: prev_fse.ml.as_ref().and_then(|t| saved_encoder_to_decoder(t, 2)),
+            ll: prev_fse
+                .ll
+                .as_ref()
+                .and_then(|t| saved_encoder_to_decoder(t, 0)),
+            of: prev_fse
+                .of
+                .as_ref()
+                .and_then(|t| saved_encoder_to_decoder(t, 1)),
+            ml: prev_fse
+                .ml
+                .as_ref()
+                .and_then(|t| saved_encoder_to_decoder(t, 2)),
         };
         let Ok((decoded, _)) = decode_sequences_with_state(seq_section, &mut rep, &mut dec_fse)
         else {
@@ -549,7 +562,14 @@ fn collect_sequences_into(
         use_repeat_offsets,
         invalid: false,
     };
-    parse_ranges_with_rep(full_data, start, end, finder, repeat_offsets, &mut collector);
+    parse_ranges_with_rep(
+        full_data,
+        start,
+        end,
+        finder,
+        repeat_offsets,
+        &mut collector,
+    );
 
     if collector.invalid {
         collector.literals.clear();
@@ -569,16 +589,44 @@ const LL_SMALL_CODE: [u8; 128] = {
         tbl[i] = i as u8;
         i += 1;
     }
-    tbl[16] = 16; tbl[17] = 16;
-    tbl[18] = 17; tbl[19] = 17;
-    tbl[20] = 18; tbl[21] = 18;
-    tbl[22] = 19; tbl[23] = 19;
-    i = 24; while i < 28 { tbl[i] = 20; i += 1; }
-    i = 28; while i < 32 { tbl[i] = 21; i += 1; }
-    i = 32; while i < 40 { tbl[i] = 22; i += 1; }
-    i = 40; while i < 48 { tbl[i] = 23; i += 1; }
-    i = 48; while i < 64 { tbl[i] = 24; i += 1; }
-    i = 64; while i < 128 { tbl[i] = 25; i += 1; }
+    tbl[16] = 16;
+    tbl[17] = 16;
+    tbl[18] = 17;
+    tbl[19] = 17;
+    tbl[20] = 18;
+    tbl[21] = 18;
+    tbl[22] = 19;
+    tbl[23] = 19;
+    i = 24;
+    while i < 28 {
+        tbl[i] = 20;
+        i += 1;
+    }
+    i = 28;
+    while i < 32 {
+        tbl[i] = 21;
+        i += 1;
+    }
+    i = 32;
+    while i < 40 {
+        tbl[i] = 22;
+        i += 1;
+    }
+    i = 40;
+    while i < 48 {
+        tbl[i] = 23;
+        i += 1;
+    }
+    i = 48;
+    while i < 64 {
+        tbl[i] = 24;
+        i += 1;
+    }
+    i = 64;
+    while i < 128 {
+        tbl[i] = 25;
+        i += 1;
+    }
     tbl
 };
 
@@ -590,17 +638,49 @@ const ML_SMALL_CODE: [u8; 128] = {
         tbl[i] = i as u8;
         i += 1;
     }
-    tbl[32] = 32; tbl[33] = 32;
-    tbl[34] = 33; tbl[35] = 33;
-    tbl[36] = 34; tbl[37] = 34;
-    tbl[38] = 35; tbl[39] = 35;
-    i = 40; while i < 44 { tbl[i] = 36; i += 1; }
-    i = 44; while i < 48 { tbl[i] = 37; i += 1; }
-    i = 48; while i < 56 { tbl[i] = 38; i += 1; }
-    i = 56; while i < 64 { tbl[i] = 39; i += 1; }
-    i = 64; while i < 80 { tbl[i] = 40; i += 1; }
-    i = 80; while i < 96 { tbl[i] = 41; i += 1; }
-    i = 96; while i < 128 { tbl[i] = 42; i += 1; }
+    tbl[32] = 32;
+    tbl[33] = 32;
+    tbl[34] = 33;
+    tbl[35] = 33;
+    tbl[36] = 34;
+    tbl[37] = 34;
+    tbl[38] = 35;
+    tbl[39] = 35;
+    i = 40;
+    while i < 44 {
+        tbl[i] = 36;
+        i += 1;
+    }
+    i = 44;
+    while i < 48 {
+        tbl[i] = 37;
+        i += 1;
+    }
+    i = 48;
+    while i < 56 {
+        tbl[i] = 38;
+        i += 1;
+    }
+    i = 56;
+    while i < 64 {
+        tbl[i] = 39;
+        i += 1;
+    }
+    i = 64;
+    while i < 80 {
+        tbl[i] = 40;
+        i += 1;
+    }
+    i = 80;
+    while i < 96 {
+        tbl[i] = 41;
+        i += 1;
+    }
+    i = 96;
+    while i < 128 {
+        tbl[i] = 42;
+        i += 1;
+    }
     tbl
 };
 
@@ -655,9 +735,12 @@ fn offset_code(
         return None;
     }
     let raw = if use_repeat_offsets {
-        repeat_offset_raw_value(offset, lit_len, repeat_offsets).unwrap_or(offset + 3)
+        match repeat_offset_raw_value(offset, lit_len, repeat_offsets) {
+            Some(v) => v,
+            None => offset.checked_add(3)?,
+        }
     } else {
-        offset + 3
+        offset.checked_add(3)?
     };
     let code = usize::BITS as usize - 1 - raw.leading_zeros() as usize;
     if code >= OFFSET_DEFAULT_NORM.len() {
@@ -713,7 +796,6 @@ fn repeat_offset_raw_value(
     repeat_offsets[0] = offset;
     None
 }
-
 
 struct ChosenFseMode {
     mode: u8,
@@ -1078,11 +1160,14 @@ fn encode_literals_into(
         .map(|t| t.estimate_bits(&freqs).div_ceil(8) + stream_overhead);
 
     let fresh_candidate = if data.len() >= 32 {
-        HuffmanTable::from_frequencies(&freqs).ok().and_then(|table| {
-            let huff_header = write_huffman_header(&table)?;
-            let est = huff_header.len() + table.estimate_bits(&freqs).div_ceil(8) + stream_overhead;
-            Some((table, huff_header, est))
-        })
+        HuffmanTable::from_frequencies(&freqs)
+            .ok()
+            .and_then(|table| {
+                let huff_header = write_huffman_header(&table)?;
+                let est =
+                    huff_header.len() + table.estimate_bits(&freqs).div_ceil(8) + stream_overhead;
+                Some((table, huff_header, est))
+            })
     } else {
         None
     };
@@ -1104,7 +1189,14 @@ fn encode_literals_into(
         };
         if res.is_ok()
             && huff_streams.len() + 2 < data.len()
-            && write_compressed_section_into(3, use_four_streams, data.len(), &[], huff_streams, out)
+            && write_compressed_section_into(
+                3,
+                use_four_streams,
+                data.len(),
+                &[],
+                huff_streams,
+                out,
+            )
         {
             return Ok(None);
         }

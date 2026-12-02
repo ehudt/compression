@@ -4,9 +4,7 @@ pub mod literals;
 pub mod sequences;
 
 use self::literals::decode_literals_into_with_limit;
-use self::sequences::{
-    DecoderFseTables, decode_and_execute_sequences_with_dict,
-};
+use self::sequences::{DecoderFseTables, decode_and_execute_sequences_with_dict};
 use crate::error::{Result, ZstdError};
 use crate::huffman::HuffmanDecodeTable;
 
@@ -139,7 +137,9 @@ pub fn decode_block_with_dict_and_limits(
         0 => {
             // Raw block: data is already uncompressed
             if data.len() > limits.block_max_size {
-                return Err(ZstdError::CorruptData("raw block exceeds block maximum size"));
+                return Err(ZstdError::CorruptData(
+                    "raw block exceeds block maximum size",
+                ));
             }
             let new_len = (output.len() as u64).saturating_add(data.len() as u64);
             if let Some(max_out) = limits.max_output_size
@@ -159,7 +159,9 @@ pub fn decode_block_with_dict_and_limits(
                 return Err(ZstdError::UnexpectedEof);
             }
             if block_size > limits.block_max_size {
-                return Err(ZstdError::CorruptData("RLE block exceeds block maximum size"));
+                return Err(ZstdError::CorruptData(
+                    "RLE block exceeds block maximum size",
+                ));
             }
             let new_len = (output.len() as u64).saturating_add(block_size as u64);
             if let Some(max_out) = limits.max_output_size

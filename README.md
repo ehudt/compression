@@ -1,301 +1,188 @@
 # zstd_rs
 
-A from-scratch implementation of the [Zstandard (zstd)](https://facebook.github.io/zstd/)
-compression algorithm in pure Rust, written without any C dependencies.
+A pure-Rust implementation of the [Zstandard (RFC 8878)](https://datatracker.ietf.org/doc/html/rfc8878)
+compression algorithm, written from scratch with zero C/FFI dependencies.
 
 ## Features
 
-- **Full zstd frame format** — magic number, frame header, window descriptor, content checksum
-- **Huffman-coded literals** — single-stream compressed literals with canonical Huffman codes
-- **FSE-coded sequences** — literal-length, match-length, and offset streams use zstd's predefined FSE tables
-- **RLE and raw literal blocks** — automatic selection for best compression
-- **Multi-block support** — large inputs are split into 128 KiB blocks
-- **Content checksum** — XXHash-32 verification on decompression
-- **Compression levels 1–22** — matching zstd's level conventions
-- **LZ77 match finder** — hash-chain based, wired into sequence generation for compressed blocks
+- **Pure Rust, minimal dependencies** — no C compiler, `libzstd`, or FFI bindings required (default build depends only on `thiserror`); compiles cleanly on `x86_64`, `aarch64`, Windows, macOS, Linux, and `wasm32-unknown-unknown`.
+- **RFC 8878 compliant** — full frame and block format (raw, RLE, and compressed blocks), 1-stream and 4-stream canonical Huffman literals (including treeless reuse), FSE sequences (predefined, RLE, custom compressed, and repeat modes), repeat offsets, and XXHash-64/32 content checksums.
+- **Multi-frame & skippable frames** — seamlessly decodes concatenated zstd frames and skips RFC 8878 §3.1.2 skippable frames (`0x184D2A50..=0x184D2A5F`), with `write_skippable_frame` for emitting custom metadata.
+- **Raw & formatted dictionaries** — supports both raw content prefix dictionaries and RFC 8878 §5 formatted dictionaries (`Dictionary::parse`, pre-populated Huffman/FSE tables, initial repeat offsets, and `Dictionary_ID` validation).
+- **Streaming `Read`/`Write` & buffer-to-buffer APIs** — bounded sliding-window `StreamEncoder`/`StreamDecoder` plus ergonomic `std::io` adapters (`Encoder`, `AutoFinishEncoder`, `Decoder`) and `CompressOptions`/`DecompressOptions` builders.
+- **Full level range (`1..=22`) with SIMD acceleration** — Fast/DFast hash tables (L1–4), row-based Greedy/Lazy/Lazy2 matchers (L5–12) with ARM64 NEON, `x86_64` SSE2, and portable SWAR tag matching, deferred binary-tree `BtLazy2` (L13–15), and dynamic-entropy Optimal BT parsing (L16–22).
+- **Untrusted-input resource limits** — defends against zip bombs and crafted `Frame_Content_Size` headers via capped upfront pre-allocation, configurable `max_window_log` (default 27 / 128 MiB), and `max_output_size` / `decompress_with_limit`.
 
-## Quick start
+## Quick Start
+
+Add `zstd_rs` to your `Cargo.toml` (MSRV: **Rust 1.88**, Edition 2024):
+
+```toml
+[dependencies]
+zstd_rs = "0.1"
+```
+
+### One-shot compression and decompression
 
 ```rust
 use zstd_rs::{compress, decompress};
 
-let original = b"Hello, world! The quick brown fox.";
-let compressed = compress(original, 3)?;
-let decompressed = decompress(&compressed)?;
-assert_eq!(decompressed, original);
+fn main() -> zstd_rs::error::Result<()> {
+    let original = b"Hello, world! Pure-Rust Zstandard compression.";
+    let compressed = compress(original, 3)?;
+    let decompressed = decompress(&compressed)?;
+    assert_eq!(decompressed, original);
+    Ok(())
+}
 ```
 
-## Usage
+### Reusable `Compressor` and `Decompressor` contexts
 
-```bash
-# Compress a file
-cargo run --bin zstd_rs -- compress 3 input.txt output.zst
+Reuse internal match-finder tables and scratch buffers across calls to avoid per-frame allocations:
 
-# Decompress
-cargo run --bin zstd_rs -- decompress output.zst result.txt
+```rust
+use zstd_rs::{Compressor, Decompressor};
+
+fn main() -> zstd_rs::error::Result<()> {
+    let mut comp = Compressor::new();
+    let mut decomp = Decompressor::new();
+    let mut compressed = Vec::new();
+    let mut recovered = Vec::new();
+
+    for payload in [b"first frame payload".as_slice(), b"second frame payload"] {
+        comp.compress_into(payload, 5, &mut compressed)?;
+        decomp.decompress_into(&compressed, &mut recovered)?;
+        assert_eq!(recovered, payload);
+    }
+    Ok(())
+}
 ```
 
-## Running tests
+### Streaming `Encoder` (`Write`) and `Decoder` (`Read`)
 
-```bash
-cargo test              # Unit + integration tests
-cargo bench             # Default Criterion benches, including the squash-style suite
-cargo bench --bench squash  # Squash-style corpus benchmark only
-ZSTD_RS_FULL_BENCHES=1 cargo bench --bench squash  # Exhaustive squash sweep
-cargo run --release --example silesia_bench -- --download  # Silesia corpus comparison + SVG output
-cargo run --example basic
+```rust
+use std::io::{Read, Write};
+use zstd_rs::{CompressOptions, Decoder, DecompressOptions, Encoder};
+
+fn main() -> std::io::Result<()> {
+    let enc_opts = CompressOptions::new()
+        .level(5)
+        .content_checksum(true)
+        .window_log(18);
+
+    let mut encoder = Encoder::with_options(Vec::new(), enc_opts)?;
+    encoder.write_all(b"streaming zstd frame in bounded memory")?;
+    let compressed = encoder.finish()?;
+
+    let dec_opts = DecompressOptions::new()
+        .max_window_log(22)
+        .max_output_size(64 * 1024);
+
+    let mut decoder = Decoder::with_options(&compressed[..], dec_opts);
+    let mut decompressed = Vec::new();
+    decoder.read_to_end(&mut decompressed)?;
+    assert_eq!(decompressed, b"streaming zstd frame in bounded memory");
+    Ok(())
+}
 ```
 
-### Acceptance tests (interoperability with the system `zstd` tool)
+### Dictionary compression and decompression
 
-The acceptance tests in `tests/acceptance.rs` verify round-trip correctness
-against the reference C implementation in both directions:
+```rust
+use zstd_rs::{Dictionary, compress_with_dict, decompress_with_dict};
 
-1. **Our compress → `zstd -d`** — our output must be a valid zstd stream.
-2. **`zstd` compress → our decompress** — we must correctly decode reference output.
+fn main() -> zstd_rs::error::Result<()> {
+    // Accepts either raw prefix bytes or a formatted RFC 8878 §5 dictionary (`zstd --train`).
+    let dict = Dictionary::parse(b"{\"service\":\"billing\",\"region\":\"us-east-1\",\"status\":")?;
+    let record = b"{\"service\":\"billing\",\"region\":\"us-east-1\",\"status\":\"ok\"}";
 
-**Prerequisite:** install the `zstd` CLI (v1.4+).
-
-```bash
-# Debian / Ubuntu
-sudo apt-get install zstd
-
-# macOS
-brew install zstd
-
-# Run acceptance tests only
-cargo test --test acceptance
-
-# Run alongside all other tests
-cargo test
+    let compressed = compress_with_dict(record, 5, &dict)?;
+    let decompressed = decompress_with_dict(&compressed, &dict)?;
+    assert_eq!(decompressed, record);
+    Ok(())
+}
 ```
 
-Tests skip gracefully (with a message) if `zstd` is not found in `PATH`.
+### Bounded decompression (`decompress_with_limit`)
 
-## Profiling
+Protect against zip bombs or oversized untrusted frames:
 
-Profiling is opt-in and has no runtime impact on normal builds. The repo exposes:
+```rust
+use zstd_rs::{compress, decompress_with_limit};
+use zstd_rs::error::ZstdError;
 
-- a `profiling` Cargo feature that compiles in CPU sampling support
-- a `profiling` Cargo profile that keeps release-like optimization while preserving symbols
-
-### Command profiling
-
-Build with profiling support, then pass `--profile-cpu` before the subcommand:
-
-```bash
-cargo run --profile profiling --features profiling -- \
-  --profile-cpu profiles/compress.svg \
-  --profile-repeat 200 \
-  --profile-min-ms 500 \
-  --profile-hz 1000 \
-  compress 3 input.txt output.zst
+fn main() -> zstd_rs::error::Result<()> {
+    let bomb = compress(&vec![0u8; 256 * 1024], 3)?;
+    let err = decompress_with_limit(&bomb, 4096).unwrap_err();
+    assert!(matches!(err, ZstdError::SizeLimit(_)));
+    Ok(())
+}
 ```
 
-The generated file is an SVG flamegraph. When `--profile-cpu` is enabled, the
-CLI behaves more like a microbenchmark harness:
+## Benchmarks (Silesia Corpus)
 
-- it runs one unprofiled warmup iteration first
-- it profiles only the steady-state in-memory loop
-- it keeps running until both `--profile-repeat` and `--profile-min-ms` are satisfied
+Measured on the 12-file **Silesia corpus** (202.1 MiB) on Apple Silicon against `zstd 1.5.7`
+(snapshot from `docs/level-subsystem-baselines.md`):
 
-The final output file is still written only once, from the last measured
-iteration. The same profile capture also writes:
+| Level | `zstd_rs` ratio | `zstd 1.5.7` ratio | Ratio % of Ref | `zstd_rs` comp | `zstd 1.5.7` comp | `zstd_rs` decomp | `zstd 1.5.7` decomp |
+| ----- | ---------------:| ------------------:| --------------:| --------------:| -----------------:| ----------------:| -------------------:|
+| `1`   | `2.846` | `2.892` | `98.4%` | `478.2 MB/s` | `773.5 MB/s` | `1188.4 MB/s` | `958.9 MB/s` |
+| `2`   | `3.002` | `3.054` | `98.3%` | `391.9 MB/s` | `617.2 MB/s` | `1124.0 MB/s` | `895.0 MB/s` |
+| `3`   | `3.145` | `3.201` | `98.3%` | `317.0 MB/s` | `400.4 MB/s` | `1089.7 MB/s` | `859.2 MB/s` |
+| `5`   | `3.366` | `3.372` | `99.8%` | `161.3 MB/s` | `205.1 MB/s` | `1125.5 MB/s` | `797.8 MB/s` |
+| `9`   | `3.559` | `3.581` | `99.4%` | `61.9 MB/s`  | `87.7 MB/s`  | `1263.2 MB/s` | `878.2 MB/s` |
+| `13`  | `3.640` | `3.667` | `99.3%` | `12.9 MB/s`  | `14.9 MB/s`  | `1239.7 MB/s` | `899.8 MB/s` |
+| `16`  | `3.816` | `3.833` | `99.6%` | `6.4 MB/s`   | `7.1 MB/s`   | `1175.3 MB/s` | `896.3 MB/s` |
 
-- `*.folded` — folded stack samples in plain text
-- `*.summary.txt` — a compact textual summary with top leaf symbols, top inclusive symbols, and top stacks
+### Methodology & Reproducing
 
-The default sampling rate is `1000 Hz`. On very small inputs, `--profile-min-ms`
-and `--profile-hz` are often the simplest knobs to turn. If a capture is too
-sparse to be useful, the CLI emits a warning and the summary file records it
-explicitly.
-
-### Test profiling
-
-Set `ZSTD_RS_PROFILE_TESTS` to an output directory. Each integration test writes its
-own profile artifacts as `<test-name>.svg`, `<test-name>.folded`, and
-`<test-name>.summary.txt`:
-
-```bash
-mkdir -p profiles/tests
-ZSTD_RS_PROFILE_TESTS=profiles/tests \
-  cargo test --profile profiling --features profiling --test integration -- --nocapture
-```
-
-### Benchmark profiling
-
-Set `ZSTD_RS_PROFILE_BENCHES=1` to enable Criterion's `pprof` profiler:
-
-```bash
-ZSTD_RS_PROFILE_BENCHES=1 \
-  cargo bench --profile profiling --features profiling
-```
-
-By default, `cargo bench` runs a small signal benchmark intended for quick
-performance checks. It covers four compression/decompression cases on 64 KiB
-inputs:
-
-- `all_zeros` at level 3
-- `repetitive` at level 3
-- `binary_structured` at level 3
-- `random` at level 1
-
-It also includes two round-trip measurements (`repetitive` level 3 and
-`random` level 1) and prints a compression-ratio summary for those timed cases.
-
-Set `ZSTD_RS_FULL_BENCHES=1` to run the exhaustive `1..=22` sweep instead:
-
-```bash
-ZSTD_RS_FULL_BENCHES=1 cargo bench
-```
-
-You can combine both env vars:
-
-```bash
-ZSTD_RS_PROFILE_BENCHES=1 ZSTD_RS_FULL_BENCHES=1 \
-  cargo bench --profile profiling --features profiling
-```
-
-When `ZSTD_RS_PROFILE_BENCHES` is not set, benches run without `pprof`.
-When it is set, each benchmark profile directory gets `flamegraph.svg`,
-`flamegraph.folded`, and `flamegraph.summary.txt`.
-
-### Squash-style benchmark
-
-The repo also includes a dedicated Criterion bench at `benches/squash.rs`
-inspired by the Squash Compression Benchmark / Silesia-style corpus mix. It
-uses synthetic corpora chosen to approximate common data categories instead of
-timing only a few hand-picked samples.
-
-Run the focused suite with:
-
-```bash
-cargo bench --bench squash
-```
-
-The default fast mode uses 64 KiB corpora and benchmarks compression and
-decompression at levels `1`, `3`, `9`, and `19` for these categories:
-
-- `text`
-- `xml`
-- `source_code`
-- `executable`
-- `database`
-- `medical_image`
-- `json`
-- `random`
-
-Before Criterion timing starts, the bench prints a squash-style summary table
-showing corpus name, category, compression level, input size, compressed size,
-and compression ratio.
-
-Set `ZSTD_RS_FULL_BENCHES=1` to switch the suite into its exhaustive mode:
-
-```bash
-ZSTD_RS_FULL_BENCHES=1 cargo bench --bench squash
-```
-
-Full mode increases corpus size to 256 KiB, sweeps all compression levels
-`1..=22`, and adds:
-
-- size-scaling compression measurements at `4 KiB`, `16 KiB`, `64 KiB`, `256 KiB`, and `1 MiB`
-- round-trip benchmarks for every corpus at level `3`
-
-Without `ZSTD_RS_FULL_BENCHES`, the squash suite keeps Criterion settings short
-for quick iteration by reducing sample size and measurement time.
-
-### Silesia benchmark against official `zstd`
-
-For a direct side-by-side comparison with the system `zstd` implementation on
-the Silesia corpus, run:
-
-```bash
-cargo run --release --example silesia_bench -- --download --implementation both
-```
-
-This benchmark:
-
-- caches the Silesia corpus under `~/silesia/`
-- benchmarks both `zstd_rs` and the system `zstd` CLI at levels `1,3,9,19`
-- writes a README-style markdown table to `docs/benchmarks/silesia-comparison.md`
-- writes raw results to `docs/benchmarks/silesia-comparison.json`
-- writes a two-panel SVG comparison chart to `docs/benchmarks/silesia-comparison.svg`
-
-Required host tools:
-
-- Rust toolchain (`cargo`, `rustc`)
-- `zstd` CLI in `PATH` for the official implementation comparison
-- `curl` and `python3` in `PATH` when using `--download`
-
-Useful flags:
-
-```bash
-cargo run --release --example silesia_bench -- \
-  --corpus-dir ~/silesia \
-  --output-dir docs/benchmarks \
-  --implementation both \
-  --levels 1,3,9,19 \
-  --min-bench-ms 1000
-```
-
-Common one-line variants:
-
-```bash
-# Both implementations on the same machine
-cargo run --release --example silesia_bench -- --download --implementation both
-
-# Official zstd only
-cargo run --release --example silesia_bench -- --download --implementation official
-
-# zstd_rs only
-cargo run --release --example silesia_bench -- --download --implementation ours
-```
-
-To benchmark only the official implementation on the same machine:
+To reproduce the comparison locally (requires `zstd` in `PATH`, plus `curl` and `python3` for `--download`):
 
 ```bash
 cargo run --release --example silesia_bench -- \
   --download \
-  --implementation official
+  --implementation both \
+  --levels 1,2,3,5,9,13,16 \
+  --min-bench-ms 200 --warmup-iterations 1 --measure-iterations 1
 ```
 
-## Architecture
+> **Methodology note (in-process vs. CLI):** The `zstd 1.5.7` reference numbers above were
+> captured by `examples/silesia_bench.rs`, which benchmarks `zstd_rs` **in-process on
+> memory buffers** while invoking the system **`zstd` CLI** (`zstd -q -f -<level> <file> -c`
+> and `zstd -q -f -d <file> -c`) per file as a subprocess. Compression ratios are exact
+> apples-to-apples, whereas `zstd 1.5.7` throughput includes subprocess spawn and file I/O
+> overhead (most noticeable during fast decompression). For strict library-to-library
+> throughput comparisons against C `libzstd`, measure both codecs in-process (for example
+> via `zstd-safe` / C FFI) without subprocess overhead.
 
+## Safety & Testing
+
+- **Audited `unsafe` boundaries:** Hot-path `unsafe` blocks (unaligned LE loads/stores, wildcopy loops, NEON/SSE2 tag comparisons, and pre-validated table lookups) carry explicit `// SAFETY:` invariants and have been audited for bounds, provenance, and alignment.
+- **Resource & OOM hardening:** Decoder paths reject invalid magic, reserved bits, corrupt Huffman/FSE headers, out-of-window offsets, truncated streams, and bad checksums cleanly with `ZstdError` — never panicking on untrusted input.
+- **Property-based & coverage-guided fuzzing:**
+  - `tests/proptest_fuzz.rs` runs deterministic `proptest` suites covering arbitrary malformed inputs, round-trips across levels, and differential checks.
+  - `fuzz/` provides three `cargo-fuzz` / libFuzzer targets: `fuzz_decompress` (arbitrary bytes), `fuzz_roundtrip` (arbitrary levels & payloads), and `fuzz_diff_zstd` (differential fuzzing against `zstd`).
+- **Two-way `zstd 1.5.7` interoperability:** `tests/acceptance.rs` tests both `zstd_rs -> zstd -d` and `zstd -> zstd_rs` across edge cases, level sweeps `1..=19`, multi-block streams, concatenated frames, skippable frames, streaming codecs, and raw/formatted dictionaries.
+- **Cross-platform CI:** Automated on Linux (`x86_64`), macOS (`aarch64`), Windows (`x86_64`), and `wasm32-unknown-unknown`.
+
+## CLI & Development Commands
+
+```bash
+# Compress / decompress via the included CLI binary
+cargo run --release --bin zstd_rs -- compress 3 input.txt output.zst
+cargo run --release --bin zstd_rs -- decompress output.zst result.txt
+
+# Run the full test suite (unit, integration, acceptance, proptest, doctests)
+cargo test --release
+
+# Run Criterion microbenchmarks
+cargo bench
+cargo bench --bench squash
 ```
-src/
-  lib.rs            – Public API (compress / decompress / compress_bound)
-  main.rs           – CLI binary
-  frame.rs          – Frame encoder/decoder (magic, header, blocks, checksum)
-  error.rs          – ZstdError enum
-  xxhash.rs         – XXHash-32 (content checksum)
-  huffman.rs        – Huffman coding for literals
-  fse.rs            – Finite State Entropy tables (FSE / tANS)
-  encoder/
-    mod.rs
-    block.rs        – Compressed block encoder (Huffman literals + FSE sequences)
-    lz77.rs         – Hash-chain LZ77 match finder
-  decoder/
-    mod.rs
-    literals.rs     – Literal section decoder (raw / RLE / Huffman)
-    sequences.rs    – Sequence section decoder (FSE)
-  tables/
-    sequences.rs    – Default FSE distribution tables + extra-bits lookup tables
-```
 
-## Compression approach
-
-The encoder now follows the basic zstd compressed-block pipeline:
-
-- parse the block with the hash-chain LZ77 matcher
-- collect literal runs and `(literal_length, match_length, offset)` sequences
-- Huffman-encode the literal section
-- FSE-encode the sequence section with zstd's predefined LL/ML/OF tables
-
-For compatibility and simplicity, the encoder currently emits offsets through
-the non-repeat-offset path and uses predefined FSE tables rather than
-per-block custom tables. If sequence encoding fails validation, the encoder
-falls back to a literals-only block so decompression remains correct.
+Optional CPU flamegraph profiling is available on Unix via `--features profiling` and
+`--profile profiling` (see `docs/benchmarking.md` in the repository for details).
 
 ## License
 
-MIT
+Licensed under the [MIT License](LICENSE).

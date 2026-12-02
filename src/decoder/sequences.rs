@@ -41,7 +41,9 @@ impl SeqFseTable {
         for entry in &src.table {
             let max_next = entry.base_line as usize + (1usize << entry.num_bits);
             if max_next > table_size {
-                return Err(ZstdError::SequenceError("FSE table transition out of bounds"));
+                return Err(ZstdError::SequenceError(
+                    "FSE table transition out of bounds",
+                ));
             }
             let sym = entry.symbol as usize;
             let (base_value, extra_bits) = match ty {
@@ -139,7 +141,9 @@ impl SeqFseTable {
             }
         }
         if total != table_size {
-            return Err(ZstdError::FseError("normalized counts do not sum to table_size"));
+            return Err(ZstdError::FseError(
+                "normalized counts do not sum to table_size",
+            ));
         }
 
         let limit = table_size - high_count;
@@ -644,9 +648,7 @@ fn decode_and_execute_sequences_inner<const HAS_DICT_OR_OFFSET: bool>(
     // `next_out_len <= max_out_len` (block & total limits) and `next_out_len + 32 <= out_cap`.
     let mut fast_limit = out_cap.saturating_sub(WILDCOPY_SLOP).min(max_out_len);
 
-    let mut bit_buf = reader
-        .bit_container()
-        .wrapping_shl(reader.bits_consumed());
+    let mut bit_buf = reader.bit_container().wrapping_shl(reader.bits_consumed());
 
     macro_rules! read_fast {
         ($n:expr) => {{
@@ -761,7 +763,7 @@ fn decode_and_execute_sequences_inner<const HAS_DICT_OR_OFFSET: bool>(
         // Single fused check enforcing block/total output limits AND 32-byte wildcopy slop.
         // RFC 8878 tables bound LL <= 131_071 and ML <= 131_074, so `out_len + seq_out` cannot overflow.
         let seq_out = literal_length + match_length;
-        let next_out_len = out_len + seq_out;
+        let next_out_len = out_len.saturating_add(seq_out);
         if next_out_len > fast_limit {
             if next_out_len > max_out_len {
                 // SAFETY: Bytes `0..out_len` in `output` are all initialized.
@@ -1086,7 +1088,8 @@ fn resolve_sequence_tables(
 ) -> Result<usize> {
     let mut offset = 0;
 
-    let consumed = resolve_mode_table(data, ll_mode, TableType::LiteralLength, &mut prev_tables.ll)?;
+    let consumed =
+        resolve_mode_table(data, ll_mode, TableType::LiteralLength, &mut prev_tables.ll)?;
     offset += consumed;
     let consumed = resolve_mode_table(
         &data[offset..],
@@ -1153,7 +1156,9 @@ fn resolve_mode_table(
                 TableType::MatchLength => 9,
             };
             if accuracy > max_log {
-                return Err(ZstdError::SequenceError("FSE table accuracy_log exceeds max"));
+                return Err(ZstdError::SequenceError(
+                    "FSE table accuracy_log exceeds max",
+                ));
             }
             if let Some(SavedFseTable::Owned(existing)) = slot {
                 existing.rebuild_from_norm(&norm_buf[..norm_len], accuracy, ty)?;
@@ -1344,12 +1349,7 @@ pub fn execute_sequences(
 }
 
 #[inline(always)]
-fn copy_match_unchecked(
-    output: &mut Vec<u8>,
-    cur_len: usize,
-    offset: usize,
-    match_length: usize,
-) {
+fn copy_match_unchecked(output: &mut Vec<u8>, cur_len: usize, offset: usize, match_length: usize) {
     debug_assert!(offset > 0 && offset <= cur_len);
     debug_assert!(cur_len + match_length <= output.capacity());
     // SAFETY: Caller verified `1 <= offset <= cur_len == output.len()` and `execute_sequences`

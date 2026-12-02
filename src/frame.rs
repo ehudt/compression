@@ -8,8 +8,8 @@
 //! # References
 //! - <https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md#frame-concatenation>
 
-use crate::decoder::{DecodeLimits, decode_block_with_dict_and_limits};
 use crate::decoder::sequences::DecoderFseTables;
+use crate::decoder::{DecodeLimits, decode_block_with_dict_and_limits};
 use crate::dict::Dictionary;
 use crate::encoder::MatchConfig;
 use crate::encoder::block::{BlockScratch, EncoderFseTables, encode_block_with_scratch};
@@ -39,8 +39,8 @@ pub fn write_skippable_frame(user_data: &[u8], variant: u8, out: &mut Vec<u8>) -
             "skippable frame variant must be in 0..=15",
         ));
     }
-    let frame_size = u32::try_from(user_data.len())
-        .map_err(|_| ZstdError::SizeLimit(user_data.len() as u64))?;
+    let frame_size =
+        u32::try_from(user_data.len()).map_err(|_| ZstdError::SizeLimit(user_data.len() as u64))?;
     let magic = SKIPPABLE_MAGIC_START + variant as u32;
     out.reserve(8 + user_data.len());
     out.extend_from_slice(&magic.to_le_bytes());
@@ -233,11 +233,7 @@ impl Compressor {
             && !dict_content.is_empty()
             && dict_content.len() > (1usize << effective_cfg.window_log)
         {
-            let needed = dict_content
-                .len()
-                .saturating_sub(1)
-                .ilog2() as usize
-                + 1;
+            let needed = dict_content.len().saturating_sub(1).ilog2() as usize + 1;
             effective_cfg.window_log = needed
                 .max(effective_cfg.window_log)
                 .min(DEFAULT_MAX_WINDOW_LOG as usize);
@@ -255,7 +251,11 @@ impl Compressor {
 
         // Frame Header Descriptor (FHD)
         let content_size = input.len() as u64;
-        let fcs_flag: u8 = if content_size <= u32::MAX as u64 { 2 } else { 3 };
+        let fcs_flag: u8 = if content_size <= u32::MAX as u64 {
+            2
+        } else {
+            3
+        };
         let checksum_flag: u8 = if content_checksum { 1 } else { 0 };
         let dict_id_flag: u8 = if dict_id == 0 {
             0
@@ -482,7 +482,8 @@ impl Decompressor {
 
     /// Return the configured maximum decompressed output size, if any.
     pub fn max_output_size(&self) -> Option<usize> {
-        self.max_output_size.map(|n| n as usize)
+        self.max_output_size
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
     }
 
     /// Decompress a zstd stream (single or concatenated frames, with optional skippable frames)
@@ -509,11 +510,7 @@ impl Decompressor {
     }
 
     /// Decompress a zstd stream using a pre-parsed [`Dictionary`] into a newly allocated `Vec<u8>`.
-    pub fn decompress_with_dict(
-        &mut self,
-        input: &[u8],
-        dict: &Dictionary,
-    ) -> Result<Vec<u8>> {
+    pub fn decompress_with_dict(&mut self, input: &[u8], dict: &Dictionary) -> Result<Vec<u8>> {
         let mut output = Vec::new();
         self.decompress_with_dict_into(input, dict, &mut output)?;
         Ok(output)
@@ -1134,7 +1131,10 @@ mod tests {
         assert_eq!(decode_window_descriptor(0x00), 1024);
         assert_eq!(decode_window_descriptor(0x01), 1024 + 128);
         assert_eq!(decode_window_descriptor(0x07), 1024 + 7 * 128);
-        assert_eq!(decode_window_descriptor((17 << 3) | 1), (1u64 << 27) + (1u64 << 24));
+        assert_eq!(
+            decode_window_descriptor((17 << 3) | 1),
+            (1u64 << 27) + (1u64 << 24)
+        );
         // Max possible descriptor (0xFF): exponent=31, mantissa=7 => must not overflow u64.
         assert_eq!(
             decode_window_descriptor(0xFF),
@@ -1213,7 +1213,10 @@ mod tests {
         for extra in [&[0x01u8][..], &[1, 2, 3], &[0xDE, 0xAD, 0xBE, 0xEF]] {
             let mut bad = f1.clone();
             bad.extend_from_slice(extra);
-            assert!(decompress(&bad).is_err(), "expected error for trailing {extra:?}");
+            assert!(
+                decompress(&bad).is_err(),
+                "expected error for trailing {extra:?}"
+            );
         }
     }
 }

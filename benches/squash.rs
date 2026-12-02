@@ -156,7 +156,10 @@ fn corpus_database(size: usize) -> Vec<u8> {
         let name = format!("record_{:08}", record_id);
         let name_bytes = name.as_bytes();
         buf.extend_from_slice(&name_bytes[..name_bytes.len().min(32)]);
-        buf.extend(std::iter::repeat_n(0x00, 32usize.saturating_sub(name_bytes.len())));
+        buf.extend(std::iter::repeat_n(
+            0x00,
+            32usize.saturating_sub(name_bytes.len()),
+        ));
 
         // Value — slowly changing float-like pattern
         #[allow(clippy::approx_constant)]

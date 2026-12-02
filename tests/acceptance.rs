@@ -360,7 +360,12 @@ fn zstd_to_ours_skewed_multiblock_256_huffman_and_fse() {
 // Phase 3C RFC 8878 Interop: Multi-Frame, Skippable Frames & Dictionaries
 // ═══════════════════════════════════════════════════════════════════════════════
 
-fn zstd_compress_bytes(data: &[u8], level: i32, dict_path: Option<&Path>, extra_args: &[&str]) -> Vec<u8> {
+fn zstd_compress_bytes(
+    data: &[u8],
+    level: i32,
+    dict_path: Option<&Path>,
+    extra_args: &[&str],
+) -> Vec<u8> {
     let raw = TempFile::new(".in");
     let zst = TempFile::new(".zst");
     std::fs::write(raw.path(), data).expect("write input");
@@ -576,7 +581,13 @@ fn interop_formatted_trained_dictionary_two_way_levels_and_errors() {
     let multi_block: Vec<u8> = small.iter().copied().cycle().take(280_000).collect();
 
     for &level in &[1, 3, 5, 9, 13, 16] {
-        for payload in [&b""[..], &b"Z"[..], &small[..], &medium[..], &multi_block[..]] {
+        for payload in [
+            &b""[..],
+            &b"Z"[..],
+            &small[..],
+            &medium[..],
+            &multi_block[..],
+        ] {
             // zstd -D trained.dict -> ours
             let from_zstd = zstd_compress_bytes(payload, level, Some(dict_file.path()), &[]);
             let dec_ours = decompress_with_dict(&from_zstd, &dict).unwrap_or_else(|e| {
@@ -612,10 +623,18 @@ fn interop_formatted_trained_dictionary_two_way_levels_and_errors() {
     let mut concat = Vec::new();
     concat.extend_from_slice(&compress_with_dict(small, 3, &dict).unwrap());
     write_skippable_frame(b"dict-stream-sep", 4, &mut concat).unwrap();
-    concat.extend_from_slice(&zstd_compress_bytes(&medium, 9, Some(dict_file.path()), &[]));
+    concat.extend_from_slice(&zstd_compress_bytes(
+        &medium,
+        9,
+        Some(dict_file.path()),
+        &[],
+    ));
     let mut expected_concat = small.to_vec();
     expected_concat.extend_from_slice(&medium);
-    assert_eq!(decompress_with_dict(&concat, &dict).unwrap(), expected_concat);
+    assert_eq!(
+        decompress_with_dict(&concat, &dict).unwrap(),
+        expected_concat
+    );
     assert_eq!(
         zstd_decompress_bytes(&concat, Some(dict_file.path())),
         expected_concat
@@ -657,7 +676,9 @@ fn zstd_stream_compress_stdin(data: &[u8], level: i32, dict_path: Option<&Path>)
     let mut stdin = child.stdin.take().unwrap();
     let payload = data.to_vec();
     let writer_thread = std::thread::spawn(move || {
-        stdin.write_all(&payload).expect("failed to write stdin to zstd");
+        stdin
+            .write_all(&payload)
+            .expect("failed to write stdin to zstd");
     });
     let out = child.wait_with_output().expect("failed to wait on zstd");
     writer_thread.join().unwrap();

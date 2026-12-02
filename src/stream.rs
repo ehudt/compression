@@ -6,8 +6,8 @@
 //!   [`StreamEncoder`] and [`StreamDecoder`].
 //! - Ergonomic `std::io` adapters: [`Encoder`], [`AutoFinishEncoder`], and [`Decoder`].
 
-use crate::decoder::{DecodeLimits, decode_block_with_dict_and_limits};
 use crate::decoder::sequences::DecoderFseTables;
+use crate::decoder::{DecodeLimits, decode_block_with_dict_and_limits};
 use crate::dict::Dictionary;
 use crate::encoder::MatchConfig;
 use crate::encoder::block::{BlockScratch, EncoderFseTables, encode_block_with_scratch};
@@ -368,7 +368,9 @@ impl StreamEncoder {
     /// fills up; call again with `&input[progress.bytes_read..]`.
     pub fn compress_chunk(&mut self, input: &[u8], output: &mut [u8]) -> Result<StreamProgress> {
         if self.failed {
-            return Err(ZstdError::CorruptData("stream encoder is in a failed state"));
+            return Err(ZstdError::CorruptData(
+                "stream encoder is in a failed state",
+            ));
         }
         if self.finalized {
             return Err(ZstdError::CorruptData(
@@ -433,7 +435,9 @@ impl StreamEncoder {
     /// is smaller than the emitted block.
     pub fn flush(&mut self, output: &mut [u8]) -> Result<usize> {
         if self.failed {
-            return Err(ZstdError::CorruptData("stream encoder is in a failed state"));
+            return Err(ZstdError::CorruptData(
+                "stream encoder is in a failed state",
+            ));
         }
         if self.finalized {
             return Ok(self.drain_pending(output));
@@ -456,7 +460,9 @@ impl StreamEncoder {
     /// Call repeatedly until [`is_finished`](Self::is_finished) returns `true`.
     pub fn finish(&mut self, output: &mut [u8]) -> Result<usize> {
         if self.failed {
-            return Err(ZstdError::CorruptData("stream encoder is in a failed state"));
+            return Err(ZstdError::CorruptData(
+                "stream encoder is in a failed state",
+            ));
         }
 
         let mut written = self.drain_pending(output);
@@ -485,7 +491,8 @@ impl StreamEncoder {
             return 0;
         }
         let n = avail.min(output.len());
-        output[..n].copy_from_slice(&self.pending_out[self.pending_out_pos..self.pending_out_pos + n]);
+        output[..n]
+            .copy_from_slice(&self.pending_out[self.pending_out_pos..self.pending_out_pos + n]);
         self.pending_out_pos += n;
         if self.pending_out_pos == self.pending_out.len() {
             self.pending_out.clear();
@@ -531,7 +538,9 @@ impl StreamEncoder {
             2 => self
                 .pending_out
                 .extend_from_slice(&(self.dict_id as u16).to_le_bytes()),
-            3 => self.pending_out.extend_from_slice(&self.dict_id.to_le_bytes()),
+            3 => self
+                .pending_out
+                .extend_from_slice(&self.dict_id.to_le_bytes()),
             _ => unreachable!(),
         }
 
@@ -602,8 +611,7 @@ impl StreamEncoder {
 
         let block_len = block_end - pos;
         let use_rle = rle_byte.is_some();
-        let use_compressed =
-            !use_rle && meta.is_some() && self.scratch.payload().len() < block_len;
+        let use_compressed = !use_rle && meta.is_some() && self.scratch.payload().len() < block_len;
         let block_type = if use_rle {
             1u32
         } else if use_compressed {
@@ -799,7 +807,9 @@ impl StreamDecoder {
     /// that the stream was not truncated.
     pub fn decompress_chunk(&mut self, input: &[u8], output: &mut [u8]) -> Result<StreamProgress> {
         if matches!(self.state, DecodeState::Failed) {
-            return Err(ZstdError::CorruptData("stream decoder is in a failed state"));
+            return Err(ZstdError::CorruptData(
+                "stream decoder is in a failed state",
+            ));
         }
 
         let mut in_pos = 0usize;
@@ -1105,7 +1115,9 @@ impl StreamDecoder {
                 }
 
                 DecodeState::Failed => {
-                    return Err(ZstdError::CorruptData("stream decoder is in a failed state"));
+                    return Err(ZstdError::CorruptData(
+                        "stream decoder is in a failed state",
+                    ));
                 }
             }
         }
@@ -1120,7 +1132,9 @@ impl StreamDecoder {
     /// with no unread output remaining.
     pub fn finish(&mut self) -> Result<()> {
         if matches!(self.state, DecodeState::Failed) {
-            return Err(ZstdError::CorruptData("stream decoder is in a failed state"));
+            return Err(ZstdError::CorruptData(
+                "stream decoder is in a failed state",
+            ));
         }
         if self.is_at_frame_boundary() {
             Ok(())
@@ -1311,9 +1325,7 @@ impl StreamDecoder {
         })?;
 
         let decoded_len = self.window_buf.len() - block_out_start;
-        frame.frame_decoded_bytes = frame
-            .frame_decoded_bytes
-            .saturating_add(decoded_len as u64);
+        frame.frame_decoded_bytes = frame.frame_decoded_bytes.saturating_add(decoded_len as u64);
         self.total_output_bytes = self.total_output_bytes.saturating_add(decoded_len as u64);
 
         if let Some(expected) = frame.content_size
@@ -1620,7 +1632,10 @@ mod tests {
         // compactions in both StreamEncoder and StreamDecoder.
         let mut data = Vec::with_capacity(512 * 1024);
         for i in 0..(512 * 1024 / 64) {
-            let line = format!("record-{:05}: the quick brown fox jumps over the lazy dog!\n", i % 97);
+            let line = format!(
+                "record-{:05}: the quick brown fox jumps over the lazy dog!\n",
+                i % 97
+            );
             data.extend_from_slice(line.as_bytes());
         }
 

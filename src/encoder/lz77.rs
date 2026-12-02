@@ -1,6 +1,6 @@
 //! LZ77 match-finding for zstd compression.
 //!
-//! Implements Fast/DFast hash tables, NEON/SWAR row-based matchers (Greedy/Lazy/Lazy2),
+//! Implements Fast/DFast hash tables, NEON/SSE2/SWAR row-based matchers (Greedy/Lazy/Lazy2),
 //! binary-tree match finders (BtLazy2), and a dynamic-entropy-priced Optimal DP parser.
 
 use crate::encoder::block::{literal_length_code, match_length_code};
@@ -730,7 +730,10 @@ impl MatchFinder {
         let max_len = (data.len() - pos).min(self.cfg.max_match);
         let len = match_length(data, cand, pos, max_len);
         if len >= self.cfg.min_match {
-            Some(Match { offset: pos - cand, length: len })
+            Some(Match {
+                offset: pos - cand,
+                length: len,
+            })
         } else {
             None
         }
@@ -761,7 +764,10 @@ impl MatchFinder {
                     if len >= self.cfg.min_match {
                         // Keep the short table fresh for later short-match probes.
                         self.hash_table[h_short] = (pos + 1) as u32;
-                        return Some(Match { offset: pos - cand, length: len });
+                        return Some(Match {
+                            offset: pos - cand,
+                            length: len,
+                        });
                     }
                 }
             }
@@ -780,7 +786,10 @@ impl MatchFinder {
         let max_len = (data.len() - pos).min(self.cfg.max_match);
         let len = match_length(data, cand, pos, max_len);
         if len >= self.cfg.min_match {
-            Some(Match { offset: pos - cand, length: len })
+            Some(Match {
+                offset: pos - cand,
+                length: len,
+            })
         } else {
             None
         }
@@ -931,8 +940,7 @@ impl MatchFinder {
             }
             // SAFETY: `common < cmp_limit <= full_data.len() - u` and `cand < u`,
             // so both `cand + common` and `u + common` are `< full_data.len()`.
-            let go_left =
-                unsafe { *data_ptr.add(cand + common) >= *data_ptr.add(u + common) };
+            let go_left = unsafe { *data_ptr.add(cand + common) >= *data_ptr.add(u + common) };
             if go_left {
                 // SAFETY: `larger_write` and `cand_slot` are `< chain.len()`.
                 unsafe {
@@ -962,13 +970,7 @@ impl MatchFinder {
     /// Lazily sort the unsorted prefix of a DUBT hash bucket rooted at `root` (called only when
     /// `root` is marked `DUBT_UNSORTED_MARK`). After returning, `root` is a valid sorted BT root.
     #[inline(never)]
-    fn dubt_sort_bucket(
-        &mut self,
-        full_data: &[u8],
-        pos: usize,
-        root: u32,
-        min_valid_pos: usize,
-    ) {
+    fn dubt_sort_bucket(&mut self, full_data: &[u8], pos: usize, root: u32, min_valid_pos: usize) {
         let mask = self.chain_mask;
         let cap = self.cfg.search_depth().min(128);
         let mut unsorted = [0u32; 128];
@@ -1108,8 +1110,14 @@ impl MatchFinder {
                 let off = pos - cand;
                 if best_len == 0
                     || prefer_match(
-                        Match { offset: off, length: block_common },
-                        Match { offset: best_off, length: best_len },
+                        Match {
+                            offset: off,
+                            length: block_common,
+                        },
+                        Match {
+                            offset: best_off,
+                            length: best_len,
+                        },
                     )
                 {
                     best_len = block_common;
@@ -1428,19 +1436,16 @@ impl MatchFinder {
 
         let max_offset = self.window_size;
         let nice_len = self.cfg.target_length.max(64).min(max_len);
-        let mut matches = match_tags_16_nibble(&row.tags, tag)
-            .rotate_right((head * 4) as u32);
+        let mut matches = TagMatches16::new(&row.tags, tag, head);
 
         let mut best_len = 0usize;
         let mut best_off = 0usize;
         let mut best_off_bits = 0i32;
 
-        if matches != 0 {
+        if !matches.is_empty() {
             let mut tail_off = min_len - 4;
             let mut tail4 = load_u32(data, pos + tail_off);
-            while matches != 0 {
-                let rel = (matches.trailing_zeros() >> 2) as usize;
-                matches &= matches - 1;
+            while let Some(rel) = matches.next_rel() {
                 let slot = (head + rel) & 15;
                 // SAFETY: `slot < 16 == row.entries.len()`.
                 let cand_pos = unsafe { *row.entries.get_unchecked(slot) } as usize;
@@ -1635,15 +1640,12 @@ impl MatchFinder {
             // SAFETY: `row_idx < (1 << self.row_log) <= self.rows16.len()`.
             let row = unsafe { self.rows16.get_unchecked_mut(row_idx) };
             let head = row.head as usize;
-            let mut matches = match_tags_16_nibble(&row.tags, tag)
-                .rotate_right((head * 4) as u32);
+            let mut matches = TagMatches16::new(&row.tags, tag, head);
 
-            if matches != 0 {
+            if !matches.is_empty() {
                 let needle = load_u32(data, pos);
                 let mut best_end_byte = 0u8;
-                while matches != 0 {
-                    let rel = (matches.trailing_zeros() >> 2) as usize;
-                    matches &= matches - 1;
+                while let Some(rel) = matches.next_rel() {
                     let slot = (head + rel) & 15;
                     // SAFETY: `slot < 16`.
                     let cand_pos = unsafe { *row.entries.get_unchecked(slot) } as usize;
@@ -1667,8 +1669,14 @@ impl MatchFinder {
                     if len > best_len
                         && (best_len == 0
                             || prefer_match(
-                                Match { offset: off, length: len },
-                                Match { offset: best_off, length: best_len },
+                                Match {
+                                    offset: off,
+                                    length: len,
+                                },
+                                Match {
+                                    offset: best_off,
+                                    length: best_len,
+                                },
                             ))
                     {
                         best_len = len;
@@ -1727,8 +1735,14 @@ impl MatchFinder {
                     if len > best_len
                         && (best_len == 0
                             || prefer_match(
-                                Match { offset: off, length: len },
-                                Match { offset: best_off, length: best_len },
+                                Match {
+                                    offset: off,
+                                    length: len,
+                                },
+                                Match {
+                                    offset: best_off,
+                                    length: best_len,
+                                },
                             ))
                     {
                         best_len = len;
@@ -1916,10 +1930,58 @@ impl MatchFinder {
     }
 }
 
+/// Rotated match-mask iterator over a 16-slot row starting at `head`.
+///
+/// Uses a 64-bit nibble mask on `aarch64` NEON (`vshrn_n_u16`, avoiding two horizontal adds)
+/// and a direct 16-bit bitmask on `x86_64` SSE2 (`_mm_movemask_epi8`) and portable SWAR.
+#[derive(Clone, Copy)]
+struct TagMatches16 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    mask: u64,
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    mask: u16,
+}
+
+impl TagMatches16 {
+    #[inline(always)]
+    fn new(tags: &[u8; 16], tag: u8, head: usize) -> Self {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            Self {
+                mask: match_tags_16_nibble(tags, tag).rotate_right(((head & 15) * 4) as u32),
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            Self {
+                mask: match_tags_16(tags, tag).rotate_right((head & 15) as u32),
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn is_empty(self) -> bool {
+        self.mask == 0
+    }
+
+    #[inline(always)]
+    fn next_rel(&mut self) -> Option<usize> {
+        if self.mask == 0 {
+            return None;
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let rel = (self.mask.trailing_zeros() >> 2) as usize;
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        let rel = self.mask.trailing_zeros() as usize;
+        self.mask &= self.mask - 1;
+        Some(rel)
+    }
+}
+
 /// Compare 16 tag bytes in parallel against `tag`, returning a 64-bit mask where bit `4*i` is 1 iff `tags[i] == tag`.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline(always)]
 fn match_tags_16_nibble(tags: &[u8; 16], tag: u8) -> u64 {
-    #[cfg(target_arch = "aarch64")]
     // SAFETY: `tags` is a valid `&[u8; 16]`, so NEON `vld1q_u8` reads 16 valid bytes.
     unsafe {
         use std::arch::aarch64::*;
@@ -1928,25 +1990,40 @@ fn match_tags_16_nibble(tags: &[u8; 16], tag: u8) -> u64 {
         let nibbles = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
         vget_lane_u64(vreinterpret_u64_u8(nibbles), 0) & 0x1111_1111_1111_1111
     }
+}
 
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let m = match_tags_16(tags, tag);
-        let mut out = 0u64;
-        let mut bits = m as u32;
-        while bits != 0 {
-            let lane = bits.trailing_zeros() as usize;
-            out |= 1u64 << (lane * 4);
-            bits &= bits - 1;
+/// Portable SWAR fallback for `match_tags_16`, comparing 16 tag bytes in two 64-bit words.
+#[cfg_attr(
+    any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    ),
+    allow(dead_code)
+)]
+#[inline(always)]
+fn match_tags_16_swar(tags: &[u8; 16], tag: u8) -> u16 {
+    let mut mask = 0u16;
+    let spread = 0x0101_0101_0101_0101u64.wrapping_mul(tag as u64);
+    for half in 0..2usize {
+        let word = u64::from_le_bytes(tags[half * 8..half * 8 + 8].try_into().unwrap());
+        let x = word ^ spread;
+        // Borrow/carry-free exact per-byte zero detection: `(b & 0x7F) + 0x7F` never carries
+        // out of a byte lane, and sets bit 7 iff `b & 0x7F != 0`.
+        let mut eq =
+            !(((x & 0x7F7F_7F7F_7F7F_7F7F) + 0x7F7F_7F7F_7F7F_7F7F) | x) & 0x8080_8080_8080_8080;
+        while eq != 0 {
+            let lane = (eq.trailing_zeros() >> 3) as usize;
+            mask |= 1u16 << (half * 8 + lane);
+            eq &= eq - 1;
         }
-        out
     }
+    mask
 }
 
 /// Compare 16 tag bytes in parallel against `tag`, returning a 16-bit bitmask of matching lanes.
 #[inline(always)]
 fn match_tags_16(tags: &[u8; 16], tag: u8) -> u16 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     // SAFETY: `tags` and `BIT_MASK` are valid 16-byte arrays for NEON `vld1q_u8`.
     unsafe {
         use std::arch::aarch64::*;
@@ -1959,21 +2036,22 @@ fn match_tags_16(tags: &[u8; 16], tag: u8) -> u16 {
         lo | (hi << 8)
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    // SAFETY: `tags` is a valid `&[u8; 16]` for unaligned 128-bit load `_mm_loadu_si128`,
+    // and `target_feature = "sse2"` guarantees SSE2 intrinsics are available.
+    unsafe {
+        use std::arch::x86_64::*;
+        let v = _mm_loadu_si128(tags.as_ptr().cast::<__m128i>());
+        let eq = _mm_cmpeq_epi8(v, _mm_set1_epi8(tag as i8));
+        _mm_movemask_epi8(eq) as u16
+    }
+
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )))]
     {
-        let mut mask = 0u16;
-        let spread = 0x0101_0101_0101_0101u64.wrapping_mul(tag as u64);
-        for half in 0..2usize {
-            let word = u64::from_le_bytes(tags[half * 8..half * 8 + 8].try_into().unwrap());
-            let x = word ^ spread;
-            let mut eq = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
-            while eq != 0 {
-                let lane = (eq.trailing_zeros() >> 3) as usize;
-                mask |= 1u16 << (half * 8 + lane);
-                eq &= eq - 1;
-            }
-        }
-        mask
+        match_tags_16_swar(tags, tag)
     }
 }
 
@@ -1995,13 +2073,7 @@ fn load_u64(data: &[u8], pos: usize) -> u64 {
 ///
 /// Used by prefix-bounded BT traversal so already-verified prefix bytes are skipped.
 #[inline(always)]
-fn match_length_from(
-    data: &[u8],
-    a: usize,
-    b: usize,
-    start_len: usize,
-    max_len: usize,
-) -> usize {
+fn match_length_from(data: &[u8], a: usize, b: usize, start_len: usize, max_len: usize) -> usize {
     let mut len = start_len;
     while len + 8 <= max_len {
         let diff = load_u64(data, a + len) ^ load_u64(data, b + len);
@@ -2243,7 +2315,10 @@ fn probe_rep_offset_u32(
     }
     let max_len = (end - pos).min(max_match);
     let len = match_length(data, cand, pos, max_len);
-    Some(Match { offset, length: len })
+    Some(Match {
+        offset,
+        length: len,
+    })
 }
 
 /// Probe a single candidate repeat offset at `pos`, returning a match if length >= 4.
@@ -2427,7 +2502,9 @@ fn parse_ranges_greedy_generic(
                 finder.row_insert(data, pos);
                 Some((rm, true))
             } else {
-                let hash_m = finder.row_find_match(data, pos).filter(|m| m.length >= min_match);
+                let hash_m = finder
+                    .row_find_match(data, pos)
+                    .filter(|m| m.length >= min_match);
                 pick_best_candidate(hash_m, Some(rm))
             }
         } else {
@@ -2804,14 +2881,30 @@ fn parse_ranges_lazy(
 ) {
     if finder.cfg.min_match == 5 {
         match (finder.row_width_log == 4, max_lookahead) {
-            (true, 1) => parse_ranges_lazy_m5::<true, 1>(full_data, start, end, finder, initial_rep, sink),
-            (true, _) => parse_ranges_lazy_m5::<true, 2>(full_data, start, end, finder, initial_rep, sink),
-            (false, 1) => parse_ranges_lazy_m5::<false, 1>(full_data, start, end, finder, initial_rep, sink),
-            (false, _) => parse_ranges_lazy_m5::<false, 2>(full_data, start, end, finder, initial_rep, sink),
+            (true, 1) => {
+                parse_ranges_lazy_m5::<true, 1>(full_data, start, end, finder, initial_rep, sink)
+            }
+            (true, _) => {
+                parse_ranges_lazy_m5::<true, 2>(full_data, start, end, finder, initial_rep, sink)
+            }
+            (false, 1) => {
+                parse_ranges_lazy_m5::<false, 1>(full_data, start, end, finder, initial_rep, sink)
+            }
+            (false, _) => {
+                parse_ranges_lazy_m5::<false, 2>(full_data, start, end, finder, initial_rep, sink)
+            }
         }
         return;
     }
-    parse_ranges_lazy_generic(full_data, start, end, finder, initial_rep, sink, max_lookahead);
+    parse_ranges_lazy_generic(
+        full_data,
+        start,
+        end,
+        finder,
+        initial_rep,
+        sink,
+        max_lookahead,
+    );
 }
 
 fn parse_ranges_lazy_m5<const ROW16: bool, const MAX_LA: usize>(
@@ -2882,14 +2975,8 @@ fn parse_ranges_lazy_m5<const ROW16: bool, const MAX_LA: usize>(
                     break;
                 }
                 let cand_word = load_u64(data, cand_pos);
-                let rep_m = probe_rep_offset_u32(
-                    data,
-                    cand_pos,
-                    end,
-                    rep[0],
-                    max_match,
-                    cand_word as u32,
-                );
+                let rep_m =
+                    probe_rep_offset_u32(data, cand_pos, end, rep[0], max_match, cand_word as u32);
                 let cand_choice = if let Some(rm) = rep_m {
                     if rm.length >= early_accept {
                         if ROW16 {
@@ -3255,7 +3342,9 @@ fn parse_ranges_optimal(
     let max_match = finder.cfg.max_match;
 
     if !finder.opt_prices.has_dynamic_lits {
-        finder.opt_prices.seed_lits_from_block(&full_data[start..end]);
+        finder
+            .opt_prices
+            .seed_lits_from_block(&full_data[start..end]);
     }
     let prices = finder.opt_prices.clone();
     let ll0_price = prices.ll_price(0);
@@ -3514,7 +3603,14 @@ fn parse_ranges_optimal(
             let (reps, rep_cnt, best_rep_len, best_rep_off) =
                 probe_opt_repcodes(data, abs_pos, rem, rep_i, lits_i, window_size);
             if best_rep_len >= sufficient_len {
-                backtrack_emit(anchor, cur, dp, &mut scratch.path, &mut lit_start, &mut sink);
+                backtrack_emit(
+                    anchor,
+                    cur,
+                    dp,
+                    &mut scratch.path,
+                    &mut lit_start,
+                    &mut sink,
+                );
                 if lit_start < abs_pos {
                     sink.literals(lit_start, abs_pos);
                 }
@@ -3541,7 +3637,14 @@ fn parse_ranges_optimal(
             };
             if bt_best >= sufficient_len {
                 let long_m = *scratch.cand_buf.last().unwrap();
-                backtrack_emit(anchor, cur, dp, &mut scratch.path, &mut lit_start, &mut sink);
+                backtrack_emit(
+                    anchor,
+                    cur,
+                    dp,
+                    &mut scratch.path,
+                    &mut lit_start,
+                    &mut sink,
+                );
                 if lit_start < abs_pos {
                     sink.literals(lit_start, abs_pos);
                 }
@@ -3707,7 +3810,10 @@ mod tests {
             assert_eq!(cfg.hash_log, hlog, "hash_log mismatch at level {level}");
             assert_eq!(cfg.search_log, slog, "search_log mismatch at level {level}");
             assert_eq!(cfg.min_match, mml, "min_match mismatch at level {level}");
-            assert_eq!(cfg.target_length, tlen, "target_length mismatch at level {level}");
+            assert_eq!(
+                cfg.target_length, tlen,
+                "target_length mismatch at level {level}"
+            );
         }
     }
 
@@ -3774,7 +3880,10 @@ mod tests {
         //            0       8       16
 
         // min_match=3: a 4-byte match qualifies.
-        let cfg3 = MatchConfig { min_match: 3, ..MatchConfig::for_level(1) };
+        let cfg3 = MatchConfig {
+            min_match: 3,
+            ..MatchConfig::for_level(1)
+        };
         let mut finder3 = MatchFinder::new(&cfg3);
 
         // First lookup inserts pos=0; no prior entry → no match.
@@ -3787,10 +3896,17 @@ mod tests {
         // pos=16 finds pos=8 (the new hash-table head), NOT pos=0 (would need chain).
         let m2 = finder3.lookup_fast(data, 16);
         assert!(m2.is_some());
-        assert_eq!(m2.unwrap().offset, 8, "fast should only find the most-recent entry (no chain)");
+        assert_eq!(
+            m2.unwrap().offset,
+            8,
+            "fast should only find the most-recent entry (no chain)"
+        );
 
         // min_match=7: a 4-byte match is too short → rejected.
-        let cfg7 = MatchConfig { min_match: 7, ..MatchConfig::for_level(1) };
+        let cfg7 = MatchConfig {
+            min_match: 7,
+            ..MatchConfig::for_level(1)
+        };
         let mut finder7 = MatchFinder::new(&cfg7);
         finder7.lookup_fast(data, 0);
         assert!(
@@ -3812,28 +3928,43 @@ mod tests {
         // pos=32: different 4-byte prefix but same 8-byte prefix as pos=16
         data[32..40].copy_from_slice(b"ABCDEFGH");
 
-        let cfg = MatchConfig { min_match: 4, ..MatchConfig::for_level(3) }; // DFast
+        let cfg = MatchConfig {
+            min_match: 4,
+            ..MatchConfig::for_level(3)
+        }; // DFast
         let mut finder = MatchFinder::new(&cfg);
 
         // Insert pos=0; no prior entries → no match.
         assert!(finder.lookup_dfast(&data, 0).is_none());
         // pos=16 should match pos=0 via long table.
         let m = finder.lookup_dfast(&data, 16);
-        assert!(m.is_some(), "dfast should find 8-byte match from long table");
+        assert!(
+            m.is_some(),
+            "dfast should find 8-byte match from long table"
+        );
         assert_eq!(m.unwrap().offset, 16);
     }
 
     #[test]
     fn test_optimal_reconstructs_original() {
         // BtOpt parse must reconstruct the original bytes exactly.
-        let data: Vec<u8> = b"abcdefghijklmnop".iter().cycle().take(512).cloned().collect();
+        let data: Vec<u8> = b"abcdefghijklmnop"
+            .iter()
+            .cycle()
+            .take(512)
+            .cloned()
+            .collect();
         let cfg = MatchConfig::for_level(16); // BtOpt
         let events = parse(&data, &cfg);
         let mut out = Vec::new();
         for e in &events {
             match e {
                 Event::Literals(s, end) => out.extend_from_slice(&data[*s..*end]),
-                Event::Match { pos: _, offset, length } => {
+                Event::Match {
+                    pos: _,
+                    offset,
+                    length,
+                } => {
                     let src = out.len() - offset;
                     for i in 0..*length {
                         let b = out[src + i];
@@ -3866,7 +3997,11 @@ mod tests {
         for e in &events {
             match e {
                 Event::Literals(s, end) => out.extend_from_slice(&data[*s..*end]),
-                Event::Match { pos: _, offset, length } => {
+                Event::Match {
+                    pos: _,
+                    offset,
+                    length,
+                } => {
                     let src = out.len() - offset;
                     for i in 0..*length {
                         let b = out[src + i];
@@ -3880,11 +4015,23 @@ mod tests {
         // Verify the optimal parser finds meaningful matches (more match bytes than literals).
         let match_bytes: usize = events
             .iter()
-            .filter_map(|e| if let Event::Match { length, .. } = e { Some(*length) } else { None })
+            .filter_map(|e| {
+                if let Event::Match { length, .. } = e {
+                    Some(*length)
+                } else {
+                    None
+                }
+            })
             .sum();
         let lit_bytes: usize = events
             .iter()
-            .filter_map(|e| if let Event::Literals(s, end) = e { Some(end - s) } else { None })
+            .filter_map(|e| {
+                if let Event::Literals(s, end) = e {
+                    Some(end - s)
+                } else {
+                    None
+                }
+            })
             .sum();
         assert!(
             match_bytes > lit_bytes,
@@ -3896,7 +4043,10 @@ mod tests {
     fn test_bt_finds_match_on_repetitive_data() {
         // BT should find matches in repetitive data, just like greedy.
         let data: Vec<u8> = b"abcdefgh".iter().cycle().take(256).cloned().collect();
-        let cfg = MatchConfig { min_match: 4, ..MatchConfig::for_level(13) };
+        let cfg = MatchConfig {
+            min_match: 4,
+            ..MatchConfig::for_level(13)
+        };
         let mut finder = MatchFinder::new(&cfg);
         let full_data_len = data.len();
         let data_slice = &data[..full_data_len];
@@ -3950,14 +4100,23 @@ mod tests {
     #[test]
     fn test_bt_reconstructs_original() {
         // Full parse via BtLazy2 must reconstruct the original bytes.
-        let data: Vec<u8> = b"abcdefghijklmnop".iter().cycle().take(512).cloned().collect();
+        let data: Vec<u8> = b"abcdefghijklmnop"
+            .iter()
+            .cycle()
+            .take(512)
+            .cloned()
+            .collect();
         let cfg = MatchConfig::for_level(13); // BtLazy2
         let events = parse(&data, &cfg);
         let mut out = Vec::new();
         for e in &events {
             match e {
                 Event::Literals(s, end) => out.extend_from_slice(&data[*s..*end]),
-                Event::Match { pos: _, offset, length } => {
+                Event::Match {
+                    pos: _,
+                    offset,
+                    length,
+                } => {
                     let src = out.len() - offset;
                     for i in 0..*length {
                         let b = out[src + i];
@@ -3972,25 +4131,49 @@ mod tests {
     #[test]
     fn test_prefer_match_same_length_smaller_offset() {
         // Same length, smaller offset → prefer new (fewer offset bits).
-        let old = Match { offset: 1000, length: 10 };
-        let new = Match { offset: 4, length: 10 };
+        let old = Match {
+            offset: 1000,
+            length: 10,
+        };
+        let new = Match {
+            offset: 4,
+            length: 10,
+        };
         assert!(prefer_match(new, old), "smaller offset should be preferred");
     }
 
     #[test]
     fn test_prefer_match_longer_same_offset() {
         // Longer match, same offset → prefer new.
-        let old = Match { offset: 100, length: 8 };
-        let new = Match { offset: 100, length: 12 };
-        assert!(prefer_match(new, old), "longer match at same offset should be preferred");
+        let old = Match {
+            offset: 100,
+            length: 8,
+        };
+        let new = Match {
+            offset: 100,
+            length: 12,
+        };
+        assert!(
+            prefer_match(new, old),
+            "longer match at same offset should be preferred"
+        );
     }
 
     #[test]
     fn test_prefer_match_slight_length_gain_huge_offset() {
         // +1 length but offset jumps from 8 to 1_000_000 (many more offset bits) → prefer old.
-        let old = Match { offset: 8, length: 10 };
-        let new = Match { offset: 1_000_000, length: 11 };
-        assert!(!prefer_match(new, old), "huge offset penalty should outweigh +1 length");
+        let old = Match {
+            offset: 8,
+            length: 10,
+        };
+        let new = Match {
+            offset: 1_000_000,
+            length: 11,
+        };
+        assert!(
+            !prefer_match(new, old),
+            "huge offset penalty should outweigh +1 length"
+        );
     }
 
     #[test]
@@ -4011,13 +4194,16 @@ mod tests {
         data.extend_from_slice(pattern);
 
         let greedy_cfg = MatchConfig::for_level(5); // Greedy
-        let lazy2_cfg = MatchConfig::for_level(8);  // Lazy2
+        let lazy2_cfg = MatchConfig::for_level(8); // Lazy2
 
         let greedy_events = parse(&data, &greedy_cfg);
         let lazy2_events = parse(&data, &lazy2_cfg);
 
         let count_matches = |events: &[Event]| {
-            events.iter().filter(|e| matches!(e, Event::Match { .. })).count()
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Match { .. }))
+                .count()
         };
 
         // Lazy2 should find at least as many matches (and typically more/longer ones).
@@ -4026,7 +4212,11 @@ mod tests {
         for e in &greedy_events {
             match e {
                 Event::Literals(s, end) => greedy_out.extend_from_slice(&data[*s..*end]),
-                Event::Match { pos: _, offset, length } => {
+                Event::Match {
+                    pos: _,
+                    offset,
+                    length,
+                } => {
                     let src = greedy_out.len() - offset;
                     for i in 0..*length {
                         let b = greedy_out[src + i];
@@ -4041,7 +4231,11 @@ mod tests {
         for e in &lazy2_events {
             match e {
                 Event::Literals(s, end) => lazy2_out.extend_from_slice(&data[*s..*end]),
-                Event::Match { pos: _, offset, length } => {
+                Event::Match {
+                    pos: _,
+                    offset,
+                    length,
+                } => {
                     let src = lazy2_out.len() - offset;
                     for i in 0..*length {
                         let b = lazy2_out[src + i];
@@ -4053,7 +4247,10 @@ mod tests {
         assert_eq!(lazy2_out, data, "lazy2 must reconstruct original");
 
         // Both should find some matches on repetitive data.
-        assert!(count_matches(&lazy2_events) > 0, "lazy2 should find matches");
+        assert!(
+            count_matches(&lazy2_events) > 0,
+            "lazy2 should find matches"
+        );
     }
 
     #[test]
@@ -4072,7 +4269,11 @@ mod tests {
         for e in &events {
             match e {
                 Event::Literals(s, end) => out.extend_from_slice(&data[*s..*end]),
-                Event::Match { pos: _, offset, length } => {
+                Event::Match {
+                    pos: _,
+                    offset,
+                    length,
+                } => {
                     let src = out.len() - offset;
                     for i in 0..*length {
                         let b = out[src + i];
@@ -4081,7 +4282,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(out, data, "target_length early-accept must reconstruct original");
+        assert_eq!(
+            out, data,
+            "target_length early-accept must reconstruct original"
+        );
     }
 
     #[test]
@@ -4137,5 +4341,83 @@ mod tests {
             has_cross_block_match,
             "expected at least one match spanning block boundary"
         );
+    }
+
+    #[test]
+    fn test_match_tags_16_parity_with_swar() {
+        let test_tags: &[u8] = &[0x00, 0x01, 0x7E, 0x7F, 0x80, 0x81, 0xAA, 0xFE, 0xFF];
+        let mut cases: Vec<[u8; 16]> = vec![
+            [0x00; 16],
+            [0xFF; 16],
+            [0x80; 16],
+            [
+                0x00, 0x01, 0x7F, 0x80, 0x81, 0xAA, 0xFE, 0xFF, 0xFF, 0xFE, 0xAA, 0x81, 0x80, 0x7F,
+                0x01, 0x00,
+            ],
+        ];
+        // Single matching lane for every lane 0..16
+        for lane in 0..16 {
+            let mut arr = [0x11u8; 16];
+            arr[lane] = 0x80;
+            cases.push(arr);
+        }
+        // Pseudo-random rows covering high-bit tags (0x80..=0xFF) and zeros
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        for _ in 0..64 {
+            let mut arr = [0u8; 16];
+            for slot in &mut arr {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *slot = (state >> 56) as u8;
+            }
+            cases.push(arr);
+        }
+
+        for tags in &cases {
+            for &tag in test_tags {
+                let mut expected = 0u16;
+                for (lane, &b) in tags.iter().enumerate() {
+                    if b == tag {
+                        expected |= 1u16 << lane;
+                    }
+                }
+                assert_eq!(
+                    match_tags_16_swar(tags, tag),
+                    expected,
+                    "SWAR mismatch for tag={tag:#x} tags={tags:?}"
+                );
+                assert_eq!(
+                    match_tags_16(tags, tag),
+                    expected,
+                    "SIMD/active match_tags_16 mismatch for tag={tag:#x} tags={tags:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_tag_matches_16_rotation_and_order() {
+        let tags: [u8; 16] = [
+            0x80, 0x00, 0x80, 0xFF, 0x00, 0x80, 0x7F, 0x80, 0x00, 0x80, 0xFF, 0x80, 0x00, 0x00,
+            0x80, 0xFF,
+        ];
+        for tag in [0x00u8, 0x7F, 0x80, 0xAA, 0xFF] {
+            for head in 0..16usize {
+                let expected: Vec<usize> = (0..16usize)
+                    .filter(|&rel| tags[(head + rel) & 15] == tag)
+                    .collect();
+                let mut iter = TagMatches16::new(&tags, tag, head);
+                assert_eq!(iter.is_empty(), expected.is_empty());
+                let mut got = Vec::new();
+                while let Some(rel) = iter.next_rel() {
+                    got.push(rel);
+                }
+                assert_eq!(
+                    got, expected,
+                    "TagMatches16 mismatch for tag={tag:#x}, head={head}"
+                );
+            }
+        }
     }
 }

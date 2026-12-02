@@ -2,9 +2,29 @@
 name = "zstd_rs"
 version = "0.1.0"
 edition = "2024"
-description = "A from-scratch implementation of the Zstandard (zstd) compression algorithm in Rust"
+rust-version = "1.88"
+description = "A pure-Rust implementation of the Zstandard (RFC 8878) compression algorithm"
 license = "MIT"
 authors = ["zstd_rs contributors"]
+readme = "README.md"
+repository = "https://github.com/ehudt/compression"
+documentation = "https://docs.rs/zstd_rs"
+keywords = ["zstd", "zstandard", "compression", "pure-rust", "lz77"]
+categories = ["compression"]
+exclude = [
+    ".codex/",
+    ".github/",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "campaigns.tsv",
+    "docs/",
+    "fuzz/",
+    "ideas.md",
+    "lzw.py",
+    "results.tsv",
+    "results_progress_tp_vs_ratio.svg",
+    "scripts/",
+]
 
 [features]
 default = []

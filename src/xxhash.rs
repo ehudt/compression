@@ -83,7 +83,10 @@ impl XxHash64 {
         let (chunks, remainder) = data.as_chunks::<32>();
         for chunk in chunks {
             self.v1 = round64(self.v1, u64::from_le_bytes(chunk[0..8].try_into().unwrap()));
-            self.v2 = round64(self.v2, u64::from_le_bytes(chunk[8..16].try_into().unwrap()));
+            self.v2 = round64(
+                self.v2,
+                u64::from_le_bytes(chunk[8..16].try_into().unwrap()),
+            );
             self.v3 = round64(
                 self.v3,
                 u64::from_le_bytes(chunk[16..24].try_into().unwrap()),
@@ -275,7 +278,9 @@ mod tests {
 
     #[test]
     fn test_streaming_xxhash64_matches_oneshot() {
-        let data: Vec<u8> = (0usize..4097).map(|i| ((i * 31 + 17) & 0xFF) as u8).collect();
+        let data: Vec<u8> = (0usize..4097)
+            .map(|i| ((i * 31 + 17) & 0xFF) as u8)
+            .collect();
         for len in [0, 1, 3, 7, 15, 31, 32, 33, 63, 64, 65, 255, 1000, 4097] {
             let slice = &data[..len];
             let expected = xxhash32(slice, 0);

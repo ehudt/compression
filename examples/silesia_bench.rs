@@ -175,9 +175,9 @@ impl Config {
                     levels = parse_levels(&value)?;
                 }
                 "--files" => {
-                    let value = args
-                        .next()
-                        .ok_or_else(|| "--files requires a comma-separated list of file names".to_string())?;
+                    let value = args.next().ok_or_else(|| {
+                        "--files requires a comma-separated list of file names".to_string()
+                    })?;
                     file_filter = value
                         .split(',')
                         .map(str::trim)
@@ -197,9 +197,9 @@ impl Config {
                     let value = args
                         .next()
                         .ok_or_else(|| "--warmup-iterations requires a number".to_string())?;
-                    warmup_iterations = value
-                        .parse::<usize>()
-                        .map_err(|_| format!("--warmup-iterations must be a non-negative integer: {value}"))?;
+                    warmup_iterations = value.parse::<usize>().map_err(|_| {
+                        format!("--warmup-iterations must be a non-negative integer: {value}")
+                    })?;
                 }
                 "--measure-iterations" => {
                     let value = args

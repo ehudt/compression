@@ -49,9 +49,7 @@ impl Dictionary {
     /// a formatted dictionary and returns [`ZstdError::InvalidDictionary`] if malformed.
     /// Otherwise, it is treated as a raw content dictionary with `id() == 0`.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() >= 4
-            && u32::from_le_bytes(bytes[0..4].try_into().unwrap()) == DICT_MAGIC
-        {
+        if bytes.len() >= 4 && u32::from_le_bytes(bytes[0..4].try_into().unwrap()) == DICT_MAGIC {
             Self::from_formatted(bytes)
         } else {
             Ok(Self::from_raw(bytes))
@@ -103,18 +101,16 @@ impl Dictionary {
         // 2. Offset FSE table (RFC 8878 §5 order: OF -> ML -> LL; max accuracy_log = 8)
         let mut norm_buf = [0i16; 256];
         let (of_len, of_acc, of_consumed) =
-            read_distribution_table_into(&bytes[pos..], &mut norm_buf).map_err(|_| {
-                ZstdError::InvalidDictionary("invalid dictionary offset FSE table")
-            })?;
+            read_distribution_table_into(&bytes[pos..], &mut norm_buf)
+                .map_err(|_| ZstdError::InvalidDictionary("invalid dictionary offset FSE table"))?;
         if of_acc > 8 {
             return Err(ZstdError::InvalidDictionary(
                 "dictionary offset FSE accuracy_log exceeds 8",
             ));
         }
         let of_norm = &norm_buf[..of_len];
-        let of_decode = SavedFseTable::from_of_norm_shared(of_norm, of_acc).map_err(|_| {
-            ZstdError::InvalidDictionary("invalid dictionary offset FSE symbols")
-        })?;
+        let of_decode = SavedFseTable::from_of_norm_shared(of_norm, of_acc)
+            .map_err(|_| ZstdError::InvalidDictionary("invalid dictionary offset FSE symbols"))?;
         let of_ctable = FseCTable::from_norm(of_norm, of_acc).map_err(|_| {
             ZstdError::InvalidDictionary("failed to build dictionary offset encode table")
         })?;
@@ -166,12 +162,14 @@ impl Dictionary {
         }
         let rep0 = usize::try_from(u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()))
             .map_err(|_| ZstdError::InvalidDictionary("dictionary repeat offset overflow"))?;
-        let rep1 =
-            usize::try_from(u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()))
-                .map_err(|_| ZstdError::InvalidDictionary("dictionary repeat offset overflow"))?;
-        let rep2 =
-            usize::try_from(u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().unwrap()))
-                .map_err(|_| ZstdError::InvalidDictionary("dictionary repeat offset overflow"))?;
+        let rep1 = usize::try_from(u32::from_le_bytes(
+            bytes[pos + 4..pos + 8].try_into().unwrap(),
+        ))
+        .map_err(|_| ZstdError::InvalidDictionary("dictionary repeat offset overflow"))?;
+        let rep2 = usize::try_from(u32::from_le_bytes(
+            bytes[pos + 8..pos + 12].try_into().unwrap(),
+        ))
+        .map_err(|_| ZstdError::InvalidDictionary("dictionary repeat offset overflow"))?;
         pos += 12;
 
         // 6. Content (remaining bytes)

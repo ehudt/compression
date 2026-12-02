@@ -117,12 +117,17 @@ pub fn decode_literals_into_with_limit<'a>(
                 // < 6.0 bits/symbol and the block has enough literals to amortize table build
                 // (or entries2 is already cached from a previous block for treeless reuse).
                 let min_regen = if decode_table.has_x2() { 512 } else { 2048 };
-                let use_x2 =
-                    regen_size >= min_regen && bitstream_data.len() * 4 < regen_size * 3;
+                let use_x2 = regen_size >= min_regen && bitstream_data.len() * 4 < regen_size * 3;
                 if use_x2 {
                     decode_table.ensure_x2();
                 }
-                decode_four_streams_into(bitstream_data, decode_table, regen_size, use_x2, scratch)?;
+                decode_four_streams_into(
+                    bitstream_data,
+                    decode_table,
+                    regen_size,
+                    use_x2,
+                    scratch,
+                )?;
             } else {
                 decode_table.decode_stream_into(bitstream_data, regen_size, scratch)?;
             }
