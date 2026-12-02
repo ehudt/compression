@@ -17,8 +17,9 @@ use zstd_rs::tables::sequences::{
     MATCH_LENGTH_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY, OFFSET_DEFAULT_NORM,
 };
 use zstd_rs::{
-    DICT_MAGIC, Decompressor, Dictionary, compress, compress_with_dict, decompress,
-    decompress_with_dict, decompress_with_dict_and_limit, decompress_with_limit,
+    CompressOptions, DICT_MAGIC, Decoder, DecompressOptions, Decompressor, Dictionary, Encoder,
+    StreamDecoder, compress, compress_with_dict, decompress, decompress_with_dict,
+    decompress_with_dict_and_limit, decompress_with_limit,
 };
 
 const FUZZ_MAX_OUTPUT: usize = 2 * 1024 * 1024;
@@ -325,5 +326,94 @@ proptest! {
         prop_assert!(out.status.success());
         let decoded = decompress(&out.stdout).expect("our decompress must decode zstd output");
         prop_assert_eq!(decoded, data);
+    }
+}
+
+proptest! {
+    /// Randomized chunked streaming round-trip across arbitrary write/read chunk sizes,
+    /// window logs, checksum/pledged modes, and mid-stream flushes.
+    #[test]
+    fn prop_streaming_chunked_roundtrip(
+        data in structured_or_random_bytes(48 * 1024),
+        level in prop::sample::select(vec![1i32, 3, 5, 9, 13, 16]),
+        window_log in 12usize..=18,
+        checksum in any::<bool>(),
+        use_pledged in any::<bool>(),
+        write_chunk in prop::sample::select(vec![1usize, 3, 7, 64, 1024, 16384]),
+        read_chunk in prop::sample::select(vec![1usize, 3, 7, 64, 1024, 16384]),
+        flush_interval in 0usize..=4,
+    ) {
+        use std::io::{Read, Write};
+
+        let mut opts = CompressOptions::new()
+            .level(level)
+            .window_log(window_log)
+            .content_checksum(checksum);
+        if use_pledged {
+            opts = opts.pledged_src_size(data.len() as u64);
+        }
+
+        let mut enc = Encoder::with_options(Vec::new(), opts).expect("encoder init");
+        for (i, chunk) in data.chunks(write_chunk).enumerate() {
+            enc.write_all(chunk).expect("write_all");
+            if flush_interval > 0 && (i + 1).is_multiple_of(flush_interval) {
+                enc.flush().expect("flush");
+            }
+        }
+        let compressed = enc.finish().expect("finish");
+
+        // Decode via Decoder<R> using read_chunk-sized reads.
+        let mut dec = Decoder::new(&compressed[..]);
+        let mut out = Vec::with_capacity(data.len());
+        let mut buf = vec![0u8; read_chunk];
+        loop {
+            let n = dec.read(&mut buf).expect("read");
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        prop_assert_eq!(&out, &data);
+
+        // Whole-slice decode must also agree byte-for-byte.
+        prop_assert_eq!(decompress(&compressed).expect("whole-slice decode"), data);
+    }
+
+    /// Arbitrary mutated/truncated/random bytes fed chunk-by-chunk into StreamDecoder must
+    /// never panic or exceed `FUZZ_MAX_OUTPUT`.
+    #[test]
+    fn prop_streaming_decoder_untrusted_chunks_never_panic(
+        input in prop::collection::vec(any::<u8>(), 0..=2048),
+        in_chunk in 1usize..=64,
+        out_chunk in 1usize..=64,
+    ) {
+        let mut dec = StreamDecoder::with_options(
+            DecompressOptions::new().max_output_size(FUZZ_MAX_OUTPUT),
+        );
+        let mut out = vec![0u8; out_chunk];
+        let mut ok = true;
+        for chunk in input.chunks(in_chunk) {
+            let mut pos = 0;
+            while pos < chunk.len() || dec.pending_output_len() > 0 {
+                match dec.decompress_chunk(&chunk[pos..], &mut out) {
+                    Ok(p) => {
+                        pos += p.bytes_read;
+                        if p.bytes_read == 0 && p.bytes_written == 0 {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok {
+            let _ = dec.finish();
+        }
     }
 }

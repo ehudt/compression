@@ -16,6 +16,7 @@ use crate::encoder::block::{BlockScratch, EncoderFseTables, encode_block_with_sc
 use crate::encoder::lz77::MatchFinder;
 use crate::error::{Result, ZstdError};
 use crate::huffman::HuffmanDecodeTable;
+use crate::stream::{CompressOptions, DecompressOptions};
 use crate::xxhash::xxhash32;
 use std::cell::RefCell;
 
@@ -55,7 +56,7 @@ pub const DEFAULT_MAX_WINDOW_LOG: u8 = 27;
 pub const MAX_WINDOW_LOG: u8 = 31;
 
 /// Maximum block size (128 KiB).
-const MAX_BLOCK_SIZE: usize = 128 * 1024;
+pub(crate) const MAX_BLOCK_SIZE: usize = 128 * 1024;
 
 /// Maximum ratio of initial pre-allocation to compressed input size for untrusted headers.
 const MAX_INITIAL_PREALLOC_RATIO: u64 = 64;
@@ -163,6 +164,43 @@ impl Compressor {
         Ok(out)
     }
 
+    /// Compress `input` using [`CompressOptions`], reusing this compressor's buffers.
+    pub fn compress_with_options(
+        &mut self,
+        input: &[u8],
+        options: &CompressOptions,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(input.len() / 2 + 64);
+        self.compress_with_options_into(input, options, &mut out)?;
+        Ok(out)
+    }
+
+    /// Compress `input` using [`CompressOptions`] into `out` (cleared first).
+    pub fn compress_with_options_into(
+        &mut self,
+        input: &[u8],
+        options: &CompressOptions,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if let Some(pledged) = options.get_pledged_src_size()
+            && pledged != input.len() as u64
+        {
+            return Err(ZstdError::CorruptData(
+                "input size does not match pledged source size",
+            ));
+        }
+        let cfg = options.resolve_config()?;
+        out.clear();
+        self.compress_with_config_and_dict_inner(
+            input,
+            &cfg,
+            options.has_content_checksum(),
+            options.get_dictionary(),
+            options.get_window_log().is_some(),
+            out,
+        )
+    }
+
     fn compress_with_config_and_dict_into(
         &mut self,
         input: &[u8],
@@ -171,15 +209,30 @@ impl Compressor {
         dict: Option<&Dictionary>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        self.compress_with_config_and_dict_inner(input, cfg, content_checksum, dict, false, out)
+    }
+
+    fn compress_with_config_and_dict_inner(
+        &mut self,
+        input: &[u8],
+        cfg: &MatchConfig,
+        content_checksum: bool,
+        dict: Option<&Dictionary>,
+        explicit_window_log: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         out.reserve(input.len() / 2 + 64);
 
         let dict_id = dict.map_or(0, Dictionary::id);
         let dict_content = dict.map_or(&[][..], Dictionary::content);
 
         // Ensure window_log covers dictionary prefix content (up to DEFAULT_MAX_WINDOW_LOG)
-        // so dictionary matches remain within the declared frame window.
+        // when window_log was not explicitly overridden by the caller.
         let mut effective_cfg = cfg.clone();
-        if !dict_content.is_empty() && dict_content.len() > (1usize << effective_cfg.window_log) {
+        if !explicit_window_log
+            && !dict_content.is_empty()
+            && dict_content.len() > (1usize << effective_cfg.window_log)
+        {
             let needed = dict_content
                 .len()
                 .saturating_sub(1)
@@ -189,6 +242,13 @@ impl Compressor {
                 .max(effective_cfg.window_log)
                 .min(DEFAULT_MAX_WINDOW_LOG as usize);
         }
+        let window_size = 1usize << effective_cfg.window_log;
+        let block_max_size = window_size.min(MAX_BLOCK_SIZE);
+        let dict_prefix = if dict_content.len() > window_size {
+            &dict_content[dict_content.len() - window_size..]
+        } else {
+            dict_content
+        };
 
         // Magic
         out.extend_from_slice(&MAGIC.to_le_bytes());
@@ -251,18 +311,18 @@ impl Compressor {
                 ([1usize, 4, 8], EncoderFseTables::default(), None)
             };
 
-        let (full_data, data_start): (&[u8], usize) = if dict_content.is_empty() {
+        let (full_data, data_start): (&[u8], usize) = if dict_prefix.is_empty() {
             (input, 0)
         } else {
             self.dict_buf.clear();
-            let total_len = dict_content
+            let total_len = dict_prefix
                 .len()
                 .checked_add(input.len())
                 .ok_or(ZstdError::SizeLimit(u64::MAX))?;
             self.dict_buf.reserve(total_len);
-            self.dict_buf.extend_from_slice(dict_content);
+            self.dict_buf.extend_from_slice(dict_prefix);
             self.dict_buf.extend_from_slice(input);
-            (&self.dict_buf, dict_content.len())
+            (&self.dict_buf, dict_prefix.len())
         };
 
         // Reuse or allocate frame-scoped MatchFinder (clamping table sizes for small inputs).
@@ -289,7 +349,7 @@ impl Compressor {
         // Encode blocks
         let mut pos = data_start;
         while pos < full_data.len() {
-            let block_end = (pos + MAX_BLOCK_SIZE).min(full_data.len());
+            let block_end = (pos + block_max_size).min(full_data.len());
             let block_data = &full_data[pos..block_end];
             let is_last = block_end == full_data.len();
 
@@ -478,6 +538,37 @@ impl Decompressor {
             output,
         )
     }
+
+    /// Decompress a zstd stream using [`DecompressOptions`] into a newly allocated `Vec<u8>`.
+    pub fn decompress_with_options(
+        &mut self,
+        input: &[u8],
+        options: &DecompressOptions,
+    ) -> Result<Vec<u8>> {
+        let mut output = Vec::new();
+        self.decompress_with_options_into(input, options, &mut output)?;
+        Ok(output)
+    }
+
+    /// Decompress a zstd stream using [`DecompressOptions`] into `output` (cleared first).
+    pub fn decompress_with_options_into(
+        &mut self,
+        input: &[u8],
+        options: &DecompressOptions,
+        output: &mut Vec<u8>,
+    ) -> Result<()> {
+        output.clear();
+        decompress_stream_into(
+            input,
+            options.get_dictionary(),
+            &mut self.fse_tables,
+            &mut self.prev_huff,
+            &mut self.lit_scratch,
+            options.get_max_window_log(),
+            options.get_max_output_size().map(|n| n as u64),
+            output,
+        )
+    }
 }
 
 thread_local! {
@@ -526,7 +617,7 @@ pub fn compress_with_config(
     })
 }
 
-fn repeated_byte(data: &[u8]) -> Option<u8> {
+pub(crate) fn repeated_byte(data: &[u8]) -> Option<u8> {
     let (&first, rest) = data.split_first()?;
     let repeated_word = u64::from_ne_bytes([first; 8]);
     let (chunks, remainder) = rest.as_chunks::<8>();

@@ -5,7 +5,8 @@
 //!   zstd_rs [--profile-cpu <output.svg>] [--profile-repeat <count>] [--profile-min-ms <ms>] [--profile-hz <hz>] decompress <input> <output>
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter};
 use std::process;
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,14 @@ fn main() {
             } else {
                 print_usage_and_exit(program);
             };
+
+            if (in_path == "-" || out_path == "-") && parsed.profile_output.is_none() {
+                if let Err(e) = stream_compress(level, in_path, out_path) {
+                    eprintln!("Compression error: {e}");
+                    process::exit(1);
+                }
+                return;
+            }
 
             let input = fs::read(in_path).unwrap_or_else(|e| {
                 eprintln!("Cannot read {in_path}: {e}");
@@ -65,6 +74,14 @@ fn main() {
             let in_path = &parsed.positionals[0];
             let out_path = &parsed.positionals[1];
 
+            if (in_path == "-" || out_path == "-") && parsed.profile_output.is_none() {
+                if let Err(e) = stream_decompress(in_path, out_path) {
+                    eprintln!("Decompression error: {e}");
+                    process::exit(1);
+                }
+                return;
+            }
+
             let input = fs::read(in_path).unwrap_or_else(|e| {
                 eprintln!("Cannot read {in_path}: {e}");
                 process::exit(1);
@@ -95,6 +112,40 @@ fn main() {
             process::exit(1);
         }
     }
+}
+
+fn stream_compress(level: i32, in_path: &str, out_path: &str) -> io::Result<()> {
+    let mut reader: Box<dyn io::Read> = if in_path == "-" {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(BufReader::new(File::open(in_path)?))
+    };
+    let writer: Box<dyn io::Write> = if out_path == "-" {
+        Box::new(io::stdout().lock())
+    } else {
+        Box::new(BufWriter::new(File::create(out_path)?))
+    };
+    let mut encoder = zstd_rs::Encoder::new(writer, level)?;
+    io::copy(&mut reader, &mut encoder)?;
+    encoder.finish()?;
+    Ok(())
+}
+
+fn stream_decompress(in_path: &str, out_path: &str) -> io::Result<()> {
+    let reader: Box<dyn io::Read> = if in_path == "-" {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(BufReader::new(File::open(in_path)?))
+    };
+    let mut writer: Box<dyn io::Write> = if out_path == "-" {
+        Box::new(io::stdout().lock())
+    } else {
+        Box::new(BufWriter::new(File::create(out_path)?))
+    };
+    let mut decoder = zstd_rs::Decoder::new(reader);
+    io::copy(&mut decoder, &mut writer)?;
+    writer.flush()?;
+    Ok(())
 }
 
 #[derive(Debug)]

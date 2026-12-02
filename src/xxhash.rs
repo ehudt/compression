@@ -14,6 +14,120 @@ const PRIME64_3: u64 = 0x165667B19E3779F9;
 const PRIME64_4: u64 = 0x85EBCA77C2B2AE63;
 const PRIME64_5: u64 = 0x27D4EB2F165667C5;
 
+/// Incremental XXHash-64 hasher for streaming zstd content checksums.
+///
+/// Matches [`xxhash32`] bit-for-bit regardless of how input is chunked across
+/// [`update`](Self::update) calls.
+#[derive(Debug, Clone)]
+pub struct XxHash64 {
+    seed: u64,
+    total_len: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    v4: u64,
+    buf: [u8; 32],
+    buf_len: usize,
+}
+
+impl XxHash64 {
+    /// Create a new incremental XXHash-64 state with the given `seed`.
+    pub fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            total_len: 0,
+            v1: seed.wrapping_add(PRIME64_1).wrapping_add(PRIME64_2),
+            v2: seed.wrapping_add(PRIME64_2),
+            v3: seed,
+            v4: seed.wrapping_sub(PRIME64_1),
+            buf: [0u8; 32],
+            buf_len: 0,
+        }
+    }
+
+    /// Reset the hasher state for a new message with `seed`.
+    pub fn reset(&mut self, seed: u64) {
+        self.seed = seed;
+        self.total_len = 0;
+        self.v1 = seed.wrapping_add(PRIME64_1).wrapping_add(PRIME64_2);
+        self.v2 = seed.wrapping_add(PRIME64_2);
+        self.v3 = seed;
+        self.v4 = seed.wrapping_sub(PRIME64_1);
+        self.buf_len = 0;
+    }
+
+    /// Feed `data` into the running hash.
+    pub fn update(&mut self, mut data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+
+        if self.buf_len + data.len() < 32 {
+            self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+            self.buf_len += data.len();
+            return;
+        }
+
+        if self.buf_len > 0 {
+            let take = 32 - self.buf_len;
+            self.buf[self.buf_len..32].copy_from_slice(&data[..take]);
+            self.v1 = round64(self.v1, read_u64_le(&self.buf, 0));
+            self.v2 = round64(self.v2, read_u64_le(&self.buf, 8));
+            self.v3 = round64(self.v3, read_u64_le(&self.buf, 16));
+            self.v4 = round64(self.v4, read_u64_le(&self.buf, 24));
+            data = &data[take..];
+            self.buf_len = 0;
+        }
+
+        let (chunks, remainder) = data.as_chunks::<32>();
+        for chunk in chunks {
+            self.v1 = round64(self.v1, u64::from_le_bytes(chunk[0..8].try_into().unwrap()));
+            self.v2 = round64(self.v2, u64::from_le_bytes(chunk[8..16].try_into().unwrap()));
+            self.v3 = round64(
+                self.v3,
+                u64::from_le_bytes(chunk[16..24].try_into().unwrap()),
+            );
+            self.v4 = round64(
+                self.v4,
+                u64::from_le_bytes(chunk[24..32].try_into().unwrap()),
+            );
+        }
+
+        if !remainder.is_empty() {
+            self.buf[..remainder.len()].copy_from_slice(remainder);
+            self.buf_len = remainder.len();
+        }
+    }
+
+    /// Finalize and return the 64-bit XXHash-64 digest without modifying the state.
+    pub fn digest(&self) -> u64 {
+        let mut h64 = if self.total_len >= 32 {
+            let mut h = self
+                .v1
+                .rotate_left(1)
+                .wrapping_add(self.v2.rotate_left(7))
+                .wrapping_add(self.v3.rotate_left(12))
+                .wrapping_add(self.v4.rotate_left(18));
+            h = merge_round(h, self.v1);
+            h = merge_round(h, self.v2);
+            h = merge_round(h, self.v3);
+            merge_round(h, self.v4)
+        } else {
+            self.seed.wrapping_add(PRIME64_5)
+        };
+
+        h64 = h64.wrapping_add(self.total_len);
+        finalize_tail(h64, &self.buf[..self.buf_len])
+    }
+
+    /// Finalize and return the lower 32 bits used for zstd frame content checksums.
+    #[inline]
+    pub fn digest32(&self) -> u32 {
+        self.digest() as u32
+    }
+}
+
 /// Compute the lower 32 bits of XXHash-64 of `data` with the given `seed`.
 ///
 /// This is the value zstd stores as its 4-byte content checksum.
@@ -21,42 +135,8 @@ pub fn xxhash32(data: &[u8], seed: u64) -> u32 {
     xxhash64(data, seed) as u32
 }
 
-fn xxhash64(data: &[u8], seed: u64) -> u64 {
-    let len = data.len();
-    let mut input = data;
-    let mut h64: u64;
-
-    if len >= 32 {
-        let mut v1 = seed.wrapping_add(PRIME64_1).wrapping_add(PRIME64_2);
-        let mut v2 = seed.wrapping_add(PRIME64_2);
-        let mut v3 = seed;
-        let mut v4 = seed.wrapping_sub(PRIME64_1);
-
-        let (chunks, remainder) = input.as_chunks::<32>();
-        for chunk in chunks {
-            v1 = round64(v1, u64::from_le_bytes(chunk[0..8].try_into().unwrap()));
-            v2 = round64(v2, u64::from_le_bytes(chunk[8..16].try_into().unwrap()));
-            v3 = round64(v3, u64::from_le_bytes(chunk[16..24].try_into().unwrap()));
-            v4 = round64(v4, u64::from_le_bytes(chunk[24..32].try_into().unwrap()));
-        }
-        input = remainder;
-
-        h64 = v1
-            .rotate_left(1)
-            .wrapping_add(v2.rotate_left(7))
-            .wrapping_add(v3.rotate_left(12))
-            .wrapping_add(v4.rotate_left(18));
-
-        h64 = merge_round(h64, v1);
-        h64 = merge_round(h64, v2);
-        h64 = merge_round(h64, v3);
-        h64 = merge_round(h64, v4);
-    } else {
-        h64 = seed.wrapping_add(PRIME64_5);
-    }
-
-    h64 = h64.wrapping_add(len as u64);
-
+#[inline(always)]
+fn finalize_tail(mut h64: u64, mut input: &[u8]) -> u64 {
     // Consume remaining 8-byte chunks
     while input.len() >= 8 {
         let k = round64(0, read_u64_le(input, 0));
@@ -94,6 +174,44 @@ fn xxhash64(data: &[u8], seed: u64) -> u64 {
     h64 ^= h64 >> 32;
 
     h64
+}
+
+fn xxhash64(data: &[u8], seed: u64) -> u64 {
+    let len = data.len();
+    let mut input = data;
+    let mut h64: u64;
+
+    if len >= 32 {
+        let mut v1 = seed.wrapping_add(PRIME64_1).wrapping_add(PRIME64_2);
+        let mut v2 = seed.wrapping_add(PRIME64_2);
+        let mut v3 = seed;
+        let mut v4 = seed.wrapping_sub(PRIME64_1);
+
+        let (chunks, remainder) = input.as_chunks::<32>();
+        for chunk in chunks {
+            v1 = round64(v1, u64::from_le_bytes(chunk[0..8].try_into().unwrap()));
+            v2 = round64(v2, u64::from_le_bytes(chunk[8..16].try_into().unwrap()));
+            v3 = round64(v3, u64::from_le_bytes(chunk[16..24].try_into().unwrap()));
+            v4 = round64(v4, u64::from_le_bytes(chunk[24..32].try_into().unwrap()));
+        }
+        input = remainder;
+
+        h64 = v1
+            .rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18));
+
+        h64 = merge_round(h64, v1);
+        h64 = merge_round(h64, v2);
+        h64 = merge_round(h64, v3);
+        h64 = merge_round(h64, v4);
+    } else {
+        h64 = seed.wrapping_add(PRIME64_5);
+    }
+
+    h64 = h64.wrapping_add(len as u64);
+    finalize_tail(h64, input)
 }
 
 #[inline(always)]
@@ -153,5 +271,25 @@ mod tests {
         let data: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
         let h = xxhash32(&data, 0);
         assert_eq!(h, xxhash32(&data, 0));
+    }
+
+    #[test]
+    fn test_streaming_xxhash64_matches_oneshot() {
+        let data: Vec<u8> = (0usize..4097).map(|i| ((i * 31 + 17) & 0xFF) as u8).collect();
+        for len in [0, 1, 3, 7, 15, 31, 32, 33, 63, 64, 65, 255, 1000, 4097] {
+            let slice = &data[..len];
+            let expected = xxhash32(slice, 0);
+            for chunk_size in [1, 2, 3, 7, 16, 31, 32, 33, 64, 500] {
+                let mut h = XxHash64::new(0);
+                for chunk in slice.chunks(chunk_size) {
+                    h.update(chunk);
+                }
+                assert_eq!(
+                    h.digest32(),
+                    expected,
+                    "streaming mismatch for len={len}, chunk_size={chunk_size}"
+                );
+            }
+        }
     }
 }

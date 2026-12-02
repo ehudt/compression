@@ -28,11 +28,12 @@
 //! | Module | Purpose |
 //! |--------|---------|
 //! | [`frame`] | Frame header encoding/decoding |
+//! | [`stream`] | Streaming codecs (`StreamEncoder`/`StreamDecoder`), options, and `std::io` adapters (`Encoder`/`Decoder`) |
 //! | [`encoder`] | Block encoder (LZ77 + literals/sequences packing) |
 //! | [`decoder`] | Block decoder (literals + sequence execution) |
 //! | [`fse`] | Finite State Entropy coding |
 //! | [`huffman`] | Huffman coding for literals |
-//! | [`xxhash`] | XXHash-32 content checksum |
+//! | [`xxhash`] | XXHash-64/32 content checksum |
 //! | [`error`] | Error types |
 
 pub mod decoder;
@@ -43,6 +44,7 @@ pub mod frame;
 pub mod fse;
 pub mod huffman;
 pub mod profiling;
+pub mod stream;
 pub mod tables;
 pub mod xxhash;
 
@@ -51,6 +53,10 @@ use crate::error::Result;
 pub use crate::frame::{
     Compressor, DEFAULT_MAX_WINDOW_LOG, Decompressor, MAX_WINDOW_LOG, SKIPPABLE_MAGIC_END,
     SKIPPABLE_MAGIC_START, write_skippable_frame,
+};
+pub use crate::stream::{
+    AutoFinishEncoder, CompressOptions, Decoder, DecompressOptions, Encoder, StreamDecoder,
+    StreamEncoder, StreamProgress,
 };
 
 /// Compress `data` at the given level (1–22).

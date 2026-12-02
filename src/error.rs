@@ -49,3 +49,14 @@ pub enum ZstdError {
 }
 
 pub type Result<T> = std::result::Result<T, ZstdError>;
+
+impl From<ZstdError> for std::io::Error {
+    fn from(err: ZstdError) -> Self {
+        let kind = match err {
+            ZstdError::UnexpectedEof => std::io::ErrorKind::UnexpectedEof,
+            ZstdError::InvalidLevel(_) => std::io::ErrorKind::InvalidInput,
+            _ => std::io::ErrorKind::InvalidData,
+        };
+        std::io::Error::new(kind, err)
+    }
+}

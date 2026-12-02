@@ -14,14 +14,15 @@
 //! rather than failing, so the test suite remains usable in environments
 //! without the tool.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zstd_rs::error::ZstdError;
 use zstd_rs::{
-    Dictionary, compress, compress_with_dict, decompress, decompress_with_dict,
-    write_skippable_frame,
+    CompressOptions, Decoder, DecompressOptions, Dictionary, Encoder, compress, compress_with_dict,
+    decompress, decompress_with_dict, write_skippable_frame,
 };
 
 // ── Utilities ────────────────────────────────────────────────────────────────
@@ -636,4 +637,171 @@ fn interop_formatted_trained_dictionary_two_way_levels_and_errors() {
         Err(ZstdError::DictionaryMismatch { expected, actual })
             if expected == dict.id() && actual == other_dict.id()
     ));
+}
+
+// ── Phase 3D: Streaming Interop with System `zstd` ───────────────────────────
+
+/// Run `zstd` over stdin -> stdout so it emits genuine streaming (no-FCS) frames.
+fn zstd_stream_compress_stdin(data: &[u8], level: i32, dict_path: Option<&Path>) -> Vec<u8> {
+    let mut cmd = Command::new("zstd");
+    cmd.args([&format!("-{level}"), "--stdout", "-q", "-c"]);
+    if let Some(dp) = dict_path {
+        cmd.arg("-D").arg(dp);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn zstd");
+    let mut stdin = child.stdin.take().unwrap();
+    let payload = data.to_vec();
+    let writer_thread = std::thread::spawn(move || {
+        stdin.write_all(&payload).expect("failed to write stdin to zstd");
+    });
+    let out = child.wait_with_output().expect("failed to wait on zstd");
+    writer_thread.join().unwrap();
+    assert!(
+        out.status.success(),
+        "zstd stdin compress failed (level {level}): {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+#[test]
+fn interop_streaming_encoder_to_zstd_and_zstd_stdin_to_decoder() {
+    if let Some(msg) = require_zstd() {
+        eprintln!("SKIP: {msg}");
+        return;
+    }
+
+    let empty: Vec<u8> = Vec::new();
+    let tiny = b"streaming interop tiny payload".to_vec();
+    let multi_block: Vec<u8> = b"The quick brown fox jumps over the lazy dog. 0123456789\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(300_000)
+        .collect();
+    let multi_window: Vec<u8> = (0usize..1_100_000)
+        .map(|i| {
+            let block = i / 64;
+            let off = i % 64;
+            b"streaming-multi-window-interop-test-payload-abcdefghijklmnopqrst"[off]
+                .wrapping_add((block % 17) as u8)
+        })
+        .collect();
+
+    // 1. Our Encoder<W> (including mid-stream flush, custom small window_log, no-FCS & pledged-FCS) -> zstd -d
+    for &level in &[1, 3, 5, 9, 13, 16] {
+        for (label, data) in [
+            ("empty", &empty),
+            ("tiny", &tiny),
+            ("multi_block", &multi_block),
+        ] {
+            // No-FCS streaming with mid-stream flush
+            let mut enc = Encoder::new(Vec::new(), level).unwrap();
+            let mid = data.len() / 2;
+            enc.write_all(&data[..mid]).unwrap();
+            enc.flush().unwrap();
+            enc.write_all(&data[mid..]).unwrap();
+            let compressed = enc.finish().unwrap();
+
+            let decoded = zstd_decompress_bytes(&compressed, None);
+            assert_eq!(
+                &decoded, data,
+                "Encoder->zstd -d mismatch at level {level}, case {label}"
+            );
+        }
+    }
+
+    // Multi-window (>1 MiB) with small window_log = 15 (32 KiB) forcing many compactions -> zstd -d
+    let mut enc_mw = Encoder::with_options(
+        Vec::new(),
+        CompressOptions::new()
+            .level(3)
+            .window_log(15)
+            .content_checksum(true),
+    )
+    .unwrap();
+    for chunk in multi_window.chunks(4096) {
+        enc_mw.write_all(chunk).unwrap();
+    }
+    let compressed_mw = enc_mw.finish().unwrap();
+    assert_eq!(zstd_decompress_bytes(&compressed_mw, None), multi_window);
+
+    // 2. zstd stdin -> stdout (no-FCS streaming frames!) -> our Decoder<R>
+    for &level in &[1, 3, 9, 16] {
+        for (label, data) in [
+            ("empty", &empty),
+            ("tiny", &tiny),
+            ("multi_block", &multi_block),
+            ("multi_window", &multi_window),
+        ] {
+            let from_zstd = zstd_stream_compress_stdin(data, level, None);
+
+            // Decode via Decoder<R> using small 73-byte reads to stress partial-read boundaries.
+            let mut dec = Decoder::new(&from_zstd[..]);
+            let mut decoded = Vec::with_capacity(data.len());
+            let mut buf = [0u8; 73];
+            loop {
+                let n = dec.read(&mut buf).unwrap_or_else(|e| {
+                    panic!("Decoder failed on zstd stdin stream (level {level}, {label}): {e}")
+                });
+                if n == 0 {
+                    break;
+                }
+                decoded.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(
+                &decoded, data,
+                "zstd stdin -> Decoder mismatch at level {level}, case {label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn interop_streaming_dictionary_two_way() {
+    if let Some(msg) = require_zstd() {
+        eprintln!("SKIP: {msg}");
+        return;
+    }
+
+    let (dict_file, dict) = train_zstd_dict("stream-dict-v1", 8192);
+    let sample = br#"{"tag":"stream-dict-v1","event_id":77777,"service":"checkout-service","region":"us-west-2","currency":"USD","status":"completed","sku":"item_4","latency_ms":42,"flags":["v2","audited"]}\n"#;
+    let multi_block: Vec<u8> = sample.iter().copied().cycle().take(320_000).collect();
+
+    for &level in &[1, 3, 9, 13] {
+        for payload in [&b""[..], &sample[..], &multi_block[..]] {
+            // Our streaming Encoder with trained dictionary -> zstd -d -D
+            let mut enc = Encoder::with_options(
+                Vec::new(),
+                CompressOptions::new()
+                    .level(level)
+                    .window_log(16)
+                    .dictionary(dict.clone()),
+            )
+            .unwrap();
+            for chunk in payload.chunks(4096) {
+                enc.write_all(chunk).unwrap();
+            }
+            let compressed = enc.finish().unwrap();
+            assert_eq!(
+                zstd_decompress_bytes(&compressed, Some(dict_file.path())),
+                payload
+            );
+
+            // zstd stdin streaming with -D -> our Decoder with dictionary
+            let from_zstd = zstd_stream_compress_stdin(payload, level, Some(dict_file.path()));
+            let mut dec = Decoder::with_options(
+                &from_zstd[..],
+                DecompressOptions::new().dictionary(dict.clone()),
+            );
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out).unwrap();
+            assert_eq!(out, payload);
+        }
+    }
 }

@@ -3,6 +3,7 @@
 //! These tests verify round-trip correctness across a variety of data patterns
 //! and compression levels.
 
+use std::io::{self, Read, Write};
 use zstd_rs::encoder::{MatchConfig, lz77::MatchFinder};
 use zstd_rs::error::ZstdError;
 use zstd_rs::frame::{MAGIC, SKIPPABLE_MAGIC_END, SKIPPABLE_MAGIC_START, write_skippable_frame};
@@ -14,8 +15,9 @@ use zstd_rs::tables::sequences::{
     MATCH_LENGTH_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY, OFFSET_DEFAULT_NORM,
 };
 use zstd_rs::{
-    Compressor, DICT_MAGIC, Decompressor, Dictionary, compress, compress_bound, compress_with_dict,
-    decompress, decompress_with_dict, decompress_with_dict_and_limit, decompress_with_limit,
+    CompressOptions, Compressor, DICT_MAGIC, Decoder, DecompressOptions, Decompressor, Dictionary,
+    Encoder, StreamDecoder, StreamEncoder, compress, compress_bound, compress_with_dict, decompress,
+    decompress_with_dict, decompress_with_dict_and_limit, decompress_with_limit,
 };
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -1076,4 +1078,513 @@ fn golden_and_edge_case_frames() {
             valid.len()
         );
     }
+}
+
+// ── Phase 3D: Streaming & Ergonomic Public API Tests ─────────────────────────
+
+/// Reader wrapper that delivers at most `max_chunk` bytes per `read` call and injects
+/// periodic `ErrorKind::Interrupted` errors to exercise retry loops.
+struct ChunkedReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    max_chunk: usize,
+    calls: usize,
+    inject_eintr: bool,
+}
+
+impl<'a> ChunkedReader<'a> {
+    fn new(data: &'a [u8], max_chunk: usize, inject_eintr: bool) -> Self {
+        Self {
+            data,
+            pos: 0,
+            max_chunk: max_chunk.max(1),
+            calls: 0,
+            inject_eintr,
+        }
+    }
+}
+
+impl Read for ChunkedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.calls += 1;
+        if self.inject_eintr && self.calls.is_multiple_of(19) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated eintr"));
+        }
+        let rem = self.data.len() - self.pos;
+        if rem == 0 {
+            return Ok(0);
+        }
+        let n = rem.min(self.max_chunk).min(buf.len());
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Writer wrapper that accepts at most `max_chunk` bytes per `write` call.
+struct ChunkedWriter {
+    out: Vec<u8>,
+    max_chunk: usize,
+}
+
+impl ChunkedWriter {
+    fn new(max_chunk: usize) -> Self {
+        Self {
+            out: Vec::new(),
+            max_chunk: max_chunk.max(1),
+        }
+    }
+}
+
+impl Write for ChunkedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = buf.len().min(self.max_chunk);
+        self.out.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn make_streaming_corpus(size: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(size);
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let phrase = b"streaming-zstd-block-history-pattern-0123456789 ";
+    while out.len() < size {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mode = (state >> 60) as u8;
+        let rem = size - out.len();
+        if mode < 10 {
+            let take = phrase.len().min(rem);
+            out.extend_from_slice(&phrase[..take]);
+        } else if mode < 13 {
+            let run = (((state >> 48) as usize % 64) + 1).min(rem);
+            let b = ((state >> 32) as u8) & 0x7F;
+            out.extend(std::iter::repeat_n(b, run));
+        } else {
+            let take = 16.min(rem);
+            for i in 0..take {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                out.push(((state >> 56) as u8).wrapping_add(i as u8));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn streaming_partial_read_write_stress() {
+    let inputs: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", Vec::new()),
+        ("tiny_1", vec![b'Q']),
+        ("tiny_13", b"hello stream!".to_vec()),
+        ("single_block", make_streaming_corpus(10_000)),
+        ("multi_block", make_streaming_corpus(300_000)),
+        ("multi_window_gt_1mib", make_streaming_corpus(1_200_000)),
+    ];
+
+    let chunk_sizes = [1usize, 3, 7, 64, 4096, 131_072, 200_000];
+
+    for (name, data) in &inputs {
+        // Test all required chunk sizes on small/medium inputs, and a full set on large inputs
+        // (skipping 1-byte inner-writer/reader on 1.2 MiB only if slow; actually 1-byte slice
+        // reads on compressed 1.2 MiB is only ~300K calls = ~5ms, so test EVERY size!).
+        for &chunk in &chunk_sizes {
+            let opts = if data.len() > 500_000 {
+                // Force multiple sliding-window compactions (> 1 MiB over 128 KiB window).
+                CompressOptions::new().level(3).window_log(17)
+            } else {
+                CompressOptions::new().level(3)
+            };
+
+            let mut enc = Encoder::with_options(ChunkedWriter::new(chunk), opts).unwrap();
+            for part in data.chunks(chunk) {
+                enc.write_all(part).unwrap();
+            }
+            let compressed = enc.finish().unwrap().out;
+
+            // Decode with ChunkedReader + chunk-sized caller output buffer.
+            let mut dec = Decoder::new(ChunkedReader::new(&compressed, chunk, chunk <= 64));
+            let mut decoded = Vec::with_capacity(data.len());
+            let mut read_buf = vec![0u8; chunk];
+            loop {
+                let n = dec.read(&mut read_buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                decoded.extend_from_slice(&read_buf[..n]);
+            }
+            assert_eq!(
+                &decoded, data,
+                "streaming mismatch for input={name} (len={}), chunk={chunk}",
+                data.len()
+            );
+
+            // Verify whole-slice decoder also agrees identically.
+            assert_eq!(
+                &decompress(&compressed).unwrap(),
+                data,
+                "whole-slice decode mismatch for input={name}, chunk={chunk}"
+            );
+        }
+    }
+}
+
+#[test]
+fn streaming_explicit_flush_mid_stream_is_decodable_immediately() {
+    let part1 = b"first flushed message with some repetition repetition repetition!\n";
+    let part2 = b"second flushed message referencing first flushed message!\n";
+    let part3 = b"final message before finish.\n";
+
+    let mut enc = StreamEncoder::new(3).unwrap();
+    let mut dec = StreamDecoder::new();
+
+    let mut wire = Vec::new();
+    let mut out_buf = [0u8; 64];
+    let mut decoded = Vec::new();
+
+    let feed_and_decode = |wire: &mut Vec<u8>, dec: &mut StreamDecoder, decoded: &mut Vec<u8>| {
+        let mut pos = 0;
+        let mut buf = [0u8; 32];
+        while pos < wire.len() || dec.pending_output_len() > 0 {
+            let p = dec.decompress_chunk(&wire[pos..], &mut buf).unwrap();
+            pos += p.bytes_read;
+            decoded.extend_from_slice(&buf[..p.bytes_written]);
+            if p.bytes_read == 0 && p.bytes_written == 0 {
+                break;
+            }
+        }
+        assert_eq!(pos, wire.len());
+        wire.clear();
+    };
+
+    // Write part1 and flush -> MUST decode immediately to part1 without finish!
+    let mut p = 0;
+    while p < part1.len() {
+        let prog = enc.compress_chunk(&part1[p..], &mut out_buf).unwrap();
+        p += prog.bytes_read;
+        wire.extend_from_slice(&out_buf[..prog.bytes_written]);
+    }
+    loop {
+        let n = enc.flush(&mut out_buf).unwrap();
+        wire.extend_from_slice(&out_buf[..n]);
+        if enc.pending_output_len() == 0 {
+            break;
+        }
+    }
+    assert!(!wire.is_empty(), "flush must emit frame header + block");
+    feed_and_decode(&mut wire, &mut dec, &mut decoded);
+    assert_eq!(decoded, part1);
+
+    // Write part2 and flush -> MUST decode immediately to part1 + part2!
+    p = 0;
+    while p < part2.len() {
+        let prog = enc.compress_chunk(&part2[p..], &mut out_buf).unwrap();
+        p += prog.bytes_read;
+        wire.extend_from_slice(&out_buf[..prog.bytes_written]);
+    }
+    loop {
+        let n = enc.flush(&mut out_buf).unwrap();
+        wire.extend_from_slice(&out_buf[..n]);
+        if enc.pending_output_len() == 0 {
+            break;
+        }
+    }
+    feed_and_decode(&mut wire, &mut dec, &mut decoded);
+    let mut expected = part1.to_vec();
+    expected.extend_from_slice(part2);
+    assert_eq!(decoded, expected);
+
+    // Write part3 and finish -> completes stream cleanly with valid checksum.
+    p = 0;
+    while p < part3.len() {
+        let prog = enc.compress_chunk(&part3[p..], &mut out_buf).unwrap();
+        p += prog.bytes_read;
+        wire.extend_from_slice(&out_buf[..prog.bytes_written]);
+    }
+    while !enc.is_finished() {
+        let n = enc.finish(&mut out_buf).unwrap();
+        wire.extend_from_slice(&out_buf[..n]);
+    }
+    feed_and_decode(&mut wire, &mut dec, &mut decoded);
+    dec.finish().unwrap();
+    expected.extend_from_slice(part3);
+    assert_eq!(decoded, expected);
+
+    // Also test flush() immediately followed by finish() with no trailing bytes (empty last block).
+    let mut enc2 = Encoder::new(Vec::new(), 3).unwrap();
+    enc2.write_all(part1).unwrap();
+    enc2.flush().unwrap();
+    let compressed2 = enc2.finish().unwrap();
+    let mut dec2 = Decoder::new(&compressed2[..]);
+    let mut out2 = Vec::new();
+    dec2.read_to_end(&mut out2).unwrap();
+    assert_eq!(out2, part1);
+}
+
+#[test]
+fn streaming_concatenated_and_skippable_frames_via_decoder() {
+    let mut wire = Vec::new();
+    write_skippable_frame(b"leading-meta", 0, &mut wire).unwrap();
+
+    // Frame 1: streaming no-FCS, checksum enabled
+    let mut e1 = Encoder::with_options(
+        Vec::new(),
+        CompressOptions::new().level(1).content_checksum(true),
+    )
+    .unwrap();
+    e1.write_all(b"frame-one-").unwrap();
+    wire.extend_from_slice(&e1.finish().unwrap());
+
+    write_skippable_frame(b"", 7, &mut wire).unwrap();
+
+    // Frame 2: empty frame
+    let e2 = Encoder::with_options(
+        Vec::new(),
+        CompressOptions::new()
+            .level(3)
+            .content_checksum(false)
+            .pledged_src_size(0),
+    )
+    .unwrap();
+    wire.extend_from_slice(&e2.finish().unwrap());
+
+    // Frame 3: multi-block streaming frame with pledged size and checksum
+    let payload3 = make_streaming_corpus(200_000);
+    let mut e3 = Encoder::with_options(
+        Vec::new(),
+        CompressOptions::new()
+            .level(5)
+            .content_checksum(true)
+            .pledged_src_size(payload3.len() as u64),
+    )
+    .unwrap();
+    e3.write_all(&payload3).unwrap();
+    wire.extend_from_slice(&e3.finish().unwrap());
+
+    write_skippable_frame(b"trailing-metadata-1234567890", 15, &mut wire).unwrap();
+
+    let mut expected = b"frame-one-".to_vec();
+    expected.extend_from_slice(&payload3);
+
+    // Decode with 1-byte and 7-byte chunked readers.
+    for chunk in [1usize, 7, 4096] {
+        let mut dec = Decoder::new(ChunkedReader::new(&wire, chunk, true));
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; chunk];
+        loop {
+            let n = dec.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(out, expected, "concatenated streaming decode failed at chunk={chunk}");
+    }
+
+    // Skippable-only stream decodes to empty cleanly.
+    let mut skip_only = Vec::new();
+    write_skippable_frame(b"only-skippable", 3, &mut skip_only).unwrap();
+    let mut dec_skip = Decoder::new(ChunkedReader::new(&skip_only, 3, false));
+    let mut out_skip = Vec::new();
+    dec_skip.read_to_end(&mut out_skip).unwrap();
+    assert!(out_skip.is_empty());
+}
+
+#[test]
+fn streaming_dictionary_raw_and_formatted_and_options() {
+    let dict_content = b"{\"service\":\"billing\",\"region\":\"us-east-1\",\"status\":\"ok\",\"currency\":\"USD\",\"tier\":\"enterprise\"}\n"
+        .repeat(64);
+    let raw_dict = Dictionary::from_raw(&dict_content);
+
+    // Build a valid formatted dictionary.
+    let mut freqs = [0u32; 256];
+    for &b in &dict_content {
+        freqs[b as usize] += 1;
+    }
+    let huff = HuffmanTable::from_frequencies(&freqs).unwrap();
+    let huff_hdr = write_huffman_header(&huff).unwrap();
+    let of_hdr = write_distribution_table(&OFFSET_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY).unwrap();
+    let ml_hdr =
+        write_distribution_table(&MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_DEFAULT_ACCURACY)
+            .unwrap();
+    let ll_hdr = write_distribution_table(
+        &LITERALS_LENGTH_DEFAULT_NORM,
+        LITERALS_LENGTH_DEFAULT_ACCURACY,
+    )
+    .unwrap();
+    let mut fmt_bytes = Vec::new();
+    fmt_bytes.extend_from_slice(&DICT_MAGIC.to_le_bytes());
+    fmt_bytes.extend_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+    fmt_bytes.extend_from_slice(&huff_hdr);
+    fmt_bytes.extend_from_slice(&of_hdr);
+    fmt_bytes.extend_from_slice(&ml_hdr);
+    fmt_bytes.extend_from_slice(&ll_hdr);
+    for r in [1u32, 4, 8] {
+        fmt_bytes.extend_from_slice(&r.to_le_bytes());
+    }
+    fmt_bytes.extend_from_slice(&dict_content);
+    let formatted_dict = Dictionary::from_formatted(&fmt_bytes).unwrap();
+
+    let small = br#"{"service":"billing","region":"us-east-1","status":"ok","id":1}"#;
+    let large: Vec<u8> = small.iter().copied().cycle().take(400_000).collect();
+
+    for dict in [&raw_dict, &formatted_dict] {
+        for payload in [&b""[..], &small[..], &large[..]] {
+            // Stream with small window_log = 15 (32 KiB) so large payload compacts past window!
+            let enc_opts = CompressOptions::new()
+                .level(5)
+                .window_log(15)
+                .dictionary(dict.clone());
+            let mut enc = Encoder::with_options(Vec::new(), enc_opts).unwrap();
+            for chunk in payload.chunks(777) {
+                enc.write_all(chunk).unwrap();
+            }
+            let compressed = enc.finish().unwrap();
+
+            // Decode via streaming Decoder<R> with 13-byte chunking
+            let dec_opts = DecompressOptions::new().dictionary(dict.clone());
+            let mut dec = Decoder::with_options(ChunkedReader::new(&compressed, 13, false), dec_opts);
+            let mut decoded = Vec::new();
+            dec.read_to_end(&mut decoded).unwrap();
+            assert_eq!(decoded, payload);
+
+            // Also verify one-shot Compressor::compress_with_options & Decompressor::decompress_with_options
+            let mut comp = Compressor::new();
+            let mut decomp = Decompressor::new();
+            let one_shot_enc = comp
+                .compress_with_options(
+                    payload,
+                    &CompressOptions::new()
+                        .level(3)
+                        .window_log(15)
+                        .dictionary(dict.clone()),
+                )
+                .unwrap();
+            let one_shot_dec = decomp
+                .decompress_with_options(
+                    &one_shot_enc,
+                    &DecompressOptions::new().dictionary(dict.clone()),
+                )
+                .unwrap();
+            assert_eq!(one_shot_dec, payload);
+        }
+    }
+
+    // Wrong / missing dictionary rejected by streaming Decoder<R>
+    let mut enc = Encoder::with_options(
+        Vec::new(),
+        CompressOptions::new().dictionary(formatted_dict.clone()),
+    )
+    .unwrap();
+    enc.write_all(small).unwrap();
+    let compressed = enc.finish().unwrap();
+
+    let mut dec_no_dict = Decoder::new(&compressed[..]);
+    let mut out = Vec::new();
+    let err = dec_no_dict.read_to_end(&mut out).unwrap_err();
+    let zerr = err.get_ref().unwrap().downcast_ref::<ZstdError>().unwrap();
+    assert!(matches!(
+        zerr,
+        ZstdError::DictionaryMismatch {
+            expected: 0xCAFE_BABE,
+            actual: 0
+        }
+    ));
+}
+
+#[test]
+fn streaming_error_handling_and_limits() {
+    let payload = make_streaming_corpus(200_000);
+    let mut enc = Encoder::with_options(
+        Vec::new(),
+        CompressOptions::new()
+            .level(3)
+            .window_log(18)
+            .content_checksum(true),
+    )
+    .unwrap();
+    enc.write_all(&payload).unwrap();
+    let compressed = enc.finish().unwrap();
+
+    // 1. Empty 0-byte stream -> UnexpectedEof
+    let mut dec_empty = Decoder::new(&b""[..]);
+    let mut buf = Vec::new();
+    let err = dec_empty.read_to_end(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+    // 2. Truncated stream at every byte boundary on a multi-block frame
+    let short_payload = make_streaming_corpus(8192);
+    let mut enc_short = Encoder::new(Vec::new(), 3).unwrap();
+    enc_short.write_all(&short_payload).unwrap();
+    let short_compressed = enc_short.finish().unwrap();
+    for cut in 0..short_compressed.len() {
+        let mut dec = Decoder::new(ChunkedReader::new(&short_compressed[..cut], 7, false));
+        let mut out = Vec::new();
+        assert!(
+            dec.read_to_end(&mut out).is_err(),
+            "expected truncation error at cut={cut}/{}",
+            short_compressed.len()
+        );
+    }
+
+    // 3. Corrupt checksum
+    let mut bad_cksum = compressed.clone();
+    let last = bad_cksum.len() - 1;
+    bad_cksum[last] ^= 0xAA;
+    let mut dec_cksum = Decoder::new(ChunkedReader::new(&bad_cksum, 64, false));
+    let mut out = Vec::new();
+    let err = dec_cksum.read_to_end(&mut out).unwrap_err();
+    let zerr = err.get_ref().unwrap().downcast_ref::<ZstdError>().unwrap();
+    assert!(matches!(zerr, ZstdError::ChecksumMismatch { .. }));
+
+    // 4. max_window_log enforced mid-stream (frame uses window_log = 18 -> 256 KiB)
+    let mut dec_win = Decoder::with_options(
+        &compressed[..],
+        DecompressOptions::new().max_window_log(17),
+    );
+    let mut out = Vec::new();
+    let err = dec_win.read_to_end(&mut out).unwrap_err();
+    let zerr = err.get_ref().unwrap().downcast_ref::<ZstdError>().unwrap();
+    assert!(matches!(zerr, ZstdError::WindowTooLarge(262_144)));
+
+    // 5. max_output_size enforced mid-stream on a no-FCS streaming frame!
+    let mut dec_lim = Decoder::with_options(
+        ChunkedReader::new(&compressed, 1024, false),
+        DecompressOptions::new().max_output_size(150_000),
+    );
+    let mut out = Vec::new();
+    let err = dec_lim.read_to_end(&mut out).unwrap_err();
+    let zerr = err.get_ref().unwrap().downcast_ref::<ZstdError>().unwrap();
+    assert!(matches!(zerr, ZstdError::SizeLimit(n) if *n > 150_000));
+
+    // Exact max_output_size succeeds!
+    let mut dec_exact = Decoder::with_options(
+        &compressed[..],
+        DecompressOptions::new().max_output_size(payload.len()),
+    );
+    let mut out = Vec::new();
+    dec_exact.read_to_end(&mut out).unwrap();
+    assert_eq!(out, payload);
+
+    // 6. Trailing garbage bytes rejected
+    for trailing in [&[0x01u8][..], &[1, 2, 3], &[0xDE, 0xAD, 0xBE, 0xEF]] {
+        let mut with_garbage = short_compressed.clone();
+        with_garbage.extend_from_slice(trailing);
+        let mut dec = Decoder::new(ChunkedReader::new(&with_garbage, 5, false));
+        let mut out = Vec::new();
+        assert!(dec.read_to_end(&mut out).is_err());
+    }
+
+    // 7. Invalid CompressOptions rejected cleanly
+    assert!(Encoder::new(Vec::new(), 0).is_err());
+    assert!(Encoder::new(Vec::new(), 23).is_err());
+    assert!(Encoder::with_options(Vec::new(), CompressOptions::new().window_log(9)).is_err());
+    assert!(Encoder::with_options(Vec::new(), CompressOptions::new().window_log(32)).is_err());
+
+    // 8. into_inner returns underlying reader
+    let dec = Decoder::new(&short_compressed[..]);
+    assert_eq!(dec.into_inner(), &short_compressed[..]);
 }

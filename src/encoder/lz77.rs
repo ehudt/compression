@@ -406,6 +406,12 @@ impl MatchFinder {
 
     /// Create a new `MatchFinder` sized according to `cfg`.
     pub fn new(cfg: &MatchConfig) -> Self {
+        Self::new_for_size(cfg, usize::MAX)
+    }
+
+    /// Create a new `MatchFinder` sized according to `cfg`, clamping table allocations for
+    /// small inputs (`< 256 KiB`) to avoid allocating multi-megabyte tables unnecessarily.
+    pub fn new_for_size(cfg: &MatchConfig, input_len: usize) -> Self {
         let mut finder = Self {
             cfg: cfg.clone(),
             hash_table: Vec::new(),
@@ -420,7 +426,7 @@ impl MatchFinder {
             opt_prices: OptPrices::default(),
             opt_scratch: OptScratch::default(),
         };
-        finder.reset(cfg);
+        finder.reset_for_size(cfg, input_len);
         finder
     }
 
@@ -595,6 +601,70 @@ impl MatchFinder {
             Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
                 self.next_to_update = start_p;
                 self.dubt_update(full_data, dict_len);
+            }
+        }
+    }
+
+    /// Shift all stored match-finder positions down by `shift` bytes after compacting a
+    /// streaming encoder's sliding history buffer (`history.copy_within(shift.., 0)`).
+    ///
+    /// Entries referring to bytes older than `shift` are invalidated cleanly; entries within
+    /// the retained window remain valid for cross-block matches.
+    pub fn shift_positions(&mut self, shift: usize) {
+        if shift == 0 {
+            return;
+        }
+        let shift32 = u32::try_from(shift).unwrap_or(u32::MAX);
+        match self.cfg.strategy {
+            Strategy::Fast => {
+                for slot in &mut self.hash_table {
+                    *slot = slot.saturating_sub(shift32);
+                }
+            }
+            Strategy::DFast => {
+                for slot in &mut self.hash_table {
+                    *slot = slot.saturating_sub(shift32);
+                }
+                for slot in &mut self.chain {
+                    *slot = slot.saturating_sub(shift32);
+                }
+            }
+            Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 => {
+                let num_rows = 1usize << self.row_log;
+                if self.row_width_log == 4 {
+                    for row in &mut self.rows16[..num_rows] {
+                        for i in 0..16 {
+                            if row.tags[i] != 0 {
+                                if row.entries[i] >= shift32 {
+                                    row.entries[i] -= shift32;
+                                } else {
+                                    row.tags[i] = 0;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for row in &mut self.rows32[..num_rows] {
+                        for i in 0..32 {
+                            if row.tags[i] != 0 {
+                                if row.entries[i] >= shift32 {
+                                    row.entries[i] -= shift32;
+                                } else {
+                                    row.tags[i] = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
+                // Binary-tree chain slots are indexed by `pos & chain_mask`, so an arbitrary
+                // shift invalidates slot alignment. Clearing hash/chain and resetting
+                // `next_to_update = 0` lets `dubt_update` lazily re-index the retained window
+                // on the next block in O(1)/byte while keeping learned `opt_prices`.
+                self.hash_table.fill(BT_EMPTY);
+                self.chain.fill(BT_EMPTY);
+                self.next_to_update = 0;
             }
         }
     }
