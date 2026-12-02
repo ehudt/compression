@@ -8,7 +8,7 @@
 //! # References
 //! - <https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md#frame-concatenation>
 
-use crate::decoder::decode_block_with_state;
+use crate::decoder::{DecodeLimits, decode_block_with_limits};
 use crate::decoder::sequences::DecoderFseTables;
 use crate::encoder::MatchConfig;
 use crate::encoder::block::{BlockScratch, EncoderFseTables, encode_block_with_scratch};
@@ -21,8 +21,23 @@ use std::cell::RefCell;
 /// Magic number identifying a zstd frame.
 pub const MAGIC: u32 = 0xFD2F_B528;
 
+/// Default RFC 8878 maximum window log (`27` => 128 MiB).
+pub const DEFAULT_MAX_WINDOW_LOG: u8 = 27;
+
+/// Absolute RFC 8878 maximum window log (`31` => 2 GiB).
+pub const MAX_WINDOW_LOG: u8 = 31;
+
 /// Maximum block size (128 KiB).
 const MAX_BLOCK_SIZE: usize = 128 * 1024;
+
+/// Maximum ratio of initial pre-allocation to compressed input size for untrusted headers.
+const MAX_INITIAL_PREALLOC_RATIO: u64 = 64;
+
+/// Hard upper bound on initial upfront pre-allocation before decoding any blocks (64 MiB).
+const MAX_INITIAL_PREALLOC_CAP: usize = 64 * 1024 * 1024;
+
+/// Minimum initial pre-allocation floor for small non-empty frames (4 KiB).
+const MIN_INITIAL_PREALLOC: usize = 4096;
 
 /// Reusable zstd frame compressor that keeps match-finder tables and block scratch buffers allocated across calls.
 pub struct Compressor {
@@ -200,18 +215,64 @@ impl Default for Compressor {
     }
 }
 
-/// Reusable zstd frame decompressor.
-#[derive(Default)]
+/// Reusable zstd frame decompressor with configurable RFC 8878 resource limits.
 pub struct Decompressor {
     fse_tables: DecoderFseTables,
     prev_huff: Option<HuffmanDecodeTable>,
     lit_scratch: Vec<u8>,
+    max_window_log: u8,
+    max_output_size: Option<u64>,
+}
+
+impl Default for Decompressor {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Decompressor {
-    /// Create a new reusable decompressor.
+    /// Create a new reusable decompressor with RFC 8878 default limits
+    /// (`max_window_log = 27` / 128 MiB, no explicit total output cap).
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            fse_tables: DecoderFseTables::default(),
+            prev_huff: None,
+            lit_scratch: Vec::new(),
+            max_window_log: DEFAULT_MAX_WINDOW_LOG,
+            max_output_size: None,
+        }
+    }
+
+    /// Configure the maximum permitted window log (clamped to `10..=31`).
+    pub fn with_max_window_log(mut self, max_window_log: u8) -> Self {
+        self.set_max_window_log(max_window_log);
+        self
+    }
+
+    /// Update the maximum permitted window log (clamped to `10..=31`).
+    pub fn set_max_window_log(&mut self, max_window_log: u8) {
+        self.max_window_log = max_window_log.clamp(10, MAX_WINDOW_LOG);
+    }
+
+    /// Return the configured maximum permitted window log.
+    pub fn max_window_log(&self) -> u8 {
+        self.max_window_log
+    }
+
+    /// Configure a maximum permitted decompressed output size in bytes.
+    pub fn with_max_output_size(mut self, max_output_size: usize) -> Self {
+        self.max_output_size = Some(max_output_size as u64);
+        self
+    }
+
+    /// Update the maximum permitted decompressed output size (`None` = unlimited).
+    pub fn set_max_output_size(&mut self, max_output_size: Option<usize>) {
+        self.max_output_size = max_output_size.map(|n| n as u64);
+    }
+
+    /// Return the configured maximum decompressed output size, if any.
+    pub fn max_output_size(&self) -> Option<usize> {
+        self.max_output_size.map(|n| n as usize)
     }
 
     /// Decompress a zstd frame into a newly allocated `Vec<u8>`.
@@ -231,6 +292,8 @@ impl Decompressor {
             &mut self.fse_tables,
             &mut self.prev_huff,
             &mut self.lit_scratch,
+            self.max_window_log,
+            self.max_output_size,
             output,
         )
     }
@@ -270,25 +333,26 @@ pub fn compress_with_config(
 fn repeated_byte(data: &[u8]) -> Option<u8> {
     let (&first, rest) = data.split_first()?;
     let repeated_word = u64::from_ne_bytes([first; 8]);
-    let mut chunks = rest.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = unsafe { chunk.as_ptr().cast::<u64>().read_unaligned() };
-        if word != repeated_word {
+    let (chunks, remainder) = rest.as_chunks::<8>();
+    for chunk in chunks {
+        if u64::from_ne_bytes(*chunk) != repeated_word {
             return None;
         }
     }
 
-    if chunks.remainder().iter().all(|&byte| byte == first) {
+    if remainder.iter().all(|&byte| byte == first) {
         Some(first)
     } else {
         None
     }
 }
 
-/// Decompress a zstd frame from `input`.
+/// Decompress a zstd frame from `input` using default RFC 8878 resource limits.
 pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
     TLS_DECOMPRESSOR.with(|cell| {
         if let Ok(mut decomp) = cell.try_borrow_mut() {
+            decomp.set_max_window_log(DEFAULT_MAX_WINDOW_LOG);
+            decomp.set_max_output_size(None);
             decomp.decompress(input)
         } else {
             Decompressor::new().decompress(input)
@@ -296,11 +360,39 @@ pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
     })
 }
 
+/// Decompress a zstd frame from `input`, rejecting outputs larger than `max_output_size`.
+pub fn decompress_with_limit(input: &[u8], max_output_size: usize) -> Result<Vec<u8>> {
+    TLS_DECOMPRESSOR.with(|cell| {
+        if let Ok(mut decomp) = cell.try_borrow_mut() {
+            decomp.set_max_window_log(DEFAULT_MAX_WINDOW_LOG);
+            decomp.set_max_output_size(Some(max_output_size));
+            let res = decomp.decompress(input);
+            decomp.set_max_output_size(None);
+            res
+        } else {
+            Decompressor::new()
+                .with_max_output_size(max_output_size)
+                .decompress(input)
+        }
+    })
+}
+
+/// Decode an RFC 8878 §3.1.1.1.2 `Window_Descriptor` byte into a window size in bytes.
+#[inline]
+pub(crate) fn decode_window_descriptor(wd: u8) -> u64 {
+    let exponent = (wd >> 3) as u32;
+    let mantissa = (wd & 0x7) as u64;
+    let window_base = 1u64 << (10 + exponent);
+    window_base + (window_base >> 3) * mantissa
+}
+
 fn decompress_into_with_state(
     input: &[u8],
     fse_tables: &mut DecoderFseTables,
     prev_huff: &mut Option<HuffmanDecodeTable>,
     lit_scratch: &mut Vec<u8>,
+    max_window_log: u8,
+    max_output_size: Option<u64>,
     output: &mut Vec<u8>,
 ) -> Result<()> {
     let mut pos = 0usize;
@@ -324,33 +416,44 @@ fn decompress_into_with_state(
 
     let dict_id_flag = fhd & 0x3;
     let content_checksum_flag = (fhd >> 2) & 0x1;
+    let reserved = (fhd >> 3) & 0x1; // RFC 8878 §3.1.1.1.1: must be 0
+    if reserved != 0 {
+        return Err(ZstdError::CorruptData(
+            "reserved bit set in frame header descriptor",
+        ));
+    }
     let single_segment = (fhd >> 5) & 0x1 != 0;
     let content_size_flag = (fhd >> 6) & 0x3;
-    let _reserved = (fhd >> 3) & 0x1; // must be 0
+
+    let max_window_size = 1u64 << max_window_log.clamp(10, MAX_WINDOW_LOG);
 
     // Window descriptor (only if not single_segment)
-    let _window_size: u64 = if single_segment {
-        0 // determined by content size
+    let explicit_window_size: u64 = if single_segment {
+        0 // determined by Frame_Content_Size
     } else {
         if pos >= input.len() {
             return Err(ZstdError::UnexpectedEof);
         }
         let wd = input[pos];
         pos += 1;
-        let mantissa = (wd & 0x7) as u64;
-        let exponent = (wd >> 3) as u64;
-        (1 + mantissa * 8) * (1u64 << (10 + exponent))
+        let ws = decode_window_descriptor(wd);
+        if ws > max_window_size {
+            return Err(ZstdError::WindowTooLarge(ws));
+        }
+        ws
     };
 
     // Dictionary id
-    let _dict_id_size = [0, 1, 2, 4][dict_id_flag as usize];
-    pos += _dict_id_size;
+    let dict_id_size = [0, 1, 2, 4][dict_id_flag as usize];
+    if pos + dict_id_size > input.len() {
+        return Err(ZstdError::UnexpectedEof);
+    }
+    pos += dict_id_size;
 
     // Content size
     // FCS_flag: 0=no field (unless single_segment→1 byte), 1=2 bytes, 2=4 bytes, 3=8 bytes
     let content_size: Option<u64> = match (single_segment, content_size_flag) {
         (true, 0) => {
-            // Single segment, no explicit flag → 1 byte
             if pos >= input.len() {
                 return Err(ZstdError::UnexpectedEof);
             }
@@ -360,7 +463,6 @@ fn decompress_into_with_state(
         }
         (_, 0) => None,
         (_, 1) => {
-            // 2 bytes
             if pos + 2 > input.len() {
                 return Err(ZstdError::UnexpectedEof);
             }
@@ -369,7 +471,6 @@ fn decompress_into_with_state(
             Some(v)
         }
         (_, 2) => {
-            // 4 bytes
             if pos + 4 > input.len() {
                 return Err(ZstdError::UnexpectedEof);
             }
@@ -378,7 +479,6 @@ fn decompress_into_with_state(
             Some(v)
         }
         (_, 3) => {
-            // 8 bytes
             if pos + 8 > input.len() {
                 return Err(ZstdError::UnexpectedEof);
             }
@@ -389,19 +489,66 @@ fn decompress_into_with_state(
         _ => None,
     };
 
-    // Decode blocks. Reserve `content_size + 32` (32B wildcopy slop) so even the final block
-    // never triggers a 2x Vec reallocation + full-frame memcpy.
-    const WILDCOPY_SLOP: usize = 32;
-    let initial_cap = match content_size {
-        Some(sz)
-            if sz <= (1u64 << 30)
-                || sz <= (input.len() as u64).saturating_mul(256) =>
-        {
-            (sz as usize).saturating_add(WILDCOPY_SLOP)
+    if let (Some(sz), Some(limit)) = (content_size, max_output_size)
+        && sz > limit
+    {
+        return Err(ZstdError::SizeLimit(sz));
+    }
+
+    // Per RFC 8878 §3.1.1.1.2, single-segment frames use Frame_Content_Size as Window_Size.
+    let window_size: u64 = if single_segment {
+        let fcs = content_size.ok_or(ZstdError::CorruptData(
+            "single-segment frame missing content size",
+        ))?;
+        if fcs > max_window_size {
+            return Err(ZstdError::WindowTooLarge(fcs));
         }
-        _ => 4096,
+        fcs
+    } else {
+        explicit_window_size
     };
-    output.reserve(initial_cap);
+
+    // Per RFC 8878 §3.1.1.2.1: Block_Maximum_Size = min(Window_Size, 128 KiB).
+    let block_max_size = window_size.min(MAX_BLOCK_SIZE as u64) as usize;
+
+    // Cap initial pre-allocation on untrusted Frame_Content_Size headers so a small crafted
+    // input declaring a multi-GB size cannot OOM, while legitimate compressed inputs up to
+    // 64x ratio and <= 64 MiB still pre-allocate in one shot (+32B wildcopy slop).
+    const WILDCOPY_SLOP: usize = 32;
+    let ratio_budget = (input.len() as u64)
+        .saturating_mul(MAX_INITIAL_PREALLOC_RATIO)
+        .clamp(MIN_INITIAL_PREALLOC as u64, MAX_INITIAL_PREALLOC_CAP as u64);
+    let initial_cap = match content_size {
+        Some(0) => 0,
+        Some(sz) => {
+            let mut capped = sz.min(ratio_budget);
+            if let Some(limit) = max_output_size {
+                capped = capped.min(limit);
+            }
+            (capped as usize).saturating_add(WILDCOPY_SLOP)
+        }
+        None => {
+            let mut est = (input.len() as u64)
+                .saturating_mul(4)
+                .clamp(MIN_INITIAL_PREALLOC as u64, MAX_INITIAL_PREALLOC_CAP as u64);
+            if let Some(limit) = max_output_size {
+                est = est.min(limit);
+            }
+            (est as usize).saturating_add(WILDCOPY_SLOP)
+        }
+    };
+    if initial_cap > 0 {
+        output
+            .try_reserve(initial_cap)
+            .map_err(|_| ZstdError::SizeLimit(initial_cap as u64))?;
+    }
+
+    let limits = DecodeLimits {
+        window_size: window_size.min(usize::MAX as u64) as usize,
+        block_max_size,
+        max_output_size,
+    };
+
     let mut repeat_offsets = [1usize, 4, 8];
     loop {
         if pos + 3 > input.len() {
@@ -417,14 +564,26 @@ fn decompress_into_with_state(
         let block_type = ((header_val >> 1) & 0x3) as u8;
         let block_size = (header_val >> 3) as usize;
 
+        if block_type == 3 {
+            return Err(ZstdError::InvalidBlockType(3));
+        }
+        if block_size > block_max_size {
+            return Err(ZstdError::CorruptData(
+                "block size exceeds block maximum size",
+            ));
+        }
+
         let payload_size = if block_type == 1 { 1 } else { block_size };
-        if pos + payload_size > input.len() {
+        let payload_end = pos
+            .checked_add(payload_size)
+            .ok_or(ZstdError::UnexpectedEof)?;
+        if payload_end > input.len() {
             return Err(ZstdError::UnexpectedEof);
         }
-        let block_data = &input[pos..pos + payload_size];
-        pos += payload_size;
+        let block_data = &input[pos..payload_end];
+        pos = payload_end;
 
-        decode_block_with_state(
+        decode_block_with_limits(
             block_data,
             block_type,
             block_size,
@@ -432,12 +591,21 @@ fn decompress_into_with_state(
             fse_tables,
             prev_huff,
             lit_scratch,
+            limits,
             output,
         )?;
 
         if last_block {
             break;
         }
+    }
+
+    if let Some(expected_size) = content_size
+        && output.len() as u64 != expected_size
+    {
+        return Err(ZstdError::CorruptData(
+            "decompressed size does not match frame content size",
+        ));
     }
 
     // Content checksum
@@ -529,27 +697,24 @@ mod tests {
     #[test]
     fn test_window_descriptor_encoding() {
         // window = 1 << (10 + exponent), mantissa = 0 → byte = exponent << 3.
-        // exponent = window_log - 10.
         for window_log in 10usize..=23 {
             let expected_byte = ((window_log - 10) as u8) << 3;
-            // Decode it back: verify the decoder in `decompress` interprets it as 1 << window_log.
-            let mantissa = expected_byte & 0x7;
-            let exponent = expected_byte >> 3;
-            let decoded_size =
-                (1u64 + mantissa as u64 * 8 / 8) * (1u64 << (10 + exponent as u64));
-            // With mantissa=0: (1 + 0) * (1 << (10 + exponent)) = 1 << window_log.
             assert_eq!(
-                decoded_size,
+                decode_window_descriptor(expected_byte),
                 1u64 << window_log,
                 "window descriptor mismatch for window_log={window_log}"
             );
-            // Also verify the actual byte we'd write.
-            assert_eq!(
-                expected_byte,
-                ((window_log - 10) as u8) << 3,
-                "byte formula mismatch for window_log={window_log}"
-            );
         }
+        // RFC 8878 §3.1.1.1.2 mantissa cases: windowBase + (windowBase / 8) * mantissa.
+        assert_eq!(decode_window_descriptor(0x00), 1024);
+        assert_eq!(decode_window_descriptor(0x01), 1024 + 128);
+        assert_eq!(decode_window_descriptor(0x07), 1024 + 7 * 128);
+        assert_eq!(decode_window_descriptor((17 << 3) | 1), (1u64 << 27) + (1u64 << 24));
+        // Max possible descriptor (0xFF): exponent=31, mantissa=7 => must not overflow u64.
+        assert_eq!(
+            decode_window_descriptor(0xFF),
+            (1u64 << 41) + 7 * (1u64 << 38)
+        );
     }
 
     #[test]

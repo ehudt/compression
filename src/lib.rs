@@ -46,7 +46,9 @@ pub mod tables;
 pub mod xxhash;
 
 use crate::error::Result;
-pub use crate::frame::{Compressor, Decompressor};
+pub use crate::frame::{
+    Compressor, DEFAULT_MAX_WINDOW_LOG, Decompressor, MAX_WINDOW_LOG,
+};
 
 /// Compress `data` at the given level (1–22).
 ///
@@ -83,6 +85,14 @@ pub fn compress(data: &[u8], level: i32) -> Result<Vec<u8>> {
 /// ```
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
     frame::decompress(data)
+}
+
+/// Decompress a zstd-compressed frame with an explicit maximum decompressed output size.
+///
+/// Rejects frames whose declared `Frame_Content_Size` or actual decompressed output
+/// exceeds `max_output_size` with [`error::ZstdError::SizeLimit`].
+pub fn decompress_with_limit(data: &[u8], max_output_size: usize) -> Result<Vec<u8>> {
+    frame::decompress_with_limit(data, max_output_size)
 }
 
 /// Estimate the compressed size of `data` at the given level without allocating the output.

@@ -156,16 +156,19 @@ fn corpus_database(size: usize) -> Vec<u8> {
         let name = format!("record_{:08}", record_id);
         let name_bytes = name.as_bytes();
         buf.extend_from_slice(&name_bytes[..name_bytes.len().min(32)]);
-        for _ in name_bytes.len()..32 {
-            buf.push(0x00);
-        }
+        buf.extend(std::iter::repeat_n(0x00, 32usize.saturating_sub(name_bytes.len())));
 
         // Value — slowly changing float-like pattern
+        #[allow(clippy::approx_constant)]
         let val = (record_id as f64 * 1.618033988).to_le_bytes();
         buf.extend_from_slice(&val);
 
         // Flags — mostly zeros with occasional bits set
-        let flags: u32 = if record_id % 7 == 0 { 0x01 } else { 0x00 };
+        let flags: u32 = if record_id.is_multiple_of(7) {
+            0x01
+        } else {
+            0x00
+        };
         buf.extend_from_slice(&flags.to_le_bytes());
 
         // Padding

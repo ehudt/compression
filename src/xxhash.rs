@@ -32,17 +32,14 @@ fn xxhash64(data: &[u8], seed: u64) -> u64 {
         let mut v3 = seed;
         let mut v4 = seed.wrapping_sub(PRIME64_1);
 
-        let mut chunks = input.chunks_exact(32);
-        for chunk in &mut chunks {
-            let p = chunk.as_ptr();
-            unsafe {
-                v1 = round64(v1, u64::from_le(p.cast::<u64>().read_unaligned()));
-                v2 = round64(v2, u64::from_le(p.add(8).cast::<u64>().read_unaligned()));
-                v3 = round64(v3, u64::from_le(p.add(16).cast::<u64>().read_unaligned()));
-                v4 = round64(v4, u64::from_le(p.add(24).cast::<u64>().read_unaligned()));
-            }
+        let (chunks, remainder) = input.as_chunks::<32>();
+        for chunk in chunks {
+            v1 = round64(v1, u64::from_le_bytes(chunk[0..8].try_into().unwrap()));
+            v2 = round64(v2, u64::from_le_bytes(chunk[8..16].try_into().unwrap()));
+            v3 = round64(v3, u64::from_le_bytes(chunk[16..24].try_into().unwrap()));
+            v4 = round64(v4, u64::from_le_bytes(chunk[24..32].try_into().unwrap()));
         }
-        input = chunks.remainder();
+        input = remainder;
 
         h64 = v1
             .rotate_left(1)

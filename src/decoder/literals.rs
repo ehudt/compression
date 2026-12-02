@@ -24,6 +24,16 @@ pub fn decode_literals_into<'a>(
     prev_huff: &mut Option<HuffmanDecodeTable>,
     scratch: &'a mut Vec<u8>,
 ) -> Result<(&'a [u8], usize)> {
+    decode_literals_into_with_limit(data, prev_huff, scratch, super::MAX_BLOCK_SIZE)
+}
+
+/// Decode the literals section of a compressed block, enforcing `regen_size <= max_literals`.
+pub fn decode_literals_into_with_limit<'a>(
+    data: &'a [u8],
+    prev_huff: &mut Option<HuffmanDecodeTable>,
+    scratch: &'a mut Vec<u8>,
+    max_literals: usize,
+) -> Result<(&'a [u8], usize)> {
     if data.is_empty() {
         return Err(ZstdError::UnexpectedEof);
     }
@@ -36,7 +46,14 @@ pub fn decode_literals_into<'a>(
         // Raw literals — zero-copy borrow directly from the block slice
         0 => {
             let (regen_size, header_size) = decode_size_raw(data, size_format)?;
-            let end = header_size + regen_size;
+            if regen_size > max_literals {
+                return Err(ZstdError::CorruptData(
+                    "raw literals size exceeds block maximum",
+                ));
+            }
+            let end = header_size
+                .checked_add(regen_size)
+                .ok_or(ZstdError::UnexpectedEof)?;
             if data.len() < end {
                 return Err(ZstdError::UnexpectedEof);
             }
@@ -45,11 +62,19 @@ pub fn decode_literals_into<'a>(
         // RLE literals — fill scratch buffer in-place
         1 => {
             let (regen_size, header_size) = decode_size_raw(data, size_format)?;
+            if regen_size > max_literals {
+                return Err(ZstdError::CorruptData(
+                    "RLE literals size exceeds block maximum",
+                ));
+            }
             if data.len() < header_size + 1 {
                 return Err(ZstdError::UnexpectedEof);
             }
             let byte = data[header_size];
             scratch.clear();
+            scratch
+                .try_reserve(regen_size)
+                .map_err(|_| ZstdError::SizeLimit(regen_size as u64))?;
             scratch.resize(regen_size, byte);
             Ok((scratch.as_slice(), header_size + 1))
         }
@@ -57,6 +82,11 @@ pub fn decode_literals_into<'a>(
         2 | 3 => {
             let four_streams = size_format != 0;
             let (regen_size, comp_size, header_size) = decode_size_compressed(data, size_format)?;
+            if regen_size > max_literals {
+                return Err(ZstdError::CorruptData(
+                    "compressed literals size exceeds block maximum",
+                ));
+            }
 
             let payload = &data[header_size..];
             if payload.len() < comp_size {
@@ -109,12 +139,12 @@ pub fn decode_literals_with_state<'a>(
     prev_huff: &mut Option<HuffmanDecodeTable>,
 ) -> Result<LiteralsSection<'a>> {
     let mut scratch = Vec::new();
-    let (slice_ptr, slice_len, bytes_used) = {
+    let (slice_addr, slice_len, bytes_used) = {
         let (slice, used) = decode_literals_into(data, prev_huff, &mut scratch)?;
-        (slice.as_ptr() as usize, slice.len(), used)
+        (slice.as_ptr().addr(), slice.len(), used)
     };
     let literals = if scratch.is_empty() && slice_len > 0 {
-        let start = slice_ptr - data.as_ptr() as usize;
+        let start = slice_addr - data.as_ptr().addr();
         Cow::Borrowed(&data[start..start + slice_len])
     } else if scratch.is_empty() {
         Cow::Borrowed(&data[0..0])

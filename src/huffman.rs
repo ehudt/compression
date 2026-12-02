@@ -39,7 +39,8 @@ pub struct HuffmanTable {
 fn build_packed(lengths: &[u8; MAX_SYMBOLS], codes: &[u16; MAX_SYMBOLS]) -> [u32; MAX_SYMBOLS] {
     let mut packed = [0u32; MAX_SYMBOLS];
     for i in 0..MAX_SYMBOLS {
-        packed[i] = ((lengths[i] as u32) << 16) | (codes[i] as u32);
+        let len = lengths[i].min(MAX_CODE_LEN) as u32;
+        packed[i] = (len << 16) | (codes[i] as u32);
     }
     packed
 }
@@ -53,11 +54,11 @@ fn build_packed(lengths: &[u8; MAX_SYMBOLS], codes: &[u16; MAX_SYMBOLS]) -> [u32
 ///   `sym0 | (sym1 << 8) | (nb_bits << 16) | (nb_syms << 24)`.
 #[derive(Debug, Clone)]
 pub struct HuffmanDecodeTable {
-    pub max_bits: u8,
+    max_bits: u8,
     /// Flat lookup indexed by top `max_bits` bits: `(len << 8) | sym`.
-    pub entries: Vec<u16>,
-    /// True when every entry has `len >= 1` (guaranteed for complete zstd trees).
-    pub complete: bool,
+    entries: Vec<u16>,
+    /// True when every entry has `1 <= len <= max_bits <= MAX_CODE_LEN` (complete zstd tree).
+    complete: bool,
     /// Lazy 11-bit (2048-entry) 2-symbol decode table (`HUF_DEltX2` equivalent).
     entries2: Vec<u32>,
     /// True when `entries2` is built and valid for the current `entries`.
@@ -82,28 +83,48 @@ impl HuffmanDecodeTable {
         dt
     }
 
+    /// Maximum code length in bits for this decode table.
+    #[inline(always)]
+    pub fn max_bits(&self) -> u8 {
+        self.max_bits
+    }
+
     /// Rebuild this decode table in-place from `table`, reusing its `Vec` allocation.
     pub fn rebuild_from(&mut self, table: &HuffmanTable) {
         let max_bits = table.max_bits;
-        let table_size = 1usize << max_bits;
-        self.max_bits = max_bits;
         self.has_x2 = false;
         self.entries.clear();
+        if max_bits == 0 || max_bits > MAX_CODE_LEN {
+            self.max_bits = 0;
+            self.complete = false;
+            return;
+        }
+        let table_size = 1usize << max_bits;
+        self.max_bits = max_bits;
         self.entries.resize(table_size, 0u16);
         let mut filled = 0usize;
+        let mut valid = true;
         for sym in 0..MAX_SYMBOLS {
             let len = table.lengths[sym];
             if len == 0 {
                 continue;
             }
+            if len > max_bits {
+                valid = false;
+                break;
+            }
             let shift = max_bits - len;
             let base = (table.codes[sym] as usize) << shift;
             let fill = 1usize << shift;
+            if base.saturating_add(fill) > table_size {
+                valid = false;
+                break;
+            }
             let packed = ((len as u16) << 8) | (sym as u16);
             self.entries[base..base + fill].fill(packed);
             filled += fill;
         }
-        self.complete = filled == table_size;
+        self.complete = valid && filled == table_size;
     }
 
     /// Returns true if the 2-symbol table is already built for the current Huffman tree.
@@ -114,7 +135,12 @@ impl HuffmanDecodeTable {
 
     /// Lazily build the 2048-entry 2-symbol (`HUF_DEltX2`) lookup table from `self.entries`.
     pub(crate) fn ensure_x2(&mut self) {
-        if self.has_x2 || !self.complete || self.max_bits == 0 || self.max_bits > MAX_CODE_LEN {
+        if self.has_x2
+            || !self.complete
+            || self.max_bits == 0
+            || self.max_bits > MAX_CODE_LEN
+            || self.entries.len() != (1usize << self.max_bits)
+        {
             return;
         }
         if self.entries2.len() != X2_TABLE_SIZE {
@@ -125,10 +151,12 @@ impl HuffmanDecodeTable {
         let e2 = self.entries2.as_mut_slice();
         let mask = X2_TABLE_SIZE - 1;
         for idx in 0..X2_TABLE_SIZE {
+            // SAFETY: `idx < 2048 == 1 << MAX_CODE_LEN`, so `idx >> shift < 1 << max_bits == e1.len()`.
             let v0 = unsafe { *e1.get_unchecked(idx >> shift) };
             let sym0 = (v0 & 0xFF) as u32;
             let len0 = (v0 >> 8) as u32;
             let rem = (idx << len0) & mask;
+            // SAFETY: `rem <= mask == 2047`, so `rem >> shift < 1 << max_bits == e1.len()`.
             let v1 = unsafe { *e1.get_unchecked(rem >> shift) };
             let sym1 = (v1 & 0xFF) as u32;
             let len1 = (v1 >> 8) as u32;
@@ -138,6 +166,7 @@ impl HuffmanDecodeTable {
             } else {
                 sym0 | (len0 << 16) | (1u32 << 24)
             };
+            // SAFETY: `idx < X2_TABLE_SIZE == e2.len()`.
             unsafe {
                 *e2.get_unchecked_mut(idx) = packed;
             }
@@ -155,16 +184,21 @@ impl HuffmanDecodeTable {
         if expected_count == 0 {
             return Ok(());
         }
-        if stream.is_empty() {
-            return Err(ZstdError::UnexpectedEof);
+        if self.max_bits == 0
+            || self.max_bits > MAX_CODE_LEN
+            || self.entries.len() != (1usize << self.max_bits)
+        {
+            return Err(ZstdError::HuffmanError("invalid Huffman decode table"));
         }
 
         let max_bits = self.max_bits as u32;
         let entries = self.entries.as_slice();
-        let mut reader = BitReader::new(stream);
+        let mut reader = BitReader::try_new(stream)?;
         reader.reload();
 
-        out.reserve(expected_count + 4);
+        let reserve_bytes = expected_count.saturating_add(4);
+        out.try_reserve(reserve_bytes)
+            .map_err(|_| ZstdError::SizeLimit(reserve_bytes as u64))?;
         let start_len = out.len();
         let out_ptr = out.as_mut_ptr();
         let mut written = 0usize;
@@ -178,6 +212,8 @@ impl HuffmanDecodeTable {
 
             macro_rules! sdec1 {
                 () => {{
+                    // SAFETY: `shift == 64 - max_bits` with `1 <= max_bits <= 11`, so
+                    // `(buf >> shift) < (1 << max_bits) == entries.len()`.
                     let e = unsafe { *entries.get_unchecked((buf >> shift) as usize) };
                     let nb = (e >> 8) as u32;
                     buf <<= nb;
@@ -191,15 +227,21 @@ impl HuffmanDecodeTable {
                 let mut word = sdec1!();
                 word |= sdec1!() << 8;
                 word |= sdec1!() << 16;
+                // SAFETY: `(buf >> shift) < (1 << max_bits) == entries.len()`.
                 let e3 = unsafe { *entries.get_unchecked((buf >> shift) as usize) };
                 bc += (e3 >> 8) as u32;
                 word |= ((e3 & 0xFF) as u32) << 24;
 
+                // Each complete-table entry has `nb <= 11`, and `bc` starts `<= 7`, so
+                // `bc <= 7 + 44 = 51` => `(bc >> 3) <= 6 < 8 <= p`, and `p` monotonically
+                // decreases from `stream.len() - 8`, preserving `p + 8 <= stream.len()`.
                 p -= (bc >> 3) as usize;
                 bc &= 7;
+                // SAFETY: `p + 8 <= stream.len()`, so unaligned 8-byte read is in bounds.
                 let raw = unsafe { u64::from_le(s_ptr.add(p).cast::<u64>().read_unaligned()) };
                 buf = raw << bc;
 
+                // SAFETY: `out` has spare capacity `>= expected_count + 4` and `written + 4 <= expected_count`.
                 unsafe {
                     out_ptr
                         .add(start_len + written)
@@ -209,6 +251,7 @@ impl HuffmanDecodeTable {
                 written += 4;
             }
             if written > 0 {
+                // SAFETY: `p + 8 <= stream.len()` is maintained by every iteration above.
                 let raw = unsafe { u64::from_le(s_ptr.add(p).cast::<u64>().read_unaligned()) };
                 reader.set_state(p, raw, bc);
             }
@@ -220,6 +263,7 @@ impl HuffmanDecodeTable {
             if reader.is_empty() {
                 return Err(ZstdError::HuffmanError("unexpected end of Huffman bitstream"));
             }
+            // SAFETY: `peek_bits(max_bits) < (1 << max_bits) == entries.len()`.
             let e = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
             let len = (e >> 8) as u32;
             if len == 0 {
@@ -229,12 +273,21 @@ impl HuffmanDecodeTable {
                 return Err(ZstdError::HuffmanError("Huffman bitstream overrun"));
             }
             reader.skip_bits(len);
+            // SAFETY: `written < expected_count` and `out` reserved `expected_count + 4` bytes.
             unsafe {
                 *out_ptr.add(start_len + written) = e as u8;
             }
             written += 1;
         }
 
+        reader.reload();
+        if reader.ptr() != 0 || reader.bits_consumed() != 64 {
+            return Err(ZstdError::HuffmanError(
+                "Huffman bitstream not cleanly exhausted",
+            ));
+        }
+
+        // SAFETY: All `written == expected_count` bytes in `start_len..start_len + written` were initialized.
         unsafe {
             out.set_len(start_len + written);
         }
@@ -255,6 +308,7 @@ impl HuffmanDecodeTable {
         self.decode_four_streams_with_mode(s1, s2, s3, s4, total_regen, self.has_x2, out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_four_streams_with_mode(
         &self,
         s1: &[u8],
@@ -267,6 +321,12 @@ impl HuffmanDecodeTable {
     ) -> Result<()> {
         if total_regen == 0 {
             return Ok(());
+        }
+        if self.max_bits == 0
+            || self.max_bits > MAX_CODE_LEN
+            || self.entries.len() != (1usize << self.max_bits)
+        {
+            return Err(ZstdError::HuffmanError("invalid Huffman decode table"));
         }
         let per = total_regen.div_ceil(4);
         let c1 = per.min(total_regen);
@@ -292,16 +352,18 @@ impl HuffmanDecodeTable {
         let max_bits = self.max_bits as u32;
         let entries = self.entries.as_slice();
 
-        let mut r1 = BitReader::new(s1);
-        let mut r2 = BitReader::new(s2);
-        let mut r3 = BitReader::new(s3);
-        let mut r4 = BitReader::new(s4);
+        let mut r1 = BitReader::try_new(s1)?;
+        let mut r2 = BitReader::try_new(s2)?;
+        let mut r3 = BitReader::try_new(s3)?;
+        let mut r4 = BitReader::try_new(s4)?;
         r1.reload();
         r2.reload();
         r3.reload();
         r4.reload();
 
-        out.reserve(total_regen + 16);
+        let reserve_bytes = total_regen.saturating_add(16);
+        out.try_reserve(reserve_bytes)
+            .map_err(|_| ZstdError::SizeLimit(reserve_bytes as u64))?;
         let base = out.len();
         let out_ptr = out.as_mut_ptr();
         let o1 = base;
@@ -309,7 +371,7 @@ impl HuffmanDecodeTable {
         let o3 = base + c1 + c2;
         let o4 = base + c1 + c2 + c3;
 
-        let (k1, k2, k3, k4) = if use_x2 && self.has_x2 && c4 >= 8 {
+        let (k1, k2, k3, k4) = if use_x2 && self.has_x2 && self.entries2.len() == X2_TABLE_SIZE && c4 >= 8 {
             let entries2 = self.entries2.as_slice();
             let s1_ptr = s1.as_ptr();
             let s2_ptr = s2.as_ptr();
@@ -331,11 +393,14 @@ impl HuffmanDecodeTable {
             let mut buf3 = r3.bit_container().wrapping_shl(bc3);
             let mut buf4 = r4.bit_container().wrapping_shl(bc4);
 
+            // SAFETY: `o1..o4` and `o_i + c_i - 8` are all within `base..=base + total_regen`,
+            // which is inside `out`'s reserved allocation (`c1 >= c2 >= c3 >= c4 >= 8`).
             let mut d1 = unsafe { out_ptr.add(o1) };
             let mut d2 = unsafe { out_ptr.add(o2) };
             let mut d3 = unsafe { out_ptr.add(o3) };
             let mut d4 = unsafe { out_ptr.add(o4) };
 
+            // SAFETY: `o_i + c_i - 8` are within `base..=base + total_regen` (`c1 >= c2 >= c3 >= c4 >= 8`).
             let end1 = unsafe { out_ptr.add(o1 + c1 - 8) };
             let end2 = unsafe { out_ptr.add(o2 + c2 - 8) };
             let end3 = unsafe { out_ptr.add(o3 + c3 - 8) };
@@ -343,10 +408,13 @@ impl HuffmanDecodeTable {
 
             macro_rules! dec2 {
                 ($buf:expr, $bc:expr, $dst:expr) => {{
+                    // SAFETY: `X2_SHIFT == 53`, so `$buf >> 53 < 2048 == entries2.len()`.
                     let e = unsafe { *entries2.get_unchecked(($buf >> X2_SHIFT) as usize) };
                     let nb = (e >> 16) & 0xFF;
                     $buf <<= nb;
                     $bc += nb;
+                    // SAFETY: Loop entry guarantees `$dst <= start + c_i - 8`; 4 calls write at most
+                    // 2 bytes per call (`<= start + c_i`), never overlapping adjacent stream segments.
                     unsafe {
                         $dst.cast::<u16>().write_unaligned((e as u16).to_le());
                         $dst = $dst.add((e >> 24) as usize);
@@ -356,8 +424,11 @@ impl HuffmanDecodeTable {
 
             macro_rules! dec2_last {
                 ($buf:expr, $bc:expr, $dst:expr) => {{
+                    // SAFETY: `$buf >> X2_SHIFT < 2048 == entries2.len()`.
                     let e = unsafe { *entries2.get_unchecked(($buf >> X2_SHIFT) as usize) };
                     $bc += (e >> 16) & 0xFF;
+                    // SAFETY: After 3 prior `dec2!` calls (`<= +6` bytes), `$dst <= start + c_i - 2`,
+                    // so writing 2 bytes stays strictly within `[start, start + c_i)`.
                     unsafe {
                         $dst.cast::<u16>().write_unaligned((e as u16).to_le());
                         $dst = $dst.add((e >> 24) as usize);
@@ -367,8 +438,11 @@ impl HuffmanDecodeTable {
 
             macro_rules! refill {
                 ($sptr:expr, $p:expr, $bc:expr, $buf:expr) => {{
+                    // `$bc` starts `<= 7` and 4 `dec2` calls add at most `4 * 11 = 44`, so
+                    // `($bc >> 3) <= 6 < 8 <= $p` and `$p + 8 <= stream.len()`.
                     $p -= ($bc >> 3) as usize;
                     $bc &= 7;
+                    // SAFETY: `$p + 8 <= stream.len()`, so unaligned 8-byte read is in bounds.
                     let raw = unsafe { u64::from_le($sptr.add($p).cast::<u64>().read_unaligned()) };
                     $buf = raw << $bc;
                 }};
@@ -420,13 +494,17 @@ impl HuffmanDecodeTable {
                         dec2_last!($buf, $bc, $d);
                         refill!($sptr, $p, $bc, $buf);
                     }
+                    // SAFETY: `$base_off <= base + total_regen <= out.capacity()`, and `$d` was
+                    // derived from `out_ptr.add($base_off)` within the same allocation.
                     let start_d = unsafe { out_ptr.add($base_off) };
                     if $d != start_d {
+                        // SAFETY: `$p + 8 <= stream.len()` holds after every `refill!`.
                         let raw =
                             unsafe { u64::from_le($sptr.add($p).cast::<u64>().read_unaligned()) };
                         $r.set_state($p, raw, $bc);
                     }
-                    ($d as usize) - (start_d as usize)
+                    // SAFETY: `$d >= start_d` and both point into `out`'s single allocation.
+                    unsafe { $d.offset_from(start_d) as usize }
                 }};
             }
 
@@ -459,6 +537,7 @@ impl HuffmanDecodeTable {
 
             macro_rules! dec1 {
                 ($buf:expr, $bc:expr) => {{
+                    // SAFETY: `shift == 64 - max_bits`, so `$buf >> shift < entries.len()`.
                     let e = unsafe { *entries.get_unchecked(($buf >> shift) as usize) };
                     let nb = (e >> 8) as u32;
                     $buf <<= nb;
@@ -469,6 +548,7 @@ impl HuffmanDecodeTable {
 
             macro_rules! dec1_last {
                 ($buf:expr, $bc:expr) => {{
+                    // SAFETY: `$buf >> shift < entries.len()`.
                     let e = unsafe { *entries.get_unchecked(($buf >> shift) as usize) };
                     $bc += (e >> 8) as u32;
                     (e & 0xFF) as u32
@@ -477,8 +557,10 @@ impl HuffmanDecodeTable {
 
             macro_rules! refill1 {
                 ($sptr:expr, $p:expr, $bc:expr, $buf:expr) => {{
+                    // `$bc <= 7 + 44 = 51` => `($bc >> 3) <= 6 < 8 <= $p` and `$p + 8 <= stream.len()`.
                     $p -= ($bc >> 3) as usize;
                     $bc &= 7;
+                    // SAFETY: `$p + 8 <= stream.len()`, so unaligned 8-byte read is in bounds.
                     let raw = unsafe { u64::from_le($sptr.add($p).cast::<u64>().read_unaligned()) };
                     $buf = raw << $bc;
                 }};
@@ -512,6 +594,8 @@ impl HuffmanDecodeTable {
                 refill1!(s3_ptr, p3, bc3, buf3);
                 refill1!(s4_ptr, p4, bc4, buf4);
 
+                // SAFETY: `i + 4 <= c4 <= c3 <= c2 <= c1`, so each 4-byte write stays inside its
+                // disjoint stream slice `[o_k, o_k + c_k)` within `out`'s reserved capacity.
                 unsafe {
                     out_ptr.add(o1 + i).cast::<u32>().write_unaligned(w1.to_le());
                     out_ptr.add(o2 + i).cast::<u32>().write_unaligned(w2.to_le());
@@ -521,6 +605,7 @@ impl HuffmanDecodeTable {
                 i += 4;
             }
             if i > 0 {
+                // SAFETY: `p1..p4` each satisfy `p_k + 8 <= s_k.len()` after `refill1!`.
                 let raw1 = unsafe { u64::from_le(s1_ptr.add(p1).cast::<u64>().read_unaligned()) };
                 let raw2 = unsafe { u64::from_le(s2_ptr.add(p2).cast::<u64>().read_unaligned()) };
                 let raw3 = unsafe { u64::from_le(s3_ptr.add(p3).cast::<u64>().read_unaligned()) };
@@ -542,6 +627,7 @@ impl HuffmanDecodeTable {
                     if reader.is_empty() {
                         return Err(ZstdError::HuffmanError("unexpected end of Huffman bitstream"));
                     }
+                    // SAFETY: `peek_bits(max_bits) < (1 << max_bits) == entries.len()`.
                     let e = unsafe { *entries.get_unchecked(reader.peek_bits(max_bits)) };
                     let len = (e >> 8) as u32;
                     if len == 0 {
@@ -551,10 +637,17 @@ impl HuffmanDecodeTable {
                         return Err(ZstdError::HuffmanError("Huffman bitstream overrun"));
                     }
                     reader.skip_bits(len);
+                    // SAFETY: `dst_off + k < base + total_regen <= out.capacity()`.
                     unsafe {
                         *out_ptr.add(dst_off + k) = e as u8;
                     }
                     k += 1;
+                }
+                reader.reload();
+                if reader.ptr() != 0 || reader.bits_consumed() != 64 {
+                    return Err(ZstdError::HuffmanError(
+                        "Huffman bitstream not cleanly exhausted",
+                    ));
                 }
                 Ok(())
             };
@@ -564,6 +657,8 @@ impl HuffmanDecodeTable {
         finish_tail(&mut r3, k3, c3, o3)?;
         finish_tail(&mut r4, k4, c4, o4)?;
 
+        // SAFETY: All 4 disjoint segments `[o1..o2)`, `[o2..o3)`, `[o3..o4)`, `[o4..base + total_regen)`
+        // are fully initialized (`c1 + c2 + c3 + c4 == total_regen`).
         unsafe {
             out.set_len(base + total_regen);
         }
@@ -719,8 +814,10 @@ impl HuffmanTable {
 
     #[inline(always)]
     fn encode_stream_with_packed(packed: &[u32; MAX_SYMBOLS], data: &[u8], out: &mut Vec<u8>) {
+        // Worst case: 11 bits/symbol (< 1.5 B/sym) + sentinel + 8B unaligned flush slop <= 2*len + 16.
         out.reserve(data.len() * 2 + 16);
         let start_len = out.len();
+        // SAFETY: `start_len == out.len() <= out.capacity()`, so `dst` points to the spare region.
         let dst = unsafe { out.as_mut_ptr().add(start_len) };
         let src = data.as_ptr();
 
@@ -731,7 +828,9 @@ impl HuffmanTable {
 
         while i >= 4 {
             i -= 4;
+            // SAFETY: `i + 4 <= data.len()`, so 4 bytes from `src.add(i)` are readable unaligned.
             let w = unsafe { u32::from_le(src.add(i).cast::<u32>().read_unaligned()) };
+            // SAFETY: Each extracted byte is in `0..256 == MAX_SYMBOLS == packed.len()`.
             let p0 = unsafe { *packed.get_unchecked((w >> 24) as usize) };
             let p1 = unsafe { *packed.get_unchecked(((w >> 16) & 0xFF) as usize) };
             let p2 = unsafe { *packed.get_unchecked(((w >> 8) & 0xFF) as usize) };
@@ -755,6 +854,7 @@ impl HuffmanTable {
             pending_bits += b01 + l2 + l3;
 
             let n_bytes = (pending_bits >> 3) as usize;
+            // SAFETY: Each symbol is `<= 11` bits, so `written + 8 <= data.len() * 2 + 16 <= spare`.
             unsafe {
                 dst.add(written)
                     .cast::<u64>()
@@ -767,6 +867,7 @@ impl HuffmanTable {
 
         while i > 0 {
             i -= 1;
+            // SAFETY: `i < data.len()` and `*src.add(i) as usize < 256 == packed.len()`.
             let p = unsafe { *packed.get_unchecked(*src.add(i) as usize) };
             let l = p >> 16;
             debug_assert!(l > 0);
@@ -777,6 +878,8 @@ impl HuffmanTable {
         pending |= 1u64 << pending_bits;
         pending_bits += 1;
         let rem_bytes = pending_bits.div_ceil(8) as usize;
+        // SAFETY: `written + 8 <= data.len() * 2 + 16` (reserved above), `rem_bytes <= 6 <= 8`,
+        // and all bytes in `start_len..start_len + written + rem_bytes` have been initialized.
         unsafe {
             dst.add(written)
                 .cast::<u64>()
@@ -834,9 +937,13 @@ impl HuffmanTable {
     ///
     /// Uses 4-symbol unrolled branchless `u64` flushing with zero intermediate allocations.
     pub fn encode_stream_into(&self, data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        if self.max_bits > MAX_CODE_LEN || self.lengths.iter().any(|&l| l > MAX_CODE_LEN) {
+            return Err(ZstdError::HuffmanError("Huffman code length exceeds 11"));
+        }
         // Worst case: 11 bits/symbol + sentinel + 8-byte unaligned flush slop.
         out.reserve(data.len() * 2 + 16);
         let start_len = out.len();
+        // SAFETY: `start_len == out.len() <= out.capacity()`, so `dst` points to the spare region.
         let dst = unsafe { out.as_mut_ptr().add(start_len) };
         let lengths = &self.lengths;
         let codes = &self.codes;
@@ -847,6 +954,7 @@ impl HuffmanTable {
         let mut i = data.len();
 
         while i >= 4 {
+            // SAFETY: `i >= 4` and `i <= data.len()`, so indices `i-4..i` are in bounds.
             let s0 = unsafe { *data.get_unchecked(i - 1) } as usize;
             let s1 = unsafe { *data.get_unchecked(i - 2) } as usize;
             let s2 = unsafe { *data.get_unchecked(i - 3) } as usize;
@@ -872,6 +980,7 @@ impl HuffmanTable {
             pending_bits += l3 as u32;
 
             let n_bytes = (pending_bits >> 3) as usize;
+            // SAFETY: Every code length `<= 11`, so `written + 8 <= data.len() * 2 + 16 <= spare`.
             unsafe {
                 dst.add(written)
                     .cast::<u64>()
@@ -884,6 +993,7 @@ impl HuffmanTable {
 
         while i > 0 {
             i -= 1;
+            // SAFETY: `i < data.len()`.
             let s = unsafe { *data.get_unchecked(i) } as usize;
             let l = lengths[s];
             if l == 0 {
@@ -897,6 +1007,8 @@ impl HuffmanTable {
         pending |= 1u64 << pending_bits;
         pending_bits += 1;
         let rem_bytes = pending_bits.div_ceil(8) as usize;
+        // SAFETY: `written + 8 <= data.len() * 2 + 16` (reserved above), `rem_bytes <= 6 <= 8`,
+        // and all bytes in `start_len..start_len + written + rem_bytes` are initialized.
         unsafe {
             dst.add(written)
                 .cast::<u64>()
@@ -1043,10 +1155,9 @@ fn build_lengths(freqs: &[u32], max_len: u8) -> Result<[u8; MAX_SYMBOLS]> {
     let mut parent = [0u16; MAX_SYMBOLS * 2];
     let mut leaf_head = 0usize;
     let mut int_head = 0usize;
-    let mut int_tail = 0usize;
 
     let total_nodes = 2 * num_sym - 1;
-    for cur_node in num_sym..total_nodes {
+    for (int_tail, cur_node) in (num_sym..total_nodes).enumerate() {
         let mut pick = || -> (u64, usize) {
             let take_leaf = leaf_head < num_sym
                 && (int_head >= int_tail || (leaves[leaf_head].0 as u64) <= internal[int_head]);
@@ -1065,7 +1176,6 @@ fn build_lengths(freqs: &[u32], max_len: u8) -> Result<[u8; MAX_SYMBOLS]> {
         parent[c1] = cur_node as u16;
         parent[c2] = cur_node as u16;
         internal[int_tail] = f1 + f2;
-        int_tail += 1;
     }
 
     // Compute depths top-down in one reverse pass (root is total_nodes - 1 with depth 0).
@@ -1376,11 +1486,7 @@ fn decode_fse_weights_into(data: &[u8], weights_out: &mut [u8; MAX_SYMBOLS]) -> 
     }
 
     let bitstream = &data[consumed..];
-    if bitstream.is_empty() {
-        return Err(ZstdError::UnexpectedEof);
-    }
-
-    let mut reader = BitReader::new(bitstream);
+    let mut reader = BitReader::try_new(bitstream)?;
     let state_bits = accuracy_log as u32;
     if reader.bits_left() < 2 * state_bits {
         return Err(ZstdError::UnexpectedEof);
@@ -1472,8 +1578,8 @@ mod tests {
     fn test_fse_compressed_weights_all_256_symbols() {
         // Skewed distribution across all 256 byte values (>128 symbols -> requires FSE weights!)
         let mut freqs = [0u32; MAX_SYMBOLS];
-        for i in 0..MAX_SYMBOLS {
-            freqs[i] = if i < 16 {
+        for (i, slot) in freqs.iter_mut().enumerate() {
+            *slot = if i < 16 {
                 1000 - (i as u32 * 40)
             } else if i < 64 {
                 50

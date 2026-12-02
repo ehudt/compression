@@ -135,9 +135,13 @@ impl ParseSink for SequenceCollector<'_> {
         if self.invalid {
             return;
         }
+        debug_assert!(start <= end && end <= self.data.len());
         let len = end - start;
         let dst_len = self.literals.len();
         if dst_len + len + 16 <= self.literals.capacity() {
+            // SAFETY: `start + len == end <= self.data.len()` and `dst_len + len + 16 <= capacity`.
+            // The 8B/16B fast paths additionally check `start + 8 <= data.len()` / `start + 16 <= data.len()`,
+            // and `self.data` (borrowed) cannot alias `self.literals` (mutably owned).
             unsafe {
                 let src = self.data.as_ptr().add(start);
                 let dst = self.literals.as_mut_ptr().add(dst_len);
@@ -182,6 +186,8 @@ impl ParseSink for SequenceCollector<'_> {
             return;
         };
 
+        // SAFETY: `literal_length_code` returns `< 36`, `match_length_code` returns `< 53`,
+        // and `offset_code` returns `< OFFSET_DEFAULT_NORM.len() == 29 < 32`.
         unsafe {
             *self.counts.ll.get_unchecked_mut(ll_code) += 1;
             *self.counts.ml.get_unchecked_mut(ml_code) += 1;
@@ -198,6 +204,7 @@ impl ParseSink for SequenceCollector<'_> {
         };
         let seq_len = self.sequences.len();
         if seq_len < self.sequences.capacity() {
+            // SAFETY: `seq_len < self.sequences.capacity()`, so slot `seq_len` is writable.
             unsafe {
                 self.sequences.as_mut_ptr().add(seq_len).write(seq);
                 self.sequences.set_len(seq_len + 1);
@@ -210,6 +217,7 @@ impl ParseSink for SequenceCollector<'_> {
 
     #[inline(always)]
     fn sequence(&mut self, lit_start: usize, lit_end: usize, offset: usize, length: usize) {
+        debug_assert!(lit_start <= lit_end && lit_end <= self.data.len());
         let lit_len = lit_end - lit_start;
         // Fast path for the 99.999% common case: valid block-bounded lengths & pre-reserved buffers.
         if !self.invalid
@@ -223,6 +231,9 @@ impl ParseSink for SequenceCollector<'_> {
                 let dst_len = self.literals.len();
                 let cap = self.literals.capacity();
                 if dst_len + lit_len + 16 <= cap && lit_end + 16 <= self.data.len() {
+                    // SAFETY: `dst_len + lit_len + 16 <= cap` and `lit_end + 16 <= data.len()`.
+                    // Each loop iteration runs with `dst < end_dst == dst_start + lit_len`, so
+                    // the 16B read/write touches at most `lit_end + 15` and `dst_len + lit_len + 15`.
                     unsafe {
                         let mut src = self.data.as_ptr().add(lit_start);
                         let mut dst = self.literals.as_mut_ptr().add(dst_len);
@@ -240,6 +251,7 @@ impl ParseSink for SequenceCollector<'_> {
                         self.literals.set_len(dst_len + lit_len);
                     }
                 } else if dst_len + lit_len <= cap {
+                    // SAFETY: `lit_start + lit_len == lit_end <= data.len()` and `dst_len + lit_len <= cap`.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             self.data.as_ptr().add(lit_start),
@@ -256,6 +268,7 @@ impl ParseSink for SequenceCollector<'_> {
             let (ll_code, ll_extra) = if lit_len < 16 {
                 (lit_len, 0u16)
             } else if lit_len < 128 {
+                // SAFETY: `lit_len < 128 == LL_SMALL_CODE.len()`, and `LL_SMALL_CODE` entries are `<= 25 < 36`.
                 let c = unsafe { *LL_SMALL_CODE.get_unchecked(lit_len) } as usize;
                 let base = unsafe { LITERALS_LENGTH_EXTRA.get_unchecked(c).0 };
                 (c, (lit_len as u32 - base) as u16)
@@ -268,6 +281,7 @@ impl ParseSink for SequenceCollector<'_> {
             let (ml_code, ml_extra) = if adj < 32 {
                 (adj, 0u16)
             } else if adj < 128 {
+                // SAFETY: `adj < 128 == ML_SMALL_CODE.len()`, and `ML_SMALL_CODE` entries are `<= 42 < 53`.
                 let c = unsafe { *ML_SMALL_CODE.get_unchecked(adj) } as usize;
                 let base = unsafe { MATCH_LENGTH_EXTRA.get_unchecked(c).0 };
                 (c, (length as u32 - base) as u16)
@@ -285,6 +299,8 @@ impl ParseSink for SequenceCollector<'_> {
             let of_code = usize::BITS as usize - 1 - raw.leading_zeros() as usize;
             let of_extra = (raw - (1usize << of_code)) as u32;
 
+            // SAFETY: Bounds above enforce `ll_code <= 35 < 36`, `ml_code <= 52 < 53`,
+            // and `raw <= (1 << 28) + 2` => `of_code <= 28 < 32`.
             unsafe {
                 *self.counts.ll.get_unchecked_mut(ll_code) += 1;
                 *self.counts.ml.get_unchecked_mut(ml_code) += 1;
@@ -301,6 +317,7 @@ impl ParseSink for SequenceCollector<'_> {
             };
             let seq_len = self.sequences.len();
             if seq_len < self.sequences.capacity() {
+                // SAFETY: `seq_len < self.sequences.capacity()`, so slot `seq_len` is writable.
                 unsafe {
                     self.sequences.as_mut_ptr().add(seq_len).write(seq);
                     self.sequences.set_len(seq_len + 1);
@@ -743,36 +760,36 @@ fn select_fse_mode(
     }
 
     // Candidate B: Repeat previous block's table (mode 3) — 0 header bytes
-    if let Some(prev_tbl) = prev {
-        if prev_tbl.as_ref().covers(counts) {
-            let repeat_bits = prev_tbl.as_ref().estimate_bits(counts);
-            if repeat_bits < best_bits {
-                best_bits = repeat_bits;
-                best_mode = Some(ChosenFseMode {
-                    mode: 3,
-                    header: Vec::new(),
-                    table: prev_tbl.clone(),
-                });
-            }
+    if let Some(prev_tbl) = prev
+        && prev_tbl.as_ref().covers(counts)
+    {
+        let repeat_bits = prev_tbl.as_ref().estimate_bits(counts);
+        if repeat_bits < best_bits {
+            best_bits = repeat_bits;
+            best_mode = Some(ChosenFseMode {
+                mode: 3,
+                header: Vec::new(),
+                table: prev_tbl.clone(),
+            });
         }
     }
 
     // Candidate C: Custom FSE table (mode 2) when enough sequences to amortize header
     if total >= 16 || best_mode.is_none() {
         let table_log = optimal_table_log(max_log, total, max_sym);
-        if let Ok(norm) = normalize_counts(&counts[..=max_sym], total as u32, table_log) {
-            if let (Ok(ctable), Ok(header)) = (
+        if let Ok(norm) = normalize_counts(&counts[..=max_sym], total as u32, table_log)
+            && let (Ok(ctable), Ok(header)) = (
                 FseCTable::from_norm(&norm, table_log),
                 write_distribution_table(&norm, table_log),
-            ) {
-                let custom_bits = ctable.estimate_bits(counts) + (header.len() as u64) * 8;
-                if custom_bits + 16 < best_bits || best_mode.is_none() {
-                    best_mode = Some(ChosenFseMode {
-                        mode: 2,
-                        header,
-                        table: SavedEncoderFseTable::Owned(ctable),
-                    });
-                }
+            )
+        {
+            let custom_bits = ctable.estimate_bits(counts) + (header.len() as u64) * 8;
+            if custom_bits + 16 < best_bits || best_mode.is_none() {
+                best_mode = Some(ChosenFseMode {
+                    mode: 2,
+                    header,
+                    table: SavedEncoderFseTable::Owned(ctable),
+                });
             }
         }
     }
@@ -847,6 +864,8 @@ fn encode_sequences_into(
 
     // Direct branchless u64 bitstream writer into `out`'s spare capacity.
     let bit_start = out.len();
+    debug_assert!(bit_start + sequences.len() * 12 + 64 <= out.capacity());
+    // SAFETY: `bit_start == out.len() <= out.capacity()`, so `dst` points to the spare region.
     let dst = unsafe { out.as_mut_ptr().add(bit_start) };
     let mut pending: u64 = 0;
     let mut pending_bits: u32 = 0;
@@ -855,6 +874,8 @@ fn encode_sequences_into(
     macro_rules! flush_u64 {
         () => {{
             let n_bytes = (pending_bits >> 3) as usize;
+            // SAFETY: Each sequence emits at most 89 bits (< 12 bytes), and `out` reserved
+            // `bit_start + sequences.len() * 12 + 64` bytes, so `written + 8` stays in capacity.
             unsafe {
                 dst.add(written)
                     .cast::<u64>()
@@ -869,18 +890,24 @@ fn encode_sequences_into(
     macro_rules! encode_fse_sym {
         ($tbl:expr, $state:expr, $sym:expr) => {{
             if $tbl.accuracy_log > 0 {
+                debug_assert!($sym < $tbl.symbol_tt.len());
+                // SAFETY: `select_fse_mode` only selects tables covering every active symbol in `counts`,
+                // and `state_table` invariants guarantee `next_idx < state_table.len()` for valid states.
                 let tt = unsafe { *$tbl.symbol_tt.get_unchecked($sym) };
                 let s = $state as u32;
                 let nb_bits = (s + tt.delta_nb_bits) >> 16;
                 pending |= ((s & ((1u32 << nb_bits) - 1)) as u64) << pending_bits;
                 pending_bits += nb_bits;
                 let next_idx = (tt.delta_find_state + (s >> nb_bits) as i32) as usize;
+                debug_assert!(next_idx < $tbl.state_table.len());
+                // SAFETY: Valid FSE transitions guarantee `next_idx < state_table.len()`.
                 $state = unsafe { *$tbl.state_table.get_unchecked(next_idx) };
             }
         }};
     }
 
     for i in (0..sequences.len()).rev() {
+        // SAFETY: `i` iterates over `0..sequences.len()`.
         let seq = unsafe { *sequences.get_unchecked(i) };
         let ll_c = seq.ll_code as usize;
         let ml_c = seq.ml_code as usize;
@@ -893,6 +920,7 @@ fn encode_sequences_into(
             flush_u64!();
         }
         // LL extra (<=16) + ML extra (<=16) + <=7 leftover = <=39 <= 64.
+        // SAFETY: `SequenceCollector` bounds `ll_c < LITERALS_LENGTH_EXTRA.len()` and `ml_c < MATCH_LENGTH_EXTRA.len()`.
         let ll_nb = unsafe { LITERALS_LENGTH_EXTRA.get_unchecked(ll_c).1 } as u32;
         pending |= (seq.ll_extra as u64) << pending_bits;
         pending_bits += ll_nb;
@@ -926,6 +954,8 @@ fn encode_sequences_into(
     pending |= 1u64 << pending_bits;
     pending_bits += 1;
     let rem_bytes = pending_bits.div_ceil(8) as usize;
+    // SAFETY: `bit_start + written + 8 <= out.capacity()`, `rem_bytes <= 5 <= 8`, and every byte
+    // in `bit_start..bit_start + written + rem_bytes` has been written.
     unsafe {
         dst.add(written)
             .cast::<u64>()
@@ -1000,16 +1030,14 @@ fn encode_literals_into(
         let mut c1 = [0u32; MAX_SYMBOLS];
         let mut c2 = [0u32; MAX_SYMBOLS];
         let mut c3 = [0u32; MAX_SYMBOLS];
-        let mut chunks = data.chunks_exact(4);
-        for chunk in &mut chunks {
-            unsafe {
-                *c0.get_unchecked_mut(*chunk.get_unchecked(0) as usize) += 1;
-                *c1.get_unchecked_mut(*chunk.get_unchecked(1) as usize) += 1;
-                *c2.get_unchecked_mut(*chunk.get_unchecked(2) as usize) += 1;
-                *c3.get_unchecked_mut(*chunk.get_unchecked(3) as usize) += 1;
-            }
+        let (chunks, remainder) = data.as_chunks::<4>();
+        for chunk in chunks {
+            c0[chunk[0] as usize] += 1;
+            c1[chunk[1] as usize] += 1;
+            c2[chunk[2] as usize] += 1;
+            c3[chunk[3] as usize] += 1;
         }
-        for &b in chunks.remainder() {
+        for &b in remainder {
             c0[b as usize] += 1;
         }
         for s in 0..MAX_SYMBOLS {
@@ -1076,29 +1104,29 @@ fn encode_literals_into(
         }
     }
 
-    if let Some((table, huff_header, est)) = fresh_candidate {
-        if est + 2 < data.len() {
-            huff_streams.clear();
-            let res = if use_four_streams {
-                table.encode_four_streams_unchecked_into(data, huff_streams)
-            } else {
-                table.encode_stream_unchecked_into(data, huff_streams);
-                Ok(())
-            };
-            if res.is_ok() {
-                let comp_size = huff_header.len() + huff_streams.len();
-                if comp_size + 2 < data.len()
-                    && write_compressed_section_into(
-                        2,
-                        use_four_streams,
-                        data.len(),
-                        &huff_header,
-                        huff_streams,
-                        out,
-                    )
-                {
-                    return Ok(Some(table));
-                }
+    if let Some((table, huff_header, est)) = fresh_candidate
+        && est + 2 < data.len()
+    {
+        huff_streams.clear();
+        let res = if use_four_streams {
+            table.encode_four_streams_unchecked_into(data, huff_streams)
+        } else {
+            table.encode_stream_unchecked_into(data, huff_streams);
+            Ok(())
+        };
+        if res.is_ok() {
+            let comp_size = huff_header.len() + huff_streams.len();
+            if comp_size + 2 < data.len()
+                && write_compressed_section_into(
+                    2,
+                    use_four_streams,
+                    data.len(),
+                    &huff_header,
+                    huff_streams,
+                    out,
+                )
+            {
+                return Ok(Some(table));
             }
         }
     }

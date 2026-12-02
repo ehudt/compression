@@ -83,7 +83,7 @@ pub struct FseCTable {
 impl FseCTable {
     /// Build a fast FSE compression table from normalized counts (`sum(|norm|) == 1 << accuracy_log`).
     pub fn from_norm(norm: &[i16], accuracy_log: u8) -> Result<Self> {
-        if accuracy_log == 0 || accuracy_log > FSE_MAX_TABLELOG {
+        if !(FSE_MIN_TABLELOG..=FSE_MAX_TABLELOG).contains(&accuracy_log) {
             return Err(ZstdError::FseError("accuracy_log out of range for FseCTable"));
         }
         let table_size = 1usize << accuracy_log;
@@ -234,12 +234,12 @@ impl FseCTable {
         if self.accuracy_log == 0 {
             return;
         }
-        let tt = unsafe { *self.symbol_tt.get_unchecked(sym) };
+        let tt = self.symbol_tt[sym];
         let s = *state as u32;
         let nb_bits = (s + tt.delta_nb_bits) >> 16;
         writer.write_bits((s & ((1u32 << nb_bits) - 1)) as u64, nb_bits);
         let next_idx = (tt.delta_find_state + (s >> nb_bits) as i32) as usize;
-        *state = unsafe { *self.state_table.get_unchecked(next_idx) };
+        *state = self.state_table[next_idx];
     }
 
     /// Flush the final (= decoder initial) state into `writer`.
@@ -278,7 +278,7 @@ pub fn optimal_table_log(max_log: u8, total: usize, max_symbol: usize) -> u8 {
 /// Uses `-1` ("less-than-1") probabilities for rare symbols so they consume only 1 table cell
 /// without distorting high-probability symbols.
 pub fn normalize_counts(counts: &[u32], total: u32, accuracy_log: u8) -> Result<Vec<i16>> {
-    if accuracy_log < FSE_MIN_TABLELOG || accuracy_log > FSE_MAX_TABLELOG {
+    if !(FSE_MIN_TABLELOG..=FSE_MAX_TABLELOG).contains(&accuracy_log) {
         return Err(ZstdError::FseError("accuracy_log out of range"));
     }
     let table_size = 1i32 << accuracy_log;
@@ -329,8 +329,8 @@ pub fn normalize_counts(counts: &[u32], total: u32, accuracy_log: u8) -> Result<
             if c == 0 || norm[i] == -1 {
                 continue;
             }
-            let scaled = (((c as u64) * (remaining_slots as u64) + (distributed_total / 2))
-                / distributed_total) as i32;
+            let num = (c as u64) * (remaining_slots as u64) + (distributed_total / 2);
+            let scaled = num.checked_div(distributed_total).unwrap_or(0) as i32;
             let val = scaled.max(1);
             norm[i] = val as i16;
             sum_assigned += val;
@@ -388,8 +388,8 @@ pub fn normalize_counts(counts: &[u32], total: u32, accuracy_log: u8) -> Result<
 
 /// Build an FSE decode table from normalized counts.
 pub fn build_decode_table(norm: &[i16], accuracy_log: u8) -> Result<FseDecodeTable> {
-    if accuracy_log > FSE_MAX_TABLELOG {
-        return Err(ZstdError::FseError("accuracy_log too large"));
+    if !(FSE_MIN_TABLELOG..=FSE_MAX_TABLELOG).contains(&accuracy_log) {
+        return Err(ZstdError::FseError("accuracy_log out of range"));
     }
     let table_size = 1usize << accuracy_log;
     let high_threshold = table_size - 1;
@@ -537,18 +537,21 @@ pub(crate) fn read_distribution_table_into(
     let mut norm_len: usize = 0;
     let mut bit_pos: usize = 4; // consumed low 4 bits of data[0]
     let data_len = data.len();
-    let total_bits = data_len * 8;
+    let total_bits = data_len.saturating_mul(8);
     let data_ptr = data.as_ptr();
 
     let peek_bits = |pos: usize| -> u32 {
         let byte_idx = pos >> 3;
         let bit_off = pos & 7;
         let word = if byte_idx + 8 <= data_len {
+            // SAFETY: `byte_idx + 8 <= data_len == data.len()`, so 8 bytes from `data_ptr.add(byte_idx)`
+            // are valid to read unaligned.
             unsafe { u64::from_le(data_ptr.add(byte_idx).cast::<u64>().read_unaligned()) }
         } else {
             let mut w = 0u64;
-            let avail = data_len.saturating_sub(byte_idx);
+            let avail = data_len.saturating_sub(byte_idx).min(8);
             for i in 0..avail {
+                // SAFETY: `i < avail <= data_len - byte_idx`, so `byte_idx + i < data_len`.
                 w |= (unsafe { *data_ptr.add(byte_idx + i) } as u64) << (i * 8);
             }
             w
@@ -645,7 +648,7 @@ pub fn read_distribution_table(data: &[u8]) -> Result<(Vec<i16>, u8, usize)> {
 
 /// Serialize an FSE distribution table (NCount) per RFC 8878 §4.1.1 (`FSE_writeNCount`).
 pub fn write_distribution_table(norm: &[i16], accuracy_log: u8) -> Result<Vec<u8>> {
-    if accuracy_log < FSE_MIN_TABLELOG || accuracy_log > FSE_MAX_TABLELOG {
+    if !(FSE_MIN_TABLELOG..=FSE_MAX_TABLELOG).contains(&accuracy_log) {
         return Err(ZstdError::FseError("accuracy_log out of range"));
     }
     let table_size = 1i32 << accuracy_log;
@@ -747,6 +750,20 @@ pub struct BitReader<'a> {
 }
 
 impl<'a> BitReader<'a> {
+    /// Create a new bit-reader after validating RFC 8878 backward bitstream framing:
+    /// `data` must be non-empty and its final byte must be non-zero (containing the sentinel `'1'` bit).
+    pub fn try_new(data: &'a [u8]) -> Result<Self> {
+        let Some(&last) = data.last() else {
+            return Err(ZstdError::UnexpectedEof);
+        };
+        if last == 0 {
+            return Err(ZstdError::CorruptData(
+                "backward bitstream missing sentinel bit in final byte",
+            ));
+        }
+        Ok(Self::new(data))
+    }
+
     /// Create a new bit-reader.  Loads the last ≤8 bytes as a LE u64,
     /// finds the sentinel (highest set bit), and positions the reader
     /// just past it.
@@ -791,19 +808,41 @@ impl<'a> BitReader<'a> {
         self.ptr -= go_back;
         self.bits_consumed -= (go_back << 3) as u32;
         debug_assert!(self.ptr + 8 <= self.data.len());
-        self.bit_container =
-            unsafe { u64::from_le(self.data.as_ptr().add(self.ptr).cast::<u64>().read_unaligned()) };
+        // SAFETY: `self.ptr > 0` before decrementing implies `self.data.len() >= 8` (set in `new`
+        // and maintained monotonically downward), so `self.ptr + 8 <= self.data.len()`.
+        self.bit_container = unsafe {
+            u64::from_le(self.data.as_ptr().add(self.ptr).cast::<u64>().read_unaligned())
+        };
     }
 
-    /// Branchless fast reload when `self.ptr >= 8` (guarantees `go_back == full_bytes <= 7`).
+    /// Safe fast reload: uses the branchless path when `self.ptr >= 8 && self.bits_consumed < 64`,
+    /// otherwise falls back to [`Self::reload`].
     #[inline(always)]
     pub fn reload_fast(&mut self) {
-        debug_assert!(self.ptr >= 8 && self.bits_consumed < 64);
+        if self.ptr >= 8 && self.bits_consumed < 64 {
+            // SAFETY: Just verified `self.ptr >= 8` and `self.bits_consumed < 64`.
+            unsafe { self.reload_fast_unchecked() };
+        } else {
+            self.reload();
+        }
+    }
+
+    /// Branchless fast reload without bounds checks.
+    ///
+    /// # Safety
+    /// Caller must ensure `self.ptr >= 8` (which also guarantees `self.ptr + 8 <= self.data.len()`)
+    /// and `self.bits_consumed <= 64` (so `full_bytes <= 8 <= self.ptr`).
+    #[inline(always)]
+    pub(crate) unsafe fn reload_fast_unchecked(&mut self) {
+        debug_assert!(self.ptr >= 8 && self.bits_consumed <= 64);
         let full_bytes = (self.bits_consumed >> 3) as usize;
         self.ptr -= full_bytes;
         self.bits_consumed &= 7;
-        self.bit_container =
-            unsafe { u64::from_le(self.data.as_ptr().add(self.ptr).cast::<u64>().read_unaligned()) };
+        // SAFETY: Caller guarantees `full_bytes <= 8 <= old_ptr` and `old_ptr + 8 <= data.len()`,
+        // so `self.ptr + 8 <= self.data.len()` holds for an unaligned 8-byte read.
+        self.bit_container = unsafe {
+            u64::from_le(self.data.as_ptr().add(self.ptr).cast::<u64>().read_unaligned())
+        };
     }
 
     /// Current unread byte offset from the start of the bitstream (`>= 8` enables `reload_fast`).
@@ -824,9 +863,10 @@ impl<'a> BitReader<'a> {
         self.bit_container
     }
 
-    /// Restore `BitReader` state after a register-resident fast loop (`ptr + 8 <= data.len()`).
+    /// Restore `BitReader` state after a register-resident fast loop (`ptr == 0 || ptr + 8 <= data.len()`).
     #[inline(always)]
     pub(crate) fn set_state(&mut self, ptr: usize, bit_container: u64, bits_consumed: u32) {
+        debug_assert!(ptr == 0 || ptr + 8 <= self.data.len());
         self.ptr = ptr;
         self.bit_container = bit_container;
         self.bits_consumed = bits_consumed;
@@ -864,11 +904,18 @@ impl<'a> BitReader<'a> {
 
     /// Number of bits still available.
     pub fn bits_left(&self) -> u32 {
-        64u32.saturating_sub(self.bits_consumed) + (self.ptr as u32) * 8
+        64u32
+            .saturating_sub(self.bits_consumed)
+            .saturating_add((self.ptr as u32).saturating_mul(8))
     }
 
     pub fn is_empty(&self) -> bool {
         self.bits_consumed >= 64 && self.ptr == 0
+    }
+
+    /// True if the reader consumed past the start of the bitstream.
+    pub fn is_overrun(&self) -> bool {
+        self.ptr == 0 && self.bits_consumed > 64
     }
 }
 
@@ -876,9 +923,11 @@ impl<'a> BitReader<'a> {
 fn load_bitreader_window(data: &[u8], ptr: usize) -> u64 {
     let avail = data.len() - ptr;
     if avail >= 8 {
+        // SAFETY: `avail = data.len() - ptr >= 8`, so `ptr + 8 <= data.len()` for unaligned read.
         unsafe { u64::from_le(data.as_ptr().add(ptr).cast::<u64>().read_unaligned()) }
     } else {
         let mut bytes = [0u8; 8];
+        // SAFETY: `avail < 8`, `ptr + avail == data.len()`, and `bytes` is a distinct stack buffer of size 8.
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr().add(ptr), bytes.as_mut_ptr(), avail);
         }

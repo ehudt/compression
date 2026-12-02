@@ -3,10 +3,34 @@
 pub mod literals;
 pub mod sequences;
 
-use self::literals::decode_literals_into;
-use self::sequences::{DecoderFseTables, decode_and_execute_sequences};
+use self::literals::decode_literals_into_with_limit;
+use self::sequences::{DecoderFseTables, decode_and_execute_sequences_with_limits};
 use crate::error::{Result, ZstdError};
 use crate::huffman::HuffmanDecodeTable;
+
+/// Maximum zstd block size per RFC 8878 §3.1.1.2.1 (128 KiB).
+pub const MAX_BLOCK_SIZE: usize = 128 * 1024;
+
+/// Resource bounds enforced while decoding a block.
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeLimits {
+    /// Maximum back-reference offset allowed by the frame window.
+    pub window_size: usize,
+    /// Maximum regenerated size allowed for a single block (`min(window_size, 128 KiB)`).
+    pub block_max_size: usize,
+    /// Optional total decompressed output size cap across the entire frame.
+    pub max_output_size: Option<u64>,
+}
+
+impl Default for DecodeLimits {
+    fn default() -> Self {
+        Self {
+            window_size: usize::MAX,
+            block_max_size: MAX_BLOCK_SIZE,
+            max_output_size: None,
+        }
+    }
+}
 
 /// Decode a single zstd block.
 ///
@@ -25,7 +49,7 @@ pub fn decode_block(
     let mut fse_tables = DecoderFseTables::default();
     let mut prev_huff = None;
     let mut lit_scratch = Vec::new();
-    decode_block_with_state(
+    decode_block_with_limits(
         data,
         block_type,
         block_size,
@@ -33,6 +57,7 @@ pub fn decode_block(
         &mut fse_tables,
         &mut prev_huff,
         &mut lit_scratch,
+        DecodeLimits::default(),
         output,
     )
 }
@@ -49,9 +74,47 @@ pub fn decode_block_with_state(
     lit_scratch: &mut Vec<u8>,
     output: &mut Vec<u8>,
 ) -> Result<()> {
+    decode_block_with_limits(
+        data,
+        block_type,
+        block_size,
+        repeat_offsets,
+        fse_tables,
+        prev_huff,
+        lit_scratch,
+        DecodeLimits::default(),
+        output,
+    )
+}
+
+/// Decode a single zstd block with frame-persistent state and explicit RFC 8878 resource limits.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_block_with_limits(
+    data: &[u8],
+    block_type: u8,
+    block_size: usize,
+    repeat_offsets: &mut [usize; 3],
+    fse_tables: &mut DecoderFseTables,
+    prev_huff: &mut Option<HuffmanDecodeTable>,
+    lit_scratch: &mut Vec<u8>,
+    limits: DecodeLimits,
+    output: &mut Vec<u8>,
+) -> Result<()> {
     match block_type {
         0 => {
             // Raw block: data is already uncompressed
+            if data.len() > limits.block_max_size {
+                return Err(ZstdError::CorruptData("raw block exceeds block maximum size"));
+            }
+            let new_len = (output.len() as u64).saturating_add(data.len() as u64);
+            if let Some(max_out) = limits.max_output_size
+                && new_len > max_out
+            {
+                return Err(ZstdError::SizeLimit(new_len));
+            }
+            output
+                .try_reserve(data.len())
+                .map_err(|_| ZstdError::SizeLimit(new_len))?;
             output.extend_from_slice(data);
             Ok(())
         }
@@ -60,6 +123,18 @@ pub fn decode_block_with_state(
             if data.is_empty() {
                 return Err(ZstdError::UnexpectedEof);
             }
+            if block_size > limits.block_max_size {
+                return Err(ZstdError::CorruptData("RLE block exceeds block maximum size"));
+            }
+            let new_len = (output.len() as u64).saturating_add(block_size as u64);
+            if let Some(max_out) = limits.max_output_size
+                && new_len > max_out
+            {
+                return Err(ZstdError::SizeLimit(new_len));
+            }
+            output
+                .try_reserve(block_size)
+                .map_err(|_| ZstdError::SizeLimit(new_len))?;
             output.extend(std::iter::repeat_n(data[0], block_size));
             Ok(())
         }
@@ -71,6 +146,7 @@ pub fn decode_block_with_state(
                 fse_tables,
                 prev_huff,
                 lit_scratch,
+                limits,
                 output,
             )
         }
@@ -85,12 +161,21 @@ fn decode_compressed_block(
     fse_tables: &mut DecoderFseTables,
     prev_huff: &mut Option<HuffmanDecodeTable>,
     lit_scratch: &mut Vec<u8>,
+    limits: DecodeLimits,
     output: &mut Vec<u8>,
 ) -> Result<()> {
     // Decode literals section into reusable scratch (or zero-copy borrow for raw literals)
-    let (literals, seq_start) = decode_literals_into(data, prev_huff, lit_scratch)?;
+    let (literals, seq_start) =
+        decode_literals_into_with_limit(data, prev_huff, lit_scratch, limits.block_max_size)?;
 
     // Decode and execute sequences in a single fused pass
     let seq_data = &data[seq_start..];
-    decode_and_execute_sequences(seq_data, literals, repeat_offsets, fse_tables, output)
+    decode_and_execute_sequences_with_limits(
+        seq_data,
+        literals,
+        repeat_offsets,
+        fse_tables,
+        limits,
+        output,
+    )
 }

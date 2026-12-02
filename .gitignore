@@ -9,3 +9,6 @@
 /.codex/worktrees/
 **/__pycache__/**
 *.pyc
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/

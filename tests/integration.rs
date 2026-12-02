@@ -3,9 +3,11 @@
 //! These tests verify round-trip correctness across a variety of data patterns
 //! and compression levels.
 
+use zstd_rs::encoder::{MatchConfig, lz77::MatchFinder};
 use zstd_rs::error::ZstdError;
+use zstd_rs::frame::MAGIC;
 use zstd_rs::profiling::ProfileSession;
-use zstd_rs::{compress, compress_bound, decompress};
+use zstd_rs::{Decompressor, compress, compress_bound, decompress, decompress_with_limit};
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -373,4 +375,226 @@ fn already_random_data_does_not_expand_much() {
         compressed.len(),
         bound
     );
+}
+
+// ── Security: OOM, zip-bomb & malformed-header hardening ─────────────────────
+
+fn frame_header_prefix(fhd: u8, wd: Option<u8>, fcs: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&MAGIC.to_le_bytes());
+    frame.push(fhd);
+    if let Some(w) = wd {
+        frame.push(w);
+    }
+    frame.extend_from_slice(fcs);
+    frame
+}
+
+fn push_block_header(buf: &mut Vec<u8>, last: bool, block_type: u8, block_size: usize) {
+    let header_val: u32 =
+        (last as u32) | ((block_type as u32) << 1) | ((block_size as u32) << 3);
+    buf.extend_from_slice(&header_val.to_le_bytes()[..3]);
+}
+
+#[test]
+fn crafted_multi_gb_content_size_does_not_oom() {
+    // 1. 4-byte Frame_Content_Size = 1 GiB (non-single-segment, valid 128 KiB window, truncated body)
+    let mut f_1gb = frame_header_prefix(2 << 6, Some(7 << 3), &(1u32 << 30).to_le_bytes());
+    push_block_header(&mut f_1gb, true, 0, 4);
+    f_1gb.extend_from_slice(b"ab"); // truncated
+    assert!(matches!(decompress(&f_1gb), Err(ZstdError::UnexpectedEof)));
+
+    // 2. 8-byte Frame_Content_Size = u64::MAX (non-single-segment)
+    let f_max = frame_header_prefix(3 << 6, Some(7 << 3), &u64::MAX.to_le_bytes());
+    assert!(matches!(decompress(&f_max), Err(ZstdError::UnexpectedEof)));
+
+    // 3. 8-byte Frame_Content_Size = 4 GiB rejected immediately by explicit max_output_size
+    let f_4gb = frame_header_prefix(3 << 6, Some(7 << 3), &(4u64 << 30).to_le_bytes());
+    assert!(matches!(
+        decompress_with_limit(&f_4gb, 1024 * 1024),
+        Err(ZstdError::SizeLimit(sz)) if sz == (4u64 << 30)
+    ));
+
+    // 4. Single-segment frame declaring 256 MiB (> default 128 MiB window limit)
+    let f_ss = frame_header_prefix((2 << 6) | (1 << 5), None, &(256u32 << 20).to_le_bytes());
+    assert!(matches!(
+        decompress(&f_ss),
+        Err(ZstdError::WindowTooLarge(ws)) if ws == (256u64 << 20)
+    ));
+}
+
+#[test]
+fn window_size_limits_enforced_and_configurable() {
+    // Window descriptor: exponent=18 (window_log=28 => 256 MiB), empty raw last block.
+    let mut frame_256m = frame_header_prefix(0, Some(18 << 3), &[]);
+    push_block_header(&mut frame_256m, true, 0, 0);
+
+    // Default max_window_log is 27 (128 MiB) -> must reject with WindowTooLarge.
+    assert!(matches!(
+        decompress(&frame_256m),
+        Err(ZstdError::WindowTooLarge(ws)) if ws == (1u64 << 28)
+    ));
+
+    // Non-zero mantissa pushing slightly above 128 MiB: exp=17 (128 MiB), mant=1 (+16 MiB = 144 MiB).
+    let mut frame_144m = frame_header_prefix(0, Some((17 << 3) | 1), &[]);
+    push_block_header(&mut frame_144m, true, 0, 0);
+    assert!(matches!(
+        decompress(&frame_144m),
+        Err(ZstdError::WindowTooLarge(ws)) if ws == (1u64 << 27) + (1u64 << 24)
+    ));
+
+    // Raising max_window_log to 28 permits both frames cleanly.
+    let mut decomp = Decompressor::new().with_max_window_log(28);
+    assert_eq!(decomp.decompress(&frame_256m).unwrap(), b"");
+    assert_eq!(decomp.decompress(&frame_144m).unwrap(), b"");
+
+    // Lowering max_window_log rejects a normal frame compressed with a larger window.
+    let compressed = compress(b"hello window limit test", 1).unwrap();
+    let mut strict = Decompressor::new().with_max_window_log(12);
+    assert!(matches!(
+        strict.decompress(&compressed),
+        Err(ZstdError::WindowTooLarge(_))
+    ));
+}
+
+#[test]
+fn rle_zip_bomb_rejected_by_output_limit() {
+    // 64 RLE blocks of 128 KiB each = 8 MiB decompressed from ~262 compressed bytes,
+    // with no Frame_Content_Size header (FCS_flag=0, single_segment=0).
+    let mut bomb = frame_header_prefix(0, Some(7 << 3), &[]);
+    for i in 0..64 {
+        push_block_header(&mut bomb, i == 63, 1, 128 * 1024);
+        bomb.push(b'A');
+    }
+    assert!(bomb.len() < 300);
+
+    assert!(matches!(
+        decompress_with_limit(&bomb, 512 * 1024),
+        Err(ZstdError::SizeLimit(_))
+    ));
+
+    let mut decomp = Decompressor::new().with_max_output_size(256 * 1024);
+    assert!(matches!(
+        decomp.decompress(&bomb),
+        Err(ZstdError::SizeLimit(_))
+    ));
+}
+
+#[test]
+fn intra_block_sequence_zip_bomb_rejected() {
+    // Compressed block that tries to emit 4 * 131_074 > 128 KiB from a single block via RLE FSE tables:
+    // - Literals section: 1 raw literal byte 'A' (header=0x08 -> type=0, sf=0, size=1)
+    // - Sequences section: num_sequences=4, mode_byte = (1<<6)|(1<<4)|(1<<2) = 0x54 (all RLE)
+    //   LL RLE sym=0 (ll=0, 0 extra bits), OF RLE sym=0 (raw_off=1 -> rep0=1, 0 extra bits),
+    //   ML RLE sym=52 (base=65539, 16 extra bits -> 131_074 when all-1s).
+    let mut block = vec![
+        0x08, // raw literals, len=1
+        b'A',
+        4,    // num_sequences = 4
+        0x54, // LL=RLE, OF=RLE, ML=RLE, reserved=0
+        0,    // LL sym 0
+        0,    // OF sym 0 (rep0 = 1)
+        52,   // ML sym 52 (base 65539 + 16 extra bits)
+    ];
+    // 4 sequences * 16 bits of 1s = 64 bits + sentinel bit '1' -> 8 bytes of 0xFF + 0x01
+    block.extend_from_slice(&[0xFF; 8]);
+    block.push(0x01);
+
+    let mut frame = frame_header_prefix(0, Some(7 << 3), &[]);
+    push_block_header(&mut frame, true, 2, block.len());
+    frame.extend_from_slice(&block);
+
+    assert!(matches!(
+        decompress(&frame),
+        Err(ZstdError::CorruptData(_))
+    ));
+}
+
+#[test]
+fn malformed_headers_and_bitstreams_rejected_cleanly() {
+    // Reserved bit set in FHD (bit 3)
+    let mut bad_fhd = frame_header_prefix(1 << 3, Some(7 << 3), &[]);
+    push_block_header(&mut bad_fhd, true, 0, 0);
+    assert!(matches!(
+        decompress(&bad_fhd),
+        Err(ZstdError::CorruptData(_))
+    ));
+
+    // Reserved block type 3
+    let mut bad_bt = frame_header_prefix(0, Some(7 << 3), &[]);
+    push_block_header(&mut bad_bt, true, 3, 0);
+    assert!(matches!(
+        decompress(&bad_bt),
+        Err(ZstdError::InvalidBlockType(3))
+    ));
+
+    // Block size > 128 KiB (e.g. 200_000 bytes)
+    let mut huge_blk = frame_header_prefix(0, Some(7 << 3), &[]);
+    push_block_header(&mut huge_blk, true, 1, 200_000);
+    huge_blk.push(0);
+    assert!(matches!(
+        decompress(&huge_blk),
+        Err(ZstdError::CorruptData(_))
+    ));
+
+    // Content size mismatch (declares 100 bytes, body only produces 5)
+    let mut mismatch = frame_header_prefix(2 << 6, Some(7 << 3), &100u32.to_le_bytes());
+    push_block_header(&mut mismatch, true, 0, 5);
+    mismatch.extend_from_slice(b"hello");
+    assert!(matches!(
+        decompress(&mismatch),
+        Err(ZstdError::CorruptData(_))
+    ));
+
+    // Truncated dict_id field (dict_id_flag = 3 => 4 bytes, none present)
+    let trunc_dict = frame_header_prefix(0x03, Some(7 << 3), &[]);
+    assert!(matches!(
+        decompress(&trunc_dict),
+        Err(ZstdError::UnexpectedEof)
+    ));
+
+    // Compressed block with zero sentinel byte in sequence bitstream
+    let mut zero_sentinel = frame_header_prefix(0, Some(7 << 3), &[]);
+    let bad_seq_block = [0x08u8, b'X', 1, 0x00, 0x00, 0x00, 0x00, 0x00];
+    push_block_header(&mut zero_sentinel, true, 2, bad_seq_block.len());
+    zero_sentinel.extend_from_slice(&bad_seq_block);
+    assert!(decompress(&zero_sentinel).is_err());
+
+    // Reserved bits set in sequence compression mode byte
+    let mut bad_seq_mode = frame_header_prefix(0, Some(7 << 3), &[]);
+    let bad_mode_block = [0x08u8, b'X', 1, 0x03, 0x01];
+    push_block_header(&mut bad_seq_mode, true, 2, bad_mode_block.len());
+    bad_seq_mode.extend_from_slice(&bad_mode_block);
+    assert!(matches!(
+        decompress(&bad_seq_mode),
+        Err(ZstdError::SequenceError(_))
+    ));
+
+    // RLE literals declaring > 128 KiB regenerated size (20-bit size_format = 3)
+    let mut huge_lit = frame_header_prefix(0, Some(7 << 3), &[]);
+    let sz: usize = 200_000;
+    let b0 = 0x0D | (((sz & 0xF) << 4) as u8);
+    let b1 = ((sz >> 4) & 0xFF) as u8;
+    let b2 = ((sz >> 12) & 0xFF) as u8;
+    let lit_block = [b0, b1, b2, b'Z', 0x00];
+    push_block_header(&mut huge_lit, true, 2, lit_block.len());
+    huge_lit.extend_from_slice(&lit_block);
+    assert!(matches!(
+        decompress(&huge_lit),
+        Err(ZstdError::CorruptData(_))
+    ));
+}
+
+#[test]
+fn match_finder_public_methods_safe_across_all_strategies() {
+    let data = b"abcdefg_abcdefg_abcdefg_12345678";
+    for level in [1, 3, 5, 9, 12, 13, 16, 19] {
+        let cfg = MatchConfig::for_level(level);
+        let mut finder = MatchFinder::new(&cfg);
+        finder.reset_for_size(&cfg, data.len());
+        for pos in 0..=data.len() {
+            let _ = finder.find_match(data, pos);
+        }
+        finder.skip(data, 0, data.len());
+    }
 }

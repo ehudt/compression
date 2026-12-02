@@ -420,10 +420,10 @@ fn corpus_cache_needs_refresh(dir: &Path) -> Result<bool, String> {
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Ok(home) = env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Ok(home) = env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
     }
     PathBuf::from(path)
 }
@@ -730,19 +730,19 @@ fn benchmark_official(level: i32, version: &str, corpus: &Corpus, config: &Confi
         process::id(),
         level
     ));
-    if temp_root.exists() {
-        if let Err(err) = fs::remove_dir_all(&temp_root) {
-            return failed_row(
-                ImplementationKind::Official,
-                format!("{version} -{level}"),
-                level,
-                corpus.total_bytes,
-                format!(
-                    "failed to clean temporary benchmark directory {}: {err}",
-                    temp_root.display()
-                ),
-            );
-        }
+    if temp_root.exists()
+        && let Err(err) = fs::remove_dir_all(&temp_root)
+    {
+        return failed_row(
+            ImplementationKind::Official,
+            format!("{version} -{level}"),
+            level,
+            corpus.total_bytes,
+            format!(
+                "failed to clean temporary benchmark directory {}: {err}",
+                temp_root.display()
+            ),
+        );
     }
     if let Err(err) = fs::create_dir_all(&temp_root) {
         return failed_row(
@@ -1018,10 +1018,11 @@ fn shorten_zstd_version(version_line: &str) -> String {
         return format!("zstd {}", &version[1..]);
     }
 
-    if let Some((name, version)) = trimmed.split_once(' ') {
-        if !name.is_empty() && !version.is_empty() {
-            return format!("{name} {version}");
-        }
+    if let Some((name, version)) = trimmed.split_once(' ')
+        && !name.is_empty()
+        && !version.is_empty()
+    {
+        return format!("{name} {version}");
     }
 
     trimmed.to_string()
@@ -1291,6 +1292,7 @@ fn render_svg(results: &[ResultRow], corpus: &Corpus) -> String {
     svg
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_panel(
     svg: &mut String,
     title: &str,

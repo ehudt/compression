@@ -126,44 +126,25 @@ impl MatchConfig {
 /// - **BT\* strategies**: interleaved binary-tree nodes. Node at position `p` uses
 ///   `chain[2 * (p & chain_mask)]` (left child) and `chain[2 * (p & chain_mask) + 1]`
 ///   (right child). Allocated at **double** the normal size for these strategies.
+///
 /// 16-slot cache-colocated row for the NEON/SWAR row-based hash matcher (L5-9).
 /// Aligned to 128 bytes (one Apple Silicon cache line) so zero rows straddle cache lines
 /// and indexing compiles to `row_idx << 7`.
 #[repr(C, align(128))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Row16 {
     tags: [u8; 16],
     entries: [u32; 16],
     head: u32,
 }
 
-impl Default for Row16 {
-    fn default() -> Self {
-        Self {
-            tags: [0; 16],
-            entries: [0; 16],
-            head: 0,
-        }
-    }
-}
-
 /// 32-slot cache-colocated row for the NEON/SWAR row-based hash matcher (L10-12).
 #[repr(C, align(16))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Row32 {
     tags: [u8; 32],
     entries: [u32; 32],
     head: u32,
-}
-
-impl Default for Row32 {
-    fn default() -> Self {
-        Self {
-            tags: [0; 32],
-            entries: [0; 32],
-            head: 0,
-        }
-    }
 }
 
 /// Quarter-bit (`4 * log2(total / count)`) entropy price clamped to `[min_q2, max_q2]`.
@@ -317,6 +298,7 @@ impl OptPrices {
     #[inline(always)]
     fn ll_price(&self, ll: usize) -> u32 {
         if ll < 128 {
+            // SAFETY: `ll < 128 == self.ll_price_lut.len()`.
             unsafe { *self.ll_price_lut.get_unchecked(ll) }
         } else {
             let code = literal_length_code(ll).map_or(35, |(c, _)| c);
@@ -327,6 +309,7 @@ impl OptPrices {
     #[inline(always)]
     fn ml_price(&self, ml: usize) -> u32 {
         if ml < 132 {
+            // SAFETY: `ml < 132 == self.ml_price_lut.len()`.
             unsafe { *self.ml_price_lut.get_unchecked(ml) }
         } else {
             let code = match_length_code(ml).map_or(52, |(c, _)| c);
@@ -342,6 +325,7 @@ impl OptPrices {
             let off_val = offset + 3;
             ((usize::BITS - 1 - off_val.leading_zeros()) as usize).min(31)
         };
+        // SAFETY: `of_code <= 31 < 32 == self.of_price_lut.len()`.
         unsafe { *self.of_price_lut.get_unchecked(of_code) }
     }
 }
@@ -698,11 +682,14 @@ impl MatchFinder {
             match self.cfg.min_match {
                 5 => {
                     while idx < fast_limit {
+                        // SAFETY: `idx < fast_limit <= full_data.len() - 8`, so 8 bytes are readable.
                         let word = unsafe {
                             u64::from_le(data_ptr.add(idx).cast::<u64>().read_unaligned())
                         };
                         let h = ((word << 24).wrapping_mul(PRIME5BYTES) >> shift) as usize;
                         let slot = (idx & mask) << 1;
+                        // SAFETY: `h < (1 << hash_log) == hash_table.len()` and
+                        // `slot + 1 <= 2 * chain_mask + 1 < chain.len()` (BT strategies allocate `2 * chain_slots`).
                         unsafe {
                             let prev = *ht.add(h);
                             *ht.add(h) = idx as u32;
@@ -714,11 +701,13 @@ impl MatchFinder {
                 }
                 0..=4 => {
                     while idx < fast_limit {
+                        // SAFETY: `idx < fast_limit <= full_data.len() - 8`, so 4 bytes are readable.
                         let bytes = unsafe {
                             u32::from_le(data_ptr.add(idx).cast::<u32>().read_unaligned())
                         };
                         let h = ((bytes as u64).wrapping_mul(HASH_PRIME) >> shift) as usize;
                         let slot = (idx & mask) << 1;
+                        // SAFETY: `h < hash_table.len()` and `slot + 1 < chain.len()`.
                         unsafe {
                             let prev = *ht.add(h);
                             *ht.add(h) = idx as u32;
@@ -730,11 +719,13 @@ impl MatchFinder {
                 }
                 _ => {
                     while idx < fast_limit {
+                        // SAFETY: `idx < fast_limit <= full_data.len() - 8`, so 8 bytes are readable.
                         let word = unsafe {
                             u64::from_le(data_ptr.add(idx).cast::<u64>().read_unaligned())
                         };
                         let h = self.hash_mml_word(word);
                         let slot = (idx & mask) << 1;
+                        // SAFETY: `h < hash_table.len()` and `slot + 1 < chain.len()`.
                         unsafe {
                             let prev = *ht.add(h);
                             *ht.add(h) = idx as u32;
@@ -749,6 +740,7 @@ impl MatchFinder {
             while idx < limit {
                 let h = self.hash_mml(full_data, idx);
                 let slot = (idx & mask) << 1;
+                // SAFETY: `h < hash_table.len()` and `slot + 1 < chain.len()`.
                 unsafe {
                     let prev = *ht.add(h);
                     *ht.add(h) = idx as u32;
@@ -795,11 +787,14 @@ impl MatchFinder {
             let common = match_length_from(full_data, cand, u, start_common, cmp_limit);
             if common >= cmp_limit {
                 if u + common >= full_data.len() {
+                    // SAFETY: `smaller_write`, `larger_write`, `cand_slot`, and `cand_slot + 1`
+                    // are all `< 2 * (chain_mask + 1) == chain.len()`.
                     unsafe {
                         *ch.add(smaller_write) = *ch.add(cand_slot);
                         *ch.add(larger_write) = *ch.add(cand_slot + 1);
                     }
                 } else {
+                    // SAFETY: `smaller_write` and `larger_write` are `< chain.len()`.
                     unsafe {
                         *ch.add(smaller_write) = BT_EMPTY;
                         *ch.add(larger_write) = BT_EMPTY;
@@ -807,9 +802,12 @@ impl MatchFinder {
                 }
                 return;
             }
+            // SAFETY: `common < cmp_limit <= full_data.len() - u` and `cand < u`,
+            // so both `cand + common` and `u + common` are `< full_data.len()`.
             let go_left =
                 unsafe { *data_ptr.add(cand + common) >= *data_ptr.add(u + common) };
             if go_left {
+                // SAFETY: `larger_write` and `cand_slot` are `< chain.len()`.
                 unsafe {
                     *ch.add(larger_write) = match_idx;
                     larger_write = cand_slot;
@@ -817,6 +815,7 @@ impl MatchFinder {
                     match_idx = *ch.add(cand_slot);
                 }
             } else {
+                // SAFETY: `smaller_write` and `cand_slot + 1` are `< chain.len()`.
                 unsafe {
                     *ch.add(smaller_write) = match_idx;
                     smaller_write = cand_slot + 1;
@@ -826,6 +825,7 @@ impl MatchFinder {
             }
         }
 
+        // SAFETY: `smaller_write` and `larger_write` are `< chain.len()`.
         unsafe {
             *ch.add(smaller_write) = BT_EMPTY;
             *ch.add(larger_write) = BT_EMPTY;
@@ -858,6 +858,7 @@ impl MatchFinder {
                 break;
             }
             let c_slot = (c & mask) << 1;
+            // SAFETY: `c_slot + 1 <= 2 * chain_mask + 1 < chain.len()`.
             let right = unsafe { *ch.add(c_slot + 1) };
             if right != DUBT_UNSORTED_MARK {
                 sorted_root = cur;
@@ -867,6 +868,7 @@ impl MatchFinder {
                 unsorted[count] = cur;
                 count += 1;
                 prev_pos = c;
+                // SAFETY: `c_slot < chain.len()`.
                 cur = unsafe { *ch.add(c_slot) };
             } else {
                 sorted_root = BT_EMPTY;
@@ -881,6 +883,7 @@ impl MatchFinder {
             let u = u_u32 as usize;
             if tree_root == BT_EMPTY {
                 let u_slot = (u & mask) << 1;
+                // SAFETY: `u_slot + 1 < chain.len()`.
                 unsafe {
                     let ch_mut = self.chain.as_mut_ptr();
                     *ch_mut.add(u_slot) = BT_EMPTY;
@@ -920,6 +923,7 @@ impl MatchFinder {
         }
 
         let h = self.hash_mml(full_data, pos);
+        // SAFETY: `hash_mml` shifts a `u64` right by `64 - hash_log`, so `h < hash_table.len()`.
         let root = unsafe { *self.hash_table.get_unchecked(h) };
         unsafe { *self.hash_table.get_unchecked_mut(h) = pos as u32 };
 
@@ -929,6 +933,7 @@ impl MatchFinder {
         let pos_slot = (pos & mask) << 1;
 
         if root == BT_EMPTY || (root as usize) >= pos || (root as usize) < min_valid_pos {
+            // SAFETY: `pos_slot + 1 <= 2 * chain_mask + 1 < chain.len()`.
             unsafe {
                 let ch = self.chain.as_mut_ptr();
                 *ch.add(pos_slot) = BT_EMPTY;
@@ -938,6 +943,7 @@ impl MatchFinder {
         }
 
         let root_slot = ((root as usize) & mask) << 1;
+        // SAFETY: `root_slot + 1 < chain.len()`.
         if unsafe { *self.chain.get_unchecked(root_slot + 1) } == DUBT_UNSORTED_MARK {
             self.dubt_sort_bucket(full_data, pos, root, min_valid_pos);
         }
@@ -982,6 +988,7 @@ impl MatchFinder {
                     best_len = block_common;
                     best_off = off;
                     if best_len >= nice_len {
+                        // SAFETY: `smaller_write` and `larger_write` are `< chain.len()`.
                         unsafe {
                             *ch.add(smaller_write) = BT_EMPTY;
                             *ch.add(larger_write) = BT_EMPTY;
@@ -998,10 +1005,13 @@ impl MatchFinder {
                 }
             }
 
+            // SAFETY: Short-circuit `common < cmp_limit == full_data.len() - pos` and `cand < pos`,
+            // so `cand + common < pos + common < full_data.len()`.
             let go_left = common >= cmp_limit
                 || unsafe { *data_ptr.add(cand + common) >= *data_ptr.add(pos + common) };
 
             if go_left {
+                // SAFETY: `larger_write` and `cand_slot` are `< chain.len()`.
                 unsafe {
                     *ch.add(larger_write) = match_idx;
                     larger_write = cand_slot;
@@ -1009,6 +1019,7 @@ impl MatchFinder {
                     match_idx = *ch.add(cand_slot);
                 }
             } else {
+                // SAFETY: `smaller_write` and `cand_slot + 1` are `< chain.len()`.
                 unsafe {
                     *ch.add(smaller_write) = match_idx;
                     smaller_write = cand_slot + 1;
@@ -1018,6 +1029,7 @@ impl MatchFinder {
             }
         }
 
+        // SAFETY: `smaller_write` and `larger_write` are `< chain.len()`.
         unsafe {
             *ch.add(smaller_write) = BT_EMPTY;
             *ch.add(larger_write) = BT_EMPTY;
@@ -1059,6 +1071,7 @@ impl MatchFinder {
         }
 
         let h = self.hash_mml(full_data, pos);
+        // SAFETY: `hash_mml` produces `h < (1 << hash_log) == hash_table.len()`.
         let root = unsafe { *self.hash_table.get_unchecked(h) };
         unsafe { *self.hash_table.get_unchecked_mut(h) = pos as u32 };
 
@@ -1068,6 +1081,7 @@ impl MatchFinder {
         let pos_slot = (pos & mask) << 1;
 
         if root == BT_EMPTY || (root as usize) >= pos || (root as usize) < min_valid_pos {
+            // SAFETY: `pos_slot + 1 < chain.len()`.
             unsafe {
                 let ch = self.chain.as_mut_ptr();
                 *ch.add(pos_slot) = BT_EMPTY;
@@ -1077,6 +1091,7 @@ impl MatchFinder {
         }
 
         let root_slot = ((root as usize) & mask) << 1;
+        // SAFETY: `root_slot + 1 < chain.len()`.
         if unsafe { *self.chain.get_unchecked(root_slot + 1) } == DUBT_UNSORTED_MARK {
             self.dubt_sort_bucket(full_data, pos, root, min_valid_pos);
         }
@@ -1122,6 +1137,7 @@ impl MatchFinder {
                     length: block_common,
                 });
                 if best_len >= sufficient_len {
+                    // SAFETY: `smaller_write` and `larger_write` are `< chain.len()`.
                     unsafe {
                         *ch.add(smaller_write) = BT_EMPTY;
                         *ch.add(larger_write) = BT_EMPTY;
@@ -1130,10 +1146,13 @@ impl MatchFinder {
                 }
             }
 
+            // SAFETY: Short-circuit `common < cmp_limit == full_data.len() - pos` and `cand < pos`,
+            // so `cand + common < pos + common < full_data.len()`.
             let go_left = common >= cmp_limit
                 || unsafe { *data_ptr.add(cand + common) >= *data_ptr.add(pos + common) };
 
             if go_left {
+                // SAFETY: `larger_write` and `cand_slot` are `< chain.len()`.
                 unsafe {
                     *ch.add(larger_write) = match_idx;
                     larger_write = cand_slot;
@@ -1141,6 +1160,7 @@ impl MatchFinder {
                     match_idx = *ch.add(cand_slot);
                 }
             } else {
+                // SAFETY: `smaller_write` and `cand_slot + 1` are `< chain.len()`.
                 unsafe {
                     *ch.add(smaller_write) = match_idx;
                     smaller_write = cand_slot + 1;
@@ -1150,6 +1170,7 @@ impl MatchFinder {
             }
         }
 
+        // SAFETY: `smaller_write` and `larger_write` are `< chain.len()`.
         unsafe {
             *ch.add(smaller_write) = BT_EMPTY;
             *ch.add(larger_write) = BT_EMPTY;
@@ -1197,9 +1218,11 @@ impl MatchFinder {
     #[inline(always)]
     fn row_insert16_word<const MIN_MATCH: usize>(&mut self, word: u64, pos: usize) {
         let (row_idx, tag) = self.row_hash_word::<MIN_MATCH>(word);
+        // SAFETY: `row_idx < (1 << self.row_log) <= self.rows16.len()` (initialized in `reset_for_size`).
         let row = unsafe { self.rows16.get_unchecked_mut(row_idx) };
         let new_head = (row.head.wrapping_sub(1) & 15) as usize;
         row.head = new_head as u32;
+        // SAFETY: `new_head < 16 == row.tags.len() == row.entries.len()`.
         unsafe {
             *row.tags.get_unchecked_mut(new_head) = tag;
             *row.entries.get_unchecked_mut(new_head) = pos as u32;
@@ -1210,9 +1233,11 @@ impl MatchFinder {
     #[inline(always)]
     fn row_insert32_word<const MIN_MATCH: usize>(&mut self, word: u64, pos: usize) {
         let (row_idx, tag) = self.row_hash_word::<MIN_MATCH>(word);
+        // SAFETY: `row_idx < (1 << self.row_log) <= self.rows32.len()`.
         let row = unsafe { self.rows32.get_unchecked_mut(row_idx) };
         let new_head = (row.head.wrapping_sub(1) & 31) as usize;
         row.head = new_head as u32;
+        // SAFETY: `new_head < 32 == row.tags.len() == row.entries.len()`.
         unsafe {
             *row.tags.get_unchecked_mut(new_head) = tag;
             *row.entries.get_unchecked_mut(new_head) = pos as u32;
@@ -1224,17 +1249,21 @@ impl MatchFinder {
     fn row_insert(&mut self, data: &[u8], pos: usize) {
         let (row_idx, tag) = self.row_hash(data, pos);
         if self.row_width_log == 4 {
+            // SAFETY: `row_idx < (1 << self.row_log) <= self.rows16.len()`.
             let row = unsafe { self.rows16.get_unchecked_mut(row_idx) };
             let new_head = (row.head.wrapping_sub(1) & 15) as usize;
             row.head = new_head as u32;
+            // SAFETY: `new_head < 16`.
             unsafe {
                 *row.tags.get_unchecked_mut(new_head) = tag;
                 *row.entries.get_unchecked_mut(new_head) = pos as u32;
             }
         } else {
+            // SAFETY: `row_idx < (1 << self.row_log) <= self.rows32.len()`.
             let row = unsafe { self.rows32.get_unchecked_mut(row_idx) };
             let new_head = (row.head.wrapping_sub(1) & 31) as usize;
             row.head = new_head as u32;
+            // SAFETY: `new_head < 32`.
             unsafe {
                 *row.tags.get_unchecked_mut(new_head) = tag;
                 *row.entries.get_unchecked_mut(new_head) = pos as u32;
@@ -1255,12 +1284,14 @@ impl MatchFinder {
         let (row_idx, tag) = self.row_hash_word::<5>(word);
         let max_len = (data.len() - pos).min(self.cfg.max_match);
 
+        // SAFETY: `row_idx < (1 << self.row_log) <= self.rows16.len()`.
         let row = unsafe { self.rows16.get_unchecked_mut(row_idx) };
         let head = row.head as usize;
 
         if min_len > max_len {
             let new_head = head.wrapping_sub(1) & 15;
             row.head = new_head as u32;
+            // SAFETY: `new_head < 16`.
             unsafe {
                 *row.tags.get_unchecked_mut(new_head) = tag;
                 *row.entries.get_unchecked_mut(new_head) = pos as u32;
@@ -1270,7 +1301,7 @@ impl MatchFinder {
 
         let max_offset = self.window_size;
         let nice_len = self.cfg.target_length.max(64).min(max_len);
-        let mut matches = match_tags_16_nibble(row.tags.as_ptr(), tag)
+        let mut matches = match_tags_16_nibble(&row.tags, tag)
             .rotate_right((head * 4) as u32);
 
         let mut best_len = 0usize;
@@ -1284,6 +1315,7 @@ impl MatchFinder {
                 let rel = (matches.trailing_zeros() >> 2) as usize;
                 matches &= matches - 1;
                 let slot = (head + rel) & 15;
+                // SAFETY: `slot < 16 == row.entries.len()`.
                 let cand_pos = unsafe { *row.entries.get_unchecked(slot) } as usize;
 
                 let off = pos.wrapping_sub(cand_pos);
@@ -1327,6 +1359,7 @@ impl MatchFinder {
 
         let new_head = head.wrapping_sub(1) & 15;
         row.head = new_head as u32;
+        // SAFETY: `new_head < 16`.
         unsafe {
             *row.tags.get_unchecked_mut(new_head) = tag;
             *row.entries.get_unchecked_mut(new_head) = pos as u32;
@@ -1355,12 +1388,14 @@ impl MatchFinder {
         let (row_idx, tag) = self.row_hash_word::<5>(word);
         let max_len = (data.len() - pos).min(self.cfg.max_match);
 
+        // SAFETY: `row_idx < (1 << self.row_log) <= self.rows32.len()`.
         let row = unsafe { self.rows32.get_unchecked_mut(row_idx) };
         let head = row.head as usize;
 
         if min_len > max_len {
             let new_head = head.wrapping_sub(1) & 31;
             row.head = new_head as u32;
+            // SAFETY: `new_head < 32`.
             unsafe {
                 *row.tags.get_unchecked_mut(new_head) = tag;
                 *row.entries.get_unchecked_mut(new_head) = pos as u32;
@@ -1370,9 +1405,8 @@ impl MatchFinder {
 
         let max_offset = self.window_size;
         let nice_len = self.cfg.target_length.max(64).min(max_len);
-        let tags_ptr = row.tags.as_ptr();
-        let lo = match_tags_16(tags_ptr, tag) as u32;
-        let hi = match_tags_16(unsafe { tags_ptr.add(16) }, tag) as u32;
+        let lo = match_tags_16(row.tags[0..16].try_into().unwrap(), tag) as u32;
+        let hi = match_tags_16(row.tags[16..32].try_into().unwrap(), tag) as u32;
         let mut matches = (lo | (hi << 16)).rotate_right(head as u32);
 
         let mut best_len = 0usize;
@@ -1386,6 +1420,7 @@ impl MatchFinder {
                 let rel = matches.trailing_zeros() as usize;
                 matches &= matches - 1;
                 let slot = (head + rel) & 31;
+                // SAFETY: `slot < 32 == row.entries.len()`.
                 let cand_pos = unsafe { *row.entries.get_unchecked(slot) } as usize;
 
                 let off = pos.wrapping_sub(cand_pos);
@@ -1429,6 +1464,7 @@ impl MatchFinder {
 
         let new_head = head.wrapping_sub(1) & 31;
         row.head = new_head as u32;
+        // SAFETY: `new_head < 32`.
         unsafe {
             *row.tags.get_unchecked_mut(new_head) = tag;
             *row.entries.get_unchecked_mut(new_head) = pos as u32;
@@ -1469,9 +1505,10 @@ impl MatchFinder {
         let mut best_off = 0usize;
 
         if self.row_width_log == 4 {
+            // SAFETY: `row_idx < (1 << self.row_log) <= self.rows16.len()`.
             let row = unsafe { self.rows16.get_unchecked_mut(row_idx) };
             let head = row.head as usize;
-            let mut matches = match_tags_16_nibble(row.tags.as_ptr(), tag)
+            let mut matches = match_tags_16_nibble(&row.tags, tag)
                 .rotate_right((head * 4) as u32);
 
             if matches != 0 {
@@ -1481,12 +1518,15 @@ impl MatchFinder {
                     let rel = (matches.trailing_zeros() >> 2) as usize;
                     matches &= matches - 1;
                     let slot = (head + rel) & 15;
+                    // SAFETY: `slot < 16`.
                     let cand_pos = unsafe { *row.entries.get_unchecked(slot) } as usize;
 
                     let off = pos.wrapping_sub(cand_pos);
                     if off.wrapping_sub(1) >= max_offset {
                         continue;
                     }
+                    // SAFETY: `cand_pos < pos` and `best_len < max_len <= data.len() - pos`,
+                    // so `cand_pos + best_len < pos + best_len < data.len()`.
                     if best_len >= 4
                         && best_len < max_len
                         && unsafe { *data.get_unchecked(cand_pos + best_len) != best_end_byte }
@@ -1510,6 +1550,7 @@ impl MatchFinder {
                             break;
                         }
                         if best_len < max_len {
+                            // SAFETY: `best_len < max_len <= data.len() - pos`.
                             best_end_byte = unsafe { *data.get_unchecked(pos + best_len) };
                         }
                     }
@@ -1518,16 +1559,17 @@ impl MatchFinder {
 
             let new_head = head.wrapping_sub(1) & 15;
             row.head = new_head as u32;
+            // SAFETY: `new_head < 16`.
             unsafe {
                 *row.tags.get_unchecked_mut(new_head) = tag;
                 *row.entries.get_unchecked_mut(new_head) = pos as u32;
             }
         } else {
+            // SAFETY: `row_idx < (1 << self.row_log) <= self.rows32.len()`.
             let row = unsafe { self.rows32.get_unchecked_mut(row_idx) };
             let head = row.head as usize;
-            let tags_ptr = row.tags.as_ptr();
-            let lo = match_tags_16(tags_ptr, tag) as u32;
-            let hi = match_tags_16(unsafe { tags_ptr.add(16) }, tag) as u32;
+            let lo = match_tags_16(row.tags[0..16].try_into().unwrap(), tag) as u32;
+            let hi = match_tags_16(row.tags[16..32].try_into().unwrap(), tag) as u32;
             let mut matches = (lo | (hi << 16)).rotate_right(head as u32);
 
             if matches != 0 {
@@ -1537,12 +1579,14 @@ impl MatchFinder {
                     let rel = matches.trailing_zeros() as usize;
                     matches &= matches - 1;
                     let slot = (head + rel) & 31;
+                    // SAFETY: `slot < 32`.
                     let cand_pos = unsafe { *row.entries.get_unchecked(slot) } as usize;
 
                     let off = pos.wrapping_sub(cand_pos);
                     if off.wrapping_sub(1) >= max_offset {
                         continue;
                     }
+                    // SAFETY: `cand_pos < pos` and `best_len < max_len <= data.len() - pos`.
                     if best_len >= 4
                         && best_len < max_len
                         && unsafe { *data.get_unchecked(cand_pos + best_len) != best_end_byte }
@@ -1566,6 +1610,7 @@ impl MatchFinder {
                             break;
                         }
                         if best_len < max_len {
+                            // SAFETY: `best_len < max_len <= data.len() - pos`.
                             best_end_byte = unsafe { *data.get_unchecked(pos + best_len) };
                         }
                     }
@@ -1574,6 +1619,7 @@ impl MatchFinder {
 
             let new_head = head.wrapping_sub(1) & 31;
             row.head = new_head as u32;
+            // SAFETY: `new_head < 32`.
             unsafe {
                 *row.tags.get_unchecked_mut(new_head) = tag;
                 *row.entries.get_unchecked_mut(new_head) = pos as u32;
@@ -1592,7 +1638,17 @@ impl MatchFinder {
 
     /// Find the best match starting at absolute position `pos` in `data`.
     pub fn find_match(&mut self, data: &[u8], pos: usize) -> Option<Match> {
-        self.row_find_match(data, pos)
+        if pos + 4 > data.len() {
+            return None;
+        }
+        match self.cfg.strategy {
+            Strategy::Fast => self.lookup_fast(data, pos),
+            Strategy::DFast => self.lookup_dfast(data, pos),
+            Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 => self.row_find_match(data, pos),
+            Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
+                self.bt_find_insert_bounded(data, data.len(), pos)
+            }
+        }
     }
 
     /// Specialized skip for `MIN_MATCH = 5` and const `ROW16` (true = Row16, false = Row32).
@@ -1668,6 +1724,12 @@ impl MatchFinder {
 
     /// Register positions in a matched run so the row-based hash table stays up-to-date.
     pub fn skip(&mut self, data: &[u8], pos: usize, length: usize) {
+        if !matches!(
+            self.cfg.strategy,
+            Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2
+        ) {
+            return;
+        }
         if self.cfg.min_match == 5 {
             if self.row_width_log == 4 {
                 self.skip_m5::<true>(data, pos, length);
@@ -1729,11 +1791,12 @@ impl MatchFinder {
 
 /// Compare 16 tag bytes in parallel against `tag`, returning a 64-bit mask where bit `4*i` is 1 iff `tags[i] == tag`.
 #[inline(always)]
-fn match_tags_16_nibble(tags: *const u8, tag: u8) -> u64 {
+fn match_tags_16_nibble(tags: &[u8; 16], tag: u8) -> u64 {
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: `tags` is a valid `&[u8; 16]`, so NEON `vld1q_u8` reads 16 valid bytes.
     unsafe {
         use std::arch::aarch64::*;
-        let v = vld1q_u8(tags);
+        let v = vld1q_u8(tags.as_ptr());
         let eq = vceqq_u8(v, vdupq_n_u8(tag));
         let nibbles = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
         vget_lane_u64(vreinterpret_u64_u8(nibbles), 0) & 0x1111_1111_1111_1111
@@ -1755,12 +1818,13 @@ fn match_tags_16_nibble(tags: *const u8, tag: u8) -> u64 {
 
 /// Compare 16 tag bytes in parallel against `tag`, returning a 16-bit bitmask of matching lanes.
 #[inline(always)]
-fn match_tags_16(tags: *const u8, tag: u8) -> u16 {
+fn match_tags_16(tags: &[u8; 16], tag: u8) -> u16 {
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: `tags` and `BIT_MASK` are valid 16-byte arrays for NEON `vld1q_u8`.
     unsafe {
         use std::arch::aarch64::*;
         const BIT_MASK: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-        let v = vld1q_u8(tags);
+        let v = vld1q_u8(tags.as_ptr());
         let eq = vceqq_u8(v, vdupq_n_u8(tag));
         let masked = vandq_u8(eq, vld1q_u8(BIT_MASK.as_ptr()));
         let lo = vaddv_u8(vget_low_u8(masked)) as u16;
@@ -1769,11 +1833,11 @@ fn match_tags_16(tags: *const u8, tag: u8) -> u16 {
     }
 
     #[cfg(not(target_arch = "aarch64"))]
-    unsafe {
+    {
         let mut mask = 0u16;
         let spread = 0x0101_0101_0101_0101u64.wrapping_mul(tag as u64);
         for half in 0..2usize {
-            let word = u64::from_le(tags.add(half * 8).cast::<u64>().read_unaligned());
+            let word = u64::from_le_bytes(tags[half * 8..half * 8 + 8].try_into().unwrap());
             let x = word ^ spread;
             let mut eq = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
             while eq != 0 {
@@ -1789,12 +1853,14 @@ fn match_tags_16(tags: *const u8, tag: u8) -> u16 {
 #[inline]
 fn load_u32(data: &[u8], pos: usize) -> u32 {
     debug_assert!(pos + 4 <= data.len());
+    // SAFETY: All internal callers verify `pos + 4 <= data.len()` before calling `load_u32`.
     unsafe { u32::from_le(data.as_ptr().add(pos).cast::<u32>().read_unaligned()) }
 }
 
 #[inline]
 fn load_u64(data: &[u8], pos: usize) -> u64 {
     debug_assert!(pos + 8 <= data.len());
+    // SAFETY: All internal callers verify `pos + 8 <= data.len()` before calling `load_u64`.
     unsafe { u64::from_le(data.as_ptr().add(pos).cast::<u64>().read_unaligned()) }
 }
 
@@ -1824,6 +1890,7 @@ fn match_length_from(
         }
         len += 4;
     }
+    // SAFETY: Callers guarantee `a < b` and `b + max_len <= data.len()`, so `a + len < b + len < data.len()`.
     while len < max_len && unsafe { *data.get_unchecked(a + len) == *data.get_unchecked(b + len) } {
         len += 1;
     }
@@ -1850,6 +1917,7 @@ fn match_length(data: &[u8], cand_pos: usize, pos: usize, max_len: usize) -> usi
         len += 4;
     }
 
+    // SAFETY: Callers guarantee `cand_pos < pos` and `pos + max_len <= data.len()`.
     while len < max_len
         && unsafe { *data.get_unchecked(cand_pos + len) == *data.get_unchecked(pos + len) }
     {
@@ -2168,6 +2236,8 @@ fn parse_ranges_greedy_m5<const ROW16: bool>(
             while m_pos > lit_start
                 && m_pos > m.offset
                 && m.length < max_match
+                // SAFETY: `m_pos <= pos < data.len()`, `m_pos > 0`, and `m_pos > m.offset`,
+                // so both `m_pos - 1` and `m_pos - m.offset - 1` are in bounds.
                 && unsafe {
                     *data.get_unchecked(m_pos - 1) == *data.get_unchecked(m_pos - m.offset - 1)
                 }
@@ -2245,6 +2315,8 @@ fn parse_ranges_greedy_generic(
             while m_pos > lit_start
                 && m_pos > m.offset
                 && m.length < max_match
+                // SAFETY: `m_pos <= pos < data.len()`, `m_pos > 0`, and `m_pos > m.offset`,
+                // so both `m_pos - 1` and `m_pos - m.offset - 1` are in bounds.
                 && unsafe {
                     *data.get_unchecked(m_pos - 1) == *data.get_unchecked(m_pos - m.offset - 1)
                 }
@@ -2338,6 +2410,7 @@ fn parse_ranges_fast_impl<const MIN_MATCH: usize>(
     while pos + 8 <= end {
         let word = load_u64(data, pos);
         let h = hash_mml_const::<MIN_MATCH>(word, shift);
+        // SAFETY: `shift == 64 - hash_log`, so `h < (1 << hash_log) == hash_table.len()`.
         let prev = unsafe { *hash_table.get_unchecked(h) };
         unsafe { *hash_table.get_unchecked_mut(h) = (pos + 1) as u32 };
 
@@ -2351,6 +2424,7 @@ fn parse_ranges_fast_impl<const MIN_MATCH: usize>(
             if match_end >= 2 && match_end - 2 + 8 <= end && len >= 6 {
                 let p = match_end - 2;
                 let h_end = hash_mml_const::<MIN_MATCH>(load_u64(data, p), shift);
+                // SAFETY: `h_end < hash_table.len()`.
                 unsafe { *hash_table.get_unchecked_mut(h_end) = (p + 1) as u32 };
             }
             pos = match_end;
@@ -2367,6 +2441,7 @@ fn parse_ranges_fast_impl<const MIN_MATCH: usize>(
                 let mut m_cand = cand;
                 while m_pos > lit_start
                     && m_cand > 0
+                    // SAFETY: `0 < m_cand < m_pos <= pos < data.len()`.
                     && unsafe { *data.get_unchecked(m_pos - 1) == *data.get_unchecked(m_cand - 1) }
                 {
                     m_pos -= 1;
@@ -2382,11 +2457,13 @@ fn parse_ranges_fast_impl<const MIN_MATCH: usize>(
                 if m_pos + 2 + 8 <= end && len >= 4 {
                     let p1 = m_pos + 2;
                     let h1 = hash_mml_const::<MIN_MATCH>(load_u64(data, p1), shift);
+                    // SAFETY: `h1 < hash_table.len()`.
                     unsafe { *hash_table.get_unchecked_mut(h1) = (p1 + 1) as u32 };
                 }
                 if match_end >= 2 && match_end - 2 > m_pos + 2 && match_end - 2 + 8 <= end {
                     let p2 = match_end - 2;
                     let h2 = hash_mml_const::<MIN_MATCH>(load_u64(data, p2), shift);
+                    // SAFETY: `h2 < hash_table.len()`.
                     unsafe { *hash_table.get_unchecked_mut(h2) = (p2 + 1) as u32 };
                 }
                 pos = match_end;
@@ -2457,6 +2534,7 @@ fn parse_ranges_dfast_impl<const MIN_MATCH: usize>(
         let word = load_u64(data, pos);
         let h_long = hash_long(word, long_shift);
         let h_short = hash_mml_const::<MIN_MATCH>(word, short_shift);
+        // SAFETY: `h_long < (1 << chain_log) == long_table.len()` and `h_short < (1 << hash_log) == hash_table.len()`.
         let prev_long = unsafe { *long_table.get_unchecked(h_long) };
         let prev_short = unsafe { *hash_table.get_unchecked(h_short) };
         unsafe {
@@ -2474,6 +2552,7 @@ fn parse_ranges_dfast_impl<const MIN_MATCH: usize>(
             if match_end >= 2 && match_end - 2 + 8 <= end {
                 let p = match_end - 2;
                 let w = load_u64(data, p);
+                // SAFETY: Hash shifts produce indices `< hash_table.len()` and `< long_table.len()`.
                 unsafe {
                     *hash_table.get_unchecked_mut(hash_mml_const::<MIN_MATCH>(w, short_shift)) =
                         (p + 1) as u32;
@@ -2503,6 +2582,7 @@ fn parse_ranges_dfast_impl<const MIN_MATCH: usize>(
                 let pos1 = pos + 1;
                 let word1 = load_u64(data, pos1);
                 let h_long1 = hash_long(word1, long_shift);
+                // SAFETY: `h_long1 < long_table.len()`.
                 let prev_long1 = unsafe { *long_table.get_unchecked(h_long1) };
                 unsafe { *long_table.get_unchecked_mut(h_long1) = (pos1 + 1) as u32 };
                 let min_idx1 = pos1.saturating_sub(window_size) as u32;
@@ -2522,6 +2602,7 @@ fn parse_ranges_dfast_impl<const MIN_MATCH: usize>(
         if let Some((mut m_pos, mut m_cand)) = chosen {
             while m_pos > lit_start
                 && m_cand > 0
+                // SAFETY: `0 < m_cand < m_pos <= pos + 1 < data.len()`.
                 && unsafe { *data.get_unchecked(m_pos - 1) == *data.get_unchecked(m_cand - 1) }
             {
                 m_pos -= 1;
@@ -2537,6 +2618,7 @@ fn parse_ranges_dfast_impl<const MIN_MATCH: usize>(
             if m_pos + 2 < match_end && m_pos + 2 + 8 <= end {
                 let p = m_pos + 2;
                 let w = load_u64(data, p);
+                // SAFETY: Hash shifts produce indices `< hash_table.len()` and `< long_table.len()`.
                 unsafe {
                     *hash_table.get_unchecked_mut(hash_mml_const::<MIN_MATCH>(w, short_shift)) =
                         (p + 1) as u32;
@@ -2546,6 +2628,7 @@ fn parse_ranges_dfast_impl<const MIN_MATCH: usize>(
             if match_end >= 2 && match_end - 2 > m_pos + 2 && match_end - 2 + 8 <= end {
                 let p = match_end - 2;
                 let w = load_u64(data, p);
+                // SAFETY: Hash shifts produce indices `< hash_table.len()` and `< long_table.len()`.
                 unsafe {
                     *hash_table.get_unchecked_mut(hash_mml_const::<MIN_MATCH>(w, short_shift)) =
                         (p + 1) as u32;
@@ -2706,14 +2789,14 @@ fn parse_ranges_lazy_m5<const ROW16: bool, const MAX_LA: usize>(
                     hash_m.map(|m| (m, false))
                 };
                 last_inserted = cand_pos;
-                if let Some((cand, cand_is_rep)) = cand_choice {
-                    if prefer_match_rep(cand, cand_is_rep, best, best_is_rep) {
-                        best = cand;
-                        best_pos = cand_pos;
-                        best_is_rep = cand_is_rep;
-                        improved = true;
-                        break;
-                    }
+                if let Some((cand, cand_is_rep)) = cand_choice
+                    && prefer_match_rep(cand, cand_is_rep, best, best_is_rep)
+                {
+                    best = cand;
+                    best_pos = cand_pos;
+                    best_is_rep = cand_is_rep;
+                    improved = true;
+                    break;
                 }
             }
             if !improved {
@@ -2725,6 +2808,7 @@ fn parse_ranges_lazy_m5<const ROW16: bool, const MAX_LA: usize>(
         while best_pos > lit_start
             && best_pos > best.offset
             && best.length < max_match
+            // SAFETY: `0 < best_pos < data.len()` and `best_pos > best.offset`.
             && unsafe {
                 *data.get_unchecked(best_pos - 1)
                     == *data.get_unchecked(best_pos - best.offset - 1)
@@ -2799,14 +2883,14 @@ fn parse_ranges_lazy_generic(
                 last_inserted = cand_pos;
                 // cand_pos > best_pos >= lit_start so rep[0] is always valid here.
                 let rep_m = probe_rep_offset(data, cand_pos, end, rep[0], max_match);
-                if let Some((cand, cand_is_rep)) = pick_best_candidate(hash_m, rep_m) {
-                    if prefer_match_rep(cand, cand_is_rep, best, best_is_rep) {
-                        best = cand;
-                        best_pos = cand_pos;
-                        best_is_rep = cand_is_rep;
-                        improved = true;
-                        break;
-                    }
+                if let Some((cand, cand_is_rep)) = pick_best_candidate(hash_m, rep_m)
+                    && prefer_match_rep(cand, cand_is_rep, best, best_is_rep)
+                {
+                    best = cand;
+                    best_pos = cand_pos;
+                    best_is_rep = cand_is_rep;
+                    improved = true;
+                    break;
                 }
             }
             if !improved {
@@ -2818,6 +2902,7 @@ fn parse_ranges_lazy_generic(
         while best_pos > lit_start
             && best_pos > best.offset
             && best.length < max_match
+            // SAFETY: `0 < best_pos < data.len()` and `best_pos > best.offset`.
             && unsafe {
                 *data.get_unchecked(best_pos - 1)
                     == *data.get_unchecked(best_pos - best.offset - 1)
@@ -2889,14 +2974,14 @@ fn parse_ranges_bt_lazy2(
                 }
                 let bt_m = finder.bt_find_insert_bounded(full_data, end, cand_pos);
                 let rep_m = probe_rep_offset(data, cand_pos, end, rep[0], max_match);
-                if let Some((cand, cand_is_rep)) = pick_best_candidate(bt_m, rep_m) {
-                    if prefer_match_rep(cand, cand_is_rep, best, best_is_rep) {
-                        best = cand;
-                        best_pos = cand_pos;
-                        best_is_rep = cand_is_rep;
-                        improved = true;
-                        break;
-                    }
+                if let Some((cand, cand_is_rep)) = pick_best_candidate(bt_m, rep_m)
+                    && prefer_match_rep(cand, cand_is_rep, best, best_is_rep)
+                {
+                    best = cand;
+                    best_pos = cand_pos;
+                    best_is_rep = cand_is_rep;
+                    improved = true;
+                    break;
                 }
             }
             if !improved {
@@ -2907,6 +2992,7 @@ fn parse_ranges_bt_lazy2(
         while best_pos > lit_start
             && best_pos > best.offset
             && best.length < max_match
+            // SAFETY: `0 < best_pos < data.len()` and `best_pos > best.offset`.
             && unsafe {
                 *data.get_unchecked(best_pos - 1)
                     == *data.get_unchecked(best_pos - best.offset - 1)
@@ -2990,6 +3076,7 @@ fn probe_opt_repcodes(
         [(rep[0], 1), (rep[1], 2), (rep[2], 3)]
     };
     let d_ptr = data.as_ptr();
+    // SAFETY: `rem >= 3` and `rem <= data.len() - abs_pos`, so `abs_pos + 2 < data.len()`.
     let b0 = unsafe { *d_ptr.add(abs_pos) };
     let b1 = unsafe { *d_ptr.add(abs_pos + 1) };
     let b2 = unsafe { *d_ptr.add(abs_pos + 2) };
@@ -2999,6 +3086,7 @@ fn probe_opt_repcodes(
             continue;
         }
         let cand_pos = abs_pos - rep_off;
+        // SAFETY: `cand_pos < abs_pos` and `abs_pos + 2 < data.len()`, so `cand_pos + 2 < data.len()`.
         if unsafe {
             *d_ptr.add(cand_pos) != b0
                 || *d_ptr.add(cand_pos + 1) != b1
@@ -3075,6 +3163,7 @@ fn parse_ranges_optimal(
         path.clear();
         let mut c = end_idx;
         while c > 0 {
+            // SAFETY: `c <= end_idx <= OPT_NUM < dp.len()`.
             let node = unsafe { *dp.get_unchecked(c) };
             let len = node.len as usize;
             if len == 0 {
@@ -3124,6 +3213,7 @@ fn parse_ranges_optimal(
             let fixed_cost = base_seq_price + prices.of_price(rep_off_u32 as usize, rep_code);
             for len in 3..=rlen {
                 let mp = fixed_cost + prices.ml_price(len);
+                // SAFETY: `len <= rlen <= dp_rem == dp_max - i`, so `i + len <= dp_max <= OPT_NUM < dp.len()`.
                 let dst = unsafe { dp.get_unchecked_mut(i + len) };
                 if mp < dst.price {
                     *dst = DpNode {
@@ -3153,6 +3243,7 @@ fn parse_ranges_optimal(
             let fixed_cost = base_seq_price + prices.of_price(m.offset, rep_code);
             for len in len_lo..=capped {
                 let mp = fixed_cost + prices.ml_price(len);
+                // SAFETY: `len <= capped <= dp_rem == dp_max - i`, so `i + len <= dp_max <= OPT_NUM < dp.len()`.
                 let dst = unsafe { dp.get_unchecked_mut(i + len) };
                 if mp < dst.price {
                     *dst = DpNode {
@@ -3227,6 +3318,7 @@ fn parse_ranges_optimal(
         }
 
         // Literal transition 0 -> 1
+        // SAFETY: `anchor == pos` and loop condition guarantees `pos + 4 <= end == data.len()`.
         let lp0 = prices.lit_cost[unsafe { *data.get_unchecked(anchor) } as usize]
             + prices.ll_price((lits0 + 1) as usize);
         dp[1] = DpNode {
@@ -3255,6 +3347,7 @@ fn parse_ranges_optimal(
         let mut cur = 1usize;
         let mut broke_on_long = false;
         while cur < last_pos {
+            // SAFETY: `cur < last_pos <= dp_max <= OPT_NUM < dp.len()`.
             let node = unsafe { *dp.get_unchecked(cur) };
             let p = node.price;
             if p == INF {
@@ -3267,9 +3360,11 @@ fn parse_ranges_optimal(
 
             // Literal transition cur -> cur + 1 (apples-to-apples ll_price potential)
             let base_p = p - prices.ll_price(lits_i as usize);
+            // SAFETY: `abs_pos == anchor + cur < anchor + last_pos <= end == data.len()`.
             let lp = base_p
                 + prices.lit_cost[unsafe { *data.get_unchecked(abs_pos) } as usize]
                 + prices.ll_price((lits_i + 1) as usize);
+            // SAFETY: `cur + 1 <= last_pos <= dp_max <= OPT_NUM < dp.len()`.
             let dst1 = unsafe { dp.get_unchecked_mut(cur + 1) };
             if lp < dst1.price {
                 *dst1 = DpNode {

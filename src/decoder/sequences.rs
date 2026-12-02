@@ -3,6 +3,7 @@
 //! Sequences describe copy commands: (literal_length, match_length, offset).
 //! Applying them reconstructs the original data.
 
+use super::DecodeLimits;
 use crate::error::{Result, ZstdError};
 use crate::fse::{BitReader, FseDecodeTable, build_decode_table, read_distribution_table_into};
 use crate::tables::sequences::{
@@ -24,10 +25,13 @@ pub struct SeqFseEntry {
 }
 
 /// Pre-packed sequence FSE decode table for zero-secondary-lookup decoding.
+///
+/// Invariant: every entry satisfies `base_line as usize + (1usize << num_bits) <= table.len()`,
+/// `num_bits <= accuracy_log <= 9`, and `extra_bits <= 31`.
 #[derive(Debug, Clone)]
 pub struct SeqFseTable {
-    pub accuracy_log: u8,
-    pub table: Vec<SeqFseEntry>,
+    accuracy_log: u8,
+    table: Vec<SeqFseEntry>,
 }
 
 impl SeqFseTable {
@@ -98,7 +102,12 @@ impl SeqFseTable {
     /// Build a `SeqFseTable` directly from normalized counts into `self.table` using stack scratch
     /// (zero intermediate `FseDecodeTable` or heap allocations when `self.table` has capacity).
     fn rebuild_from_norm(&mut self, norm: &[i16], accuracy_log: u8, ty: TableType) -> Result<()> {
-        debug_assert!(accuracy_log <= 9);
+        if !(5..=9).contains(&accuracy_log) {
+            return Err(ZstdError::FseError("accuracy_log out of range"));
+        }
+        if norm.len() > 256 {
+            return Err(ZstdError::FseError("too many symbols in FSE table"));
+        }
         let table_size = 1usize << accuracy_log;
         let high_threshold = table_size - 1;
         let step = (table_size >> 1) + (table_size >> 3) + 3;
@@ -158,6 +167,8 @@ impl SeqFseTable {
             symbol_next[sym] = x + 1;
             let num_bits = (accuracy_log as u16 - x.ilog2() as u16) as u8;
             let base_line = ((x as u32) << num_bits) as u16 - table_size as u16;
+            // SAFETY: Every `sym` placed into `table_symbol[..table_size]` had `n == -1` or `n > 0`
+            // and was already validated by `seq_symbol_info(sym, ty)?` above.
             let (base_value, extra_bits) = unsafe { seq_symbol_info_unchecked(sym, ty) };
             self.table.push(SeqFseEntry {
                 base_value,
@@ -194,11 +205,22 @@ fn seq_symbol_info(sym: usize, ty: TableType) -> Result<(u32, u8)> {
     }
 }
 
+/// # Safety
+/// Caller must ensure `sym` was validated by [`seq_symbol_info`] for `ty`:
+/// - `LiteralLength`: `sym < LITERALS_LENGTH_EXTRA.len()`
+/// - `MatchLength`: `sym < MATCH_LENGTH_EXTRA.len()`
+/// - `Offset`: `sym <= 31`
 #[inline(always)]
 unsafe fn seq_symbol_info_unchecked(sym: usize, ty: TableType) -> (u32, u8) {
     match ty {
-        TableType::LiteralLength => unsafe { *LITERALS_LENGTH_EXTRA.get_unchecked(sym) },
-        TableType::MatchLength => unsafe { *MATCH_LENGTH_EXTRA.get_unchecked(sym) },
+        TableType::LiteralLength => {
+            // SAFETY: Caller guarantees `sym < LITERALS_LENGTH_EXTRA.len()`.
+            unsafe { *LITERALS_LENGTH_EXTRA.get_unchecked(sym) }
+        }
+        TableType::MatchLength => {
+            // SAFETY: Caller guarantees `sym < MATCH_LENGTH_EXTRA.len()`.
+            unsafe { *MATCH_LENGTH_EXTRA.get_unchecked(sym) }
+        }
         TableType::Offset => (1u32 << sym, sym as u8),
     }
 }
@@ -333,6 +355,11 @@ pub fn decode_sequences_with_state(
     }
     let mode_byte = data[offset];
     offset += 1;
+    if mode_byte & 0x3 != 0 {
+        return Err(ZstdError::SequenceError(
+            "reserved bits set in sequence compression mode",
+        ));
+    }
 
     let ll_mode = (mode_byte >> 6) & 0x3;
     let of_mode = (mode_byte >> 4) & 0x3;
@@ -371,13 +398,64 @@ pub fn decode_and_execute_sequences(
     prev_tables: &mut DecoderFseTables,
     output: &mut Vec<u8>,
 ) -> Result<()> {
+    decode_and_execute_sequences_with_limits(
+        data,
+        literals,
+        repeat_offsets,
+        prev_tables,
+        DecodeLimits::default(),
+        output,
+    )
+}
+
+/// Decode and immediately execute sequences into `output`, enforcing RFC 8878 block, window,
+/// and total output size limits.
+pub fn decode_and_execute_sequences_with_limits(
+    data: &[u8],
+    literals: &[u8],
+    repeat_offsets: &mut [usize; 3],
+    prev_tables: &mut DecoderFseTables,
+    limits: DecodeLimits,
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    let block_start_len = output.len();
+    let block_cap_len = block_start_len.saturating_add(limits.block_max_size);
+    let max_out_len = match limits.max_output_size {
+        Some(max_out) => block_cap_len.min(max_out.min(usize::MAX as u64) as usize),
+        None => block_cap_len,
+    };
+
+    let check_limit = |target_len: usize| -> Result<()> {
+        if target_len > max_out_len {
+            if let Some(max_out) = limits.max_output_size
+                && (target_len as u64) > max_out
+            {
+                return Err(ZstdError::SizeLimit(target_len as u64));
+            }
+            return Err(ZstdError::CorruptData(
+                "decoded block exceeds block maximum size",
+            ));
+        }
+        Ok(())
+    };
+
     if data.is_empty() {
+        let target_len = block_start_len.saturating_add(literals.len());
+        check_limit(target_len)?;
+        output
+            .try_reserve(literals.len())
+            .map_err(|_| ZstdError::SizeLimit(target_len as u64))?;
         output.extend_from_slice(literals);
         return Ok(());
     }
 
     let (num_sequences, mut offset) = read_sequence_count(data)?;
     if num_sequences == 0 {
+        let target_len = block_start_len.saturating_add(literals.len());
+        check_limit(target_len)?;
+        output
+            .try_reserve(literals.len())
+            .map_err(|_| ZstdError::SizeLimit(target_len as u64))?;
         output.extend_from_slice(literals);
         return Ok(());
     }
@@ -387,6 +465,11 @@ pub fn decode_and_execute_sequences(
     }
     let mode_byte = data[offset];
     offset += 1;
+    if mode_byte & 0x3 != 0 {
+        return Err(ZstdError::SequenceError(
+            "reserved bits set in sequence compression mode",
+        ));
+    }
 
     let ll_mode = (mode_byte >> 6) & 0x3;
     let of_mode = (mode_byte >> 4) & 0x3;
@@ -409,13 +492,20 @@ pub fn decode_and_execute_sequences(
     const WILDCOPY_SLOP: usize = 32;
     let min_reserve = literals.len().saturating_add(WILDCOPY_SLOP);
     if output.capacity() - output.len() < min_reserve {
-        output.reserve(min_reserve.max(MAX_BLOCK_BYTES + WILDCOPY_SLOP));
+        let grow = min_reserve.max(limits.block_max_size.min(MAX_BLOCK_BYTES) + WILDCOPY_SLOP);
+        output
+            .try_reserve(grow)
+            .map_err(|_| ZstdError::SizeLimit(grow as u64))?;
     }
 
-    let mut reader = BitReader::new(bitstream);
+    let mut reader = BitReader::try_new(bitstream)?;
     let ll_log = ll_tbl.accuracy_log as u32;
     let of_log = of_tbl.accuracy_log as u32;
     let ml_log = ml_tbl.accuracy_log as u32;
+
+    if reader.bits_left() < ll_log + of_log + ml_log {
+        return Err(ZstdError::SequenceError("truncated sequence bitstream"));
+    }
 
     let mut ll_state = reader.read_bits_fast(ll_log) as usize;
     let mut of_state = reader.read_bits_fast(of_log) as usize;
@@ -434,6 +524,7 @@ pub fn decode_and_execute_sequences(
     let mut lit_pos = 0usize;
     let lit_len_total = literals.len();
     let lit_ptr = literals.as_ptr();
+    let window_size = limits.window_size;
 
     let mut rep0 = repeat_offsets[0];
     let mut rep1 = repeat_offsets[1];
@@ -442,6 +533,9 @@ pub fn decode_and_execute_sequences(
     let mut out_len = output.len();
     let mut out_cap = output.capacity();
     let mut out_ptr = output.as_mut_ptr();
+    // Fused hot-loop bound: `next_out_len <= fast_limit` simultaneously guarantees
+    // `next_out_len <= max_out_len` (block & total limits) and `next_out_len + 32 <= out_cap`.
+    let mut fast_limit = out_cap.saturating_sub(WILDCOPY_SLOP).min(max_out_len);
 
     let mut bit_buf = reader
         .bit_container()
@@ -460,7 +554,9 @@ pub fn decode_and_execute_sequences(
     macro_rules! reload_reader {
         () => {{
             if reader.ptr() >= 8 {
-                reader.reload_fast();
+                // SAFETY: `reader.ptr() >= 8`, and every call site reloads before `bits_consumed`
+                // exceeds 63 (initial `<= 7`, plus at most `24 + 16 + 16 = 56`, or `<= 37 + 26 = 63`).
+                unsafe { reader.reload_fast_unchecked() };
             } else {
                 reader.reload();
             }
@@ -471,7 +567,8 @@ pub fn decode_and_execute_sequences(
     }
 
     for seq_idx in 0..num_sequences {
-        // Single 8-byte pre-validated lookup per stream — zero bounds checks, zero secondary tables.
+        // SAFETY: `SeqFseTable` guarantees every initial state and every `base_line + extra`
+        // transition stays strictly `< entries.len()`.
         let of_entry = unsafe { *of_entries.get_unchecked(of_state) };
         let ml_entry = unsafe { *ml_entries.get_unchecked(ml_state) };
         let ll_entry = unsafe { *ll_entries.get_unchecked(ll_state) };
@@ -490,10 +587,9 @@ pub fn decode_and_execute_sequences(
         let literal_length = ll_entry.base_value as usize + ll_extra;
 
         if seq_idx + 1 < num_sequences {
-            // Max FSE state transition is 9 + 9 + 8 = 26 bits. Skip the mid-sequence reload
-            // whenever >= 26 valid bits remain in `bit_buf` (>99% of sequences), cutting reload
-            // loads and load-to-use stalls in half without duplicating the hot loop.
-            if reader.bits_consumed() > 38 {
+            // Max FSE state transition is 9 + 9 + 8 = 26 bits. Reload whenever `bits_consumed >= 38`
+            // so `bits_consumed + 26 <= 63 < 64` is always guaranteed before `reload_reader!()`.
+            if reader.bits_consumed() >= 38 {
                 reload_reader!();
             }
             let ll_extra_state = read_fast!(ll_entry.num_bits as u32);
@@ -520,10 +616,8 @@ pub fn decode_and_execute_sequences(
         } else if literal_length == 0 {
             match raw_offset {
                 1 => {
-                    let o = rep1;
-                    rep1 = rep0;
-                    rep0 = o;
-                    o
+                    std::mem::swap(&mut rep1, &mut rep0);
+                    rep0
                 }
                 2 => {
                     let o = rep2;
@@ -544,10 +638,8 @@ pub fn decode_and_execute_sequences(
             match raw_offset {
                 1 => rep0,
                 2 => {
-                    let o = rep1;
-                    rep1 = rep0;
-                    rep0 = o;
-                    o
+                    std::mem::swap(&mut rep1, &mut rep0);
+                    rep0
                 }
                 _ => {
                     let o = rep2;
@@ -559,21 +651,34 @@ pub fn decode_and_execute_sequences(
             }
         };
 
-        // Ensure spare capacity + 32-byte wildcopy slop (cold path).
-        // RFC 8878 tables bound LL <= 131_071 and ML <= 131_074, so on 64-bit targets these adds cannot overflow.
-        let needed = literal_length + match_length + WILDCOPY_SLOP;
-        if out_cap - out_len < needed {
-            (out_cap, out_ptr) = grow_output_cold(output, out_len, needed);
+        // Single fused check enforcing block/total output limits AND 32-byte wildcopy slop.
+        // RFC 8878 tables bound LL <= 131_071 and ML <= 131_074, so `out_len + seq_out` cannot overflow.
+        let seq_out = literal_length + match_length;
+        let next_out_len = out_len + seq_out;
+        if next_out_len > fast_limit {
+            if next_out_len > max_out_len {
+                // SAFETY: Bytes `0..out_len` in `output` are all initialized.
+                unsafe {
+                    output.set_len(out_len);
+                }
+                check_limit(next_out_len)?;
+            }
+            (out_cap, out_ptr) = grow_output_cold(output, out_len, seq_out + WILDCOPY_SLOP)?;
+            fast_limit = out_cap.saturating_sub(WILDCOPY_SLOP).min(max_out_len);
         }
 
         // Copy literals (unconditional 16-byte wildcopy for 0..=16 eliminates ll==0 and ll<=8 branches)
         let lit_end = lit_pos + literal_length;
         if lit_end > lit_len_total {
+            // SAFETY: Bytes `0..out_len` in `output` are all initialized.
             unsafe {
                 output.set_len(out_len);
             }
             return Err(ZstdError::CorruptData("literal position out of bounds"));
         }
+        // SAFETY: `lit_end <= lit_len_total` and `out_len + literal_length + 32 <= out_cap`.
+        // In the 16-byte fast path, `lit_pos + 16 <= lit_len_total` guarantees 16 readable source
+        // bytes and `out_len + 16 <= out_cap` guarantees 16 writable destination bytes.
         unsafe {
             let dst = out_ptr.add(out_len);
             let src = lit_ptr.add(lit_pos);
@@ -588,16 +693,25 @@ pub fn decode_and_execute_sequences(
         lit_pos = lit_end;
 
         // Copy match bytes (unconditional 16-byte wildcopy for offset >= 16 eliminates ml<=8 branch)
-        if seq_offset.wrapping_sub(1) >= out_len {
+        let max_valid_offset = out_len.min(window_size);
+        if seq_offset.wrapping_sub(1) >= max_valid_offset {
+            // SAFETY: Bytes `0..out_len` in `output` are all initialized.
             unsafe {
                 output.set_len(out_len);
             }
             return Err(if seq_offset == 0 {
                 ZstdError::CorruptData("zero offset")
+            } else if seq_offset <= out_len {
+                ZstdError::CorruptData("offset exceeds window size")
             } else {
                 ZstdError::CorruptData("offset exceeds available history")
             });
         }
+        // SAFETY: `1 <= seq_offset <= out_len`, so `src = out_ptr.add(out_len - seq_offset)` points
+        // into initialized history `[0..out_len)`. `out_cap - out_len >= match_length + 32`, so
+        // 16-byte wildcopy steps write at most `match_length + 15 < match_length + 32` bytes past `dst`.
+        // When `seq_offset >= 16`, every iteration reads from `src + off <= dst + off - 16`, which
+        // is strictly before the current write cursor and already initialized.
         unsafe {
             let src = out_ptr.add(out_len - seq_offset);
             let dst = out_ptr.add(out_len);
@@ -620,15 +734,32 @@ pub fn decode_and_execute_sequences(
         out_len += match_length;
     }
 
-    // Commit final length and copy any trailing literals
+    // Commit final length.
+    // SAFETY: Bytes `0..out_len` in `output` are all initialized and `out_len <= out_cap`.
     unsafe {
         output.set_len(out_len);
     }
+
+    // RFC 8878 §3.1.1.3.2.1: after decoding all sequences, the bitstream must be completely
+    // consumed with neither overrun nor unconsumed bits.
+    reader.reload();
+    if reader.ptr() != 0 || reader.bits_consumed() != 64 {
+        return Err(ZstdError::SequenceError(
+            "sequence bitstream not cleanly exhausted",
+        ));
+    }
+
     repeat_offsets[0] = rep0;
     repeat_offsets[1] = rep1;
     repeat_offsets[2] = rep2;
 
     if lit_pos < lit_len_total {
+        let trailing = lit_len_total - lit_pos;
+        let final_len = out_len.saturating_add(trailing);
+        check_limit(final_len)?;
+        output
+            .try_reserve(trailing)
+            .map_err(|_| ZstdError::SizeLimit(final_len as u64))?;
         output.extend_from_slice(&literals[lit_pos..]);
     }
 
@@ -637,24 +768,40 @@ pub fn decode_and_execute_sequences(
 
 #[cold]
 #[inline(never)]
-fn grow_output_cold(output: &mut Vec<u8>, out_len: usize, needed: usize) -> (usize, *mut u8) {
+fn grow_output_cold(
+    output: &mut Vec<u8>,
+    out_len: usize,
+    needed: usize,
+) -> Result<(usize, *mut u8)> {
+    // SAFETY: Bytes `0..out_len` in `output` are all initialized and `out_len <= output.capacity()`.
     unsafe {
         output.set_len(out_len);
     }
-    output.reserve(needed.max(128 * 1024 + 32));
-    (output.capacity(), output.as_mut_ptr())
+    let grow = needed.max(128 * 1024 + 32);
+    output
+        .try_reserve(grow)
+        .map_err(|_| ZstdError::SizeLimit(out_len.saturating_add(grow) as u64))?;
+    Ok((output.capacity(), output.as_mut_ptr()))
 }
 
+/// # Safety
+/// `src` must be valid for reads of `len` bytes, `dst` must be valid for writes of `len` bytes,
+/// and the two memory regions must not overlap.
 #[cold]
 #[inline(never)]
 unsafe fn copy_literals_slow(src: *const u8, dst: *mut u8, len: usize) {
     if len > 0 {
+        // SAFETY: Upheld by caller.
         unsafe {
             std::ptr::copy_nonoverlapping(src, dst, len);
         }
     }
 }
 
+/// # Safety
+/// - `1 <= seq_offset < 16` and `dst == src.add(seq_offset)`.
+/// - `src` must point to at least `seq_offset` initialized bytes.
+/// - `dst` must have at least `match_length + 32` bytes of writable capacity.
 #[cold]
 #[inline(never)]
 unsafe fn copy_match_small_offset(
@@ -663,8 +810,12 @@ unsafe fn copy_match_small_offset(
     seq_offset: usize,
     match_length: usize,
 ) {
+    // SAFETY: Caller guarantees `dst == src + seq_offset`, `[src, src + seq_offset)` is initialized,
+    // and `[dst, dst + match_length + 32)` is writable.
     unsafe {
         if seq_offset >= 8 {
+            // `src + off + 8 <= dst + off`, so each 8-byte read reads strictly before the current
+            // write cursor; total write extent is at most `match_length + 7 < match_length + 32`.
             let mut off = 0usize;
             while off < match_length {
                 dst.add(off)
@@ -675,7 +826,8 @@ unsafe fn copy_match_small_offset(
         } else if seq_offset == 1 {
             std::ptr::write_bytes(dst, *src, match_length);
         } else {
-            // Small overlapping offset (2..=7): seed `seq_offset` bytes then double-copy
+            // Small overlapping offset (2..=7): `[src, src + seq_offset)` and `[dst, dst + seq_offset)`
+            // are disjoint, and `seq_offset < 8 < match_length + 32`, then double-copy disjoint chunks.
             std::ptr::copy_nonoverlapping(src, dst, seq_offset);
             let mut copied = seq_offset;
             while copied < match_length {
@@ -819,10 +971,14 @@ fn decode_sequence_bitstream(
     ml_table: &SeqFseTable,
     repeat_offsets: &mut [usize; 3],
 ) -> Result<Vec<Sequence>> {
-    let mut reader = BitReader::new(data);
+    let mut reader = BitReader::try_new(data)?;
     let ll_log = ll_table.accuracy_log as u32;
     let of_log = of_table.accuracy_log as u32;
     let ml_log = ml_table.accuracy_log as u32;
+
+    if reader.bits_left() < ll_log + of_log + ml_log {
+        return Err(ZstdError::SequenceError("truncated sequence bitstream"));
+    }
 
     let mut ll_state = reader.read_bits(ll_log) as usize;
     let mut of_state = reader.read_bits(of_log) as usize;
@@ -835,7 +991,10 @@ fn decode_sequence_bitstream(
         return Err(ZstdError::SequenceError("initial FSE state out of bounds"));
     }
 
-    let mut sequences = Vec::with_capacity(num_sequences);
+    let mut sequences = Vec::new();
+    sequences
+        .try_reserve(num_sequences)
+        .map_err(|_| ZstdError::SizeLimit(num_sequences as u64))?;
 
     for seq_idx in 0..num_sequences {
         let of_entry = of_table.table[of_state];
@@ -903,6 +1062,13 @@ fn decode_sequence_bitstream(
         });
     }
 
+    reader.reload();
+    if reader.ptr() != 0 || reader.bits_consumed() != 64 {
+        return Err(ZstdError::SequenceError(
+            "sequence bitstream not cleanly exhausted",
+        ));
+    }
+
     Ok(sequences)
 }
 
@@ -914,17 +1080,25 @@ pub fn execute_sequences(
     literals: &[u8],
     output: &mut Vec<u8>,
 ) -> Result<()> {
+    let total_match = sequences
+        .iter()
+        .try_fold(0usize, |acc, seq| acc.checked_add(seq.match_length))
+        .ok_or(ZstdError::CorruptData("decoded block size overflow"))?;
     let additional_output = literals
         .len()
-        .checked_add(sequences.iter().map(|seq| seq.match_length).sum::<usize>())
+        .checked_add(total_match)
         .ok_or(ZstdError::CorruptData("decoded block size overflow"))?;
-    output.reserve(additional_output);
+    output
+        .try_reserve(additional_output)
+        .map_err(|_| ZstdError::SizeLimit(additional_output as u64))?;
 
     let mut lit_pos = 0usize;
 
     for seq in sequences {
         // Copy literal bytes
-        let lit_end = lit_pos + seq.literal_length;
+        let lit_end = lit_pos
+            .checked_add(seq.literal_length)
+            .ok_or(ZstdError::CorruptData("literal position overflow"))?;
         if lit_end > literals.len() {
             return Err(ZstdError::CorruptData("literal position out of bounds"));
         }
@@ -961,6 +1135,10 @@ fn copy_match_unchecked(
 ) {
     debug_assert!(offset > 0 && offset <= cur_len);
     debug_assert!(cur_len + match_length <= output.capacity());
+    // SAFETY: Caller verified `1 <= offset <= cur_len == output.len()` and `execute_sequences`
+    // reserved at least `cur_len + match_length` total capacity. All copy_nonoverlapping slices
+    // are disjoint (`src_start + match_length <= cur_len` or `src_start + offset == cur_len`,
+    // and in the doubling loop `chunk <= copied`).
     unsafe {
         let base = output.as_mut_ptr();
         let src_start = cur_len - offset;
