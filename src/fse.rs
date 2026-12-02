@@ -152,7 +152,7 @@ impl FseCTable {
             let max_bits_out = accuracy_log as u32 - count.ilog2();
             let min_state_plus = count << max_bits_out;
             symbol_tt[sym] = FseSymbolTT {
-                delta_nb_bits: (max_bits_out << 16) - min_state_plus,
+                delta_nb_bits: (max_bits_out << 16).wrapping_sub(min_state_plus),
                 delta_find_state: cumul[sym] as i32 - count as i32,
             };
         }
@@ -236,7 +236,7 @@ impl FseCTable {
         }
         let tt = self.symbol_tt[sym];
         let s = *state as u32;
-        let nb_bits = (s + tt.delta_nb_bits) >> 16;
+        let nb_bits = s.wrapping_add(tt.delta_nb_bits) >> 16;
         writer.write_bits((s & ((1u32 << nb_bits) - 1)) as u64, nb_bits);
         let next_idx = (tt.delta_find_state + (s >> nb_bits) as i32) as usize;
         *state = self.state_table[next_idx];

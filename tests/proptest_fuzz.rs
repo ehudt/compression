@@ -9,10 +9,17 @@ use std::process::Command;
 use std::sync::OnceLock;
 use zstd_rs::decoder::literals::decode_literals;
 use zstd_rs::decoder::sequences::decode_sequences;
-use zstd_rs::frame::MAGIC;
-use zstd_rs::fse::{BitReader, read_distribution_table};
-use zstd_rs::huffman::read_huffman_header;
-use zstd_rs::{Decompressor, compress, decompress, decompress_with_limit};
+use zstd_rs::frame::{MAGIC, SKIPPABLE_MAGIC_START, write_skippable_frame};
+use zstd_rs::fse::{BitReader, read_distribution_table, write_distribution_table};
+use zstd_rs::huffman::{HuffmanTable, read_huffman_header, write_huffman_header};
+use zstd_rs::tables::sequences::{
+    LITERALS_LENGTH_DEFAULT_ACCURACY, LITERALS_LENGTH_DEFAULT_NORM, MATCH_LENGTH_DEFAULT_ACCURACY,
+    MATCH_LENGTH_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY, OFFSET_DEFAULT_NORM,
+};
+use zstd_rs::{
+    DICT_MAGIC, Decompressor, Dictionary, compress, compress_with_dict, decompress,
+    decompress_with_dict, decompress_with_dict_and_limit, decompress_with_limit,
+};
 
 const FUZZ_MAX_OUTPUT: usize = 2 * 1024 * 1024;
 
@@ -142,6 +149,129 @@ proptest! {
         let compressed = compress(&valid_data, level).expect("compress must succeed");
         let recovered = decomp.decompress(&compressed).expect("valid frame after corrupt must decode");
         prop_assert_eq!(recovered, valid_data);
+    }
+
+    /// Arbitrary bytes (and DICT_MAGIC-prefixed garbage) passed to Dictionary parsing must never panic.
+    #[test]
+    fn prop_dictionary_parse_arbitrary_bytes_never_panics(
+        body in prop::collection::vec(any::<u8>(), 0..=2048),
+    ) {
+        let _ = Dictionary::parse(&body);
+        let _ = Dictionary::from_formatted(&body);
+
+        let mut magic_prefixed = Vec::with_capacity(4 + body.len());
+        magic_prefixed.extend_from_slice(&DICT_MAGIC.to_le_bytes());
+        magic_prefixed.extend_from_slice(&body);
+        let _ = Dictionary::parse(&magic_prefixed);
+        let _ = Dictionary::from_formatted(&magic_prefixed);
+    }
+
+    /// Concatenated multi-frame + skippable streams round-trip cleanly and survive random corruption/truncation.
+    #[test]
+    fn prop_multiframe_and_skippable_roundtrip_and_mutation(
+        parts in prop::collection::vec(structured_or_random_bytes(1024), 1..=4),
+        skip_payload in prop::collection::vec(any::<u8>(), 0..=64),
+        skip_variant in 0u8..=15,
+        level in prop::sample::select(vec![1i32, 3, 5, 9]),
+        mutations in prop::collection::vec((0usize..8192, any::<u8>()), 1..=8),
+        trunc_ratio in 0u8..=100,
+    ) {
+        let mut stream = Vec::new();
+        let mut expected = Vec::new();
+        write_skippable_frame(&skip_payload, skip_variant, &mut stream).unwrap();
+        for (idx, part) in parts.iter().enumerate() {
+            stream.extend_from_slice(&compress(part, level).unwrap());
+            expected.extend_from_slice(part);
+            if idx % 2 == 0 {
+                write_skippable_frame(&skip_payload, (skip_variant + 1) & 15, &mut stream).unwrap();
+            }
+        }
+        let decoded = decompress_with_limit(&stream, FUZZ_MAX_OUTPUT).unwrap();
+        prop_assert_eq!(decoded, expected);
+
+        // Mutated & truncated multi-frame + skippable streams must never panic or OOM.
+        let mut corrupted = stream.clone();
+        let len = corrupted.len();
+        for (pos, mask) in mutations {
+            corrupted[pos % len] ^= mask;
+        }
+        let trunc_len = (len * trunc_ratio as usize) / 100;
+        let _ = decompress_with_limit(&corrupted[..trunc_len], FUZZ_MAX_OUTPUT);
+        let _ = decompress_with_limit(&corrupted, FUZZ_MAX_OUTPUT);
+
+        // Skippable-magic prefixed arbitrary payload must never panic or OOM.
+        let mut sk = Vec::with_capacity(4 + skip_payload.len());
+        sk.extend_from_slice(&(SKIPPABLE_MAGIC_START + skip_variant as u32).to_le_bytes());
+        sk.extend_from_slice(&skip_payload);
+        let _ = decompress_with_limit(&sk, FUZZ_MAX_OUTPUT);
+    }
+
+    /// Raw and formatted dictionary compression/decompression round-trips across all strategies,
+    /// and mutating/fuzzing dictionary-compressed frames never panics or triggers UB.
+    #[test]
+    fn prop_dictionary_roundtrip_and_corrupt_fuzz(
+        dict_content in structured_or_random_bytes(2048),
+        data in structured_or_random_bytes(4096),
+        level in prop::sample::select(vec![1i32, 3, 5, 9, 13, 16]),
+        dict_id in any::<u32>(),
+        mutations in prop::collection::vec((0usize..8192, any::<u8>()), 1..=8),
+        trunc_ratio in 0u8..=100,
+    ) {
+        // 1. Raw dictionary round-trip + mutation fuzz
+        let raw_dict = Dictionary::from_raw(&dict_content);
+        let comp_raw = compress_with_dict(&data, level, &raw_dict).unwrap();
+        let dec_raw = decompress_with_dict(&comp_raw, &raw_dict).unwrap();
+        prop_assert_eq!(dec_raw, data.clone());
+
+        let mut bad_raw = comp_raw.clone();
+        let len = bad_raw.len();
+        for &(pos, mask) in &mutations {
+            bad_raw[pos % len] ^= mask;
+        }
+        let trunc_len = (len * trunc_ratio as usize) / 100;
+        let _ = decompress_with_dict_and_limit(&bad_raw[..trunc_len], &raw_dict, FUZZ_MAX_OUTPUT);
+        let _ = decompress_with_dict_and_limit(&bad_raw, &raw_dict, FUZZ_MAX_OUTPUT);
+
+        // 2. Formatted dictionary round-trip + mutation fuzz (when content >= 8 bytes)
+        if dict_content.len() >= 8 {
+            let mut freqs = [0u32; 256];
+            for &b in &dict_content {
+                freqs[b as usize] += 1;
+            }
+            freqs[0] += 1;
+            freqs[1] += 1;
+            let huff = HuffmanTable::from_frequencies(&freqs).unwrap();
+            let huff_hdr = write_huffman_header(&huff).unwrap();
+            let of_hdr = write_distribution_table(&OFFSET_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY).unwrap();
+            let ml_hdr = write_distribution_table(&MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_DEFAULT_ACCURACY).unwrap();
+            let ll_hdr = write_distribution_table(&LITERALS_LENGTH_DEFAULT_NORM, LITERALS_LENGTH_DEFAULT_ACCURACY).unwrap();
+
+            let mut fbytes = Vec::new();
+            fbytes.extend_from_slice(&DICT_MAGIC.to_le_bytes());
+            fbytes.extend_from_slice(&dict_id.to_le_bytes());
+            fbytes.extend_from_slice(&huff_hdr);
+            fbytes.extend_from_slice(&of_hdr);
+            fbytes.extend_from_slice(&ml_hdr);
+            fbytes.extend_from_slice(&ll_hdr);
+            for r in [1u32, 4, 8] {
+                fbytes.extend_from_slice(&r.to_le_bytes());
+            }
+            fbytes.extend_from_slice(&dict_content);
+
+            let fmt_dict = Dictionary::from_formatted(&fbytes).unwrap();
+            let comp_fmt = compress_with_dict(&data, level, &fmt_dict).unwrap();
+            let dec_fmt = decompress_with_dict(&comp_fmt, &fmt_dict).unwrap();
+            prop_assert_eq!(dec_fmt, data);
+
+            let mut bad_fmt = comp_fmt.clone();
+            let flen = bad_fmt.len();
+            for (pos, mask) in mutations {
+                bad_fmt[pos % flen] ^= mask;
+            }
+            let ftrunc = (flen * trunc_ratio as usize) / 100;
+            let _ = decompress_with_dict_and_limit(&bad_fmt[..ftrunc], &fmt_dict, FUZZ_MAX_OUTPUT);
+            let _ = decompress_with_dict_and_limit(&bad_fmt, &fmt_dict, FUZZ_MAX_OUTPUT);
+        }
     }
 }
 

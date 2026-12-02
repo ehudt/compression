@@ -5,9 +5,18 @@
 
 use zstd_rs::encoder::{MatchConfig, lz77::MatchFinder};
 use zstd_rs::error::ZstdError;
-use zstd_rs::frame::MAGIC;
+use zstd_rs::frame::{MAGIC, SKIPPABLE_MAGIC_END, SKIPPABLE_MAGIC_START, write_skippable_frame};
+use zstd_rs::fse::write_distribution_table;
+use zstd_rs::huffman::{HuffmanTable, write_huffman_header};
 use zstd_rs::profiling::ProfileSession;
-use zstd_rs::{Decompressor, compress, compress_bound, decompress, decompress_with_limit};
+use zstd_rs::tables::sequences::{
+    LITERALS_LENGTH_DEFAULT_ACCURACY, LITERALS_LENGTH_DEFAULT_NORM, MATCH_LENGTH_DEFAULT_ACCURACY,
+    MATCH_LENGTH_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY, OFFSET_DEFAULT_NORM,
+};
+use zstd_rs::{
+    Compressor, DICT_MAGIC, Decompressor, Dictionary, compress, compress_bound, compress_with_dict,
+    decompress, decompress_with_dict, decompress_with_dict_and_limit, decompress_with_limit,
+};
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -596,5 +605,475 @@ fn match_finder_public_methods_safe_across_all_strategies() {
             let _ = finder.find_match(data, pos);
         }
         finder.skip(data, 0, data.len());
+    }
+}
+
+// ── RFC 8878 Completeness: Multi-frame, Skippable Frames, Dictionaries & Edge Cases ──
+
+fn make_test_formatted_dict(dict_id: u32, rep: [u32; 3], content: &[u8]) -> Vec<u8> {
+    let mut freqs = [0u32; 256];
+    for &b in content {
+        freqs[b as usize] += 1;
+    }
+    // Ensure at least 2 symbols exist in frequency table for Huffman tree.
+    freqs[b' ' as usize] += 1;
+    freqs[b'e' as usize] += 1;
+    let huff = HuffmanTable::from_frequencies(&freqs).unwrap();
+    let huff_hdr = write_huffman_header(&huff).unwrap();
+    let of_hdr = write_distribution_table(&OFFSET_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY).unwrap();
+    let ml_hdr =
+        write_distribution_table(&MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_DEFAULT_ACCURACY)
+            .unwrap();
+    let ll_hdr = write_distribution_table(
+        &LITERALS_LENGTH_DEFAULT_NORM,
+        LITERALS_LENGTH_DEFAULT_ACCURACY,
+    )
+    .unwrap();
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&DICT_MAGIC.to_le_bytes());
+    out.extend_from_slice(&dict_id.to_le_bytes());
+    out.extend_from_slice(&huff_hdr);
+    out.extend_from_slice(&of_hdr);
+    out.extend_from_slice(&ml_hdr);
+    out.extend_from_slice(&ll_hdr);
+    for r in rep {
+        out.extend_from_slice(&r.to_le_bytes());
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+/// Craft a minimal single-sequence compressed block using RLE FSE tables (ll=0, ml, offset).
+fn make_single_match_block(seq_offset: usize, ml_code: u8) -> Vec<u8> {
+    let raw_off = seq_offset + 3;
+    let of_code = (usize::BITS - 1 - raw_off.leading_zeros()) as u8;
+    let of_extra = raw_off - (1usize << of_code);
+    let val = (of_extra as u64) | (1u64 << of_code);
+    let nbytes = ((of_code as usize) + 1).div_ceil(8);
+    let mut block = vec![
+        0x00,    // raw literals len = 0
+        0x01,    // num_sequences = 1
+        0x54,    // LL=RLE, OF=RLE, ML=RLE
+        0,       // LL code 0 (ll=0)
+        of_code, // OF code
+        ml_code, // ML code (0 => ml=3, 13 => ml=16, etc.)
+    ];
+    block.extend_from_slice(&val.to_le_bytes()[..nbytes]);
+    block
+}
+
+#[test]
+fn concatenated_multi_frame_roundtrip_and_limits() {
+    let parts: &[&[u8]] = &[
+        b"frame zero payload: ",
+        b"",
+        &b"repetitive middle frame! ".repeat(200),
+        &vec![0x5Au8; 10_000],
+        b"final frame suffix.",
+    ];
+    let mut stream = Vec::new();
+    let mut expected = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let level = [1, 3, 5, 9, 16][i % 5];
+        stream.extend_from_slice(&compress(part, level).unwrap());
+        expected.extend_from_slice(part);
+    }
+
+    assert_eq!(decompress(&stream).unwrap(), expected);
+
+    // Exact cumulative limit succeeds, limit - 1 fails with SizeLimit.
+    assert_eq!(
+        decompress_with_limit(&stream, expected.len()).unwrap(),
+        expected
+    );
+    assert!(matches!(
+        decompress_with_limit(&stream, expected.len() - 1),
+        Err(ZstdError::SizeLimit(_))
+    ));
+
+    // Cumulative limit enforced across frames that omit Frame_Content_Size too.
+    let mut no_fcs_stream = Vec::new();
+    for _ in 0..3 {
+        let mut f = frame_header_prefix(0, Some(7 << 3), &[]);
+        push_block_header(&mut f, true, 1, 1000);
+        f.push(b'Q');
+        no_fcs_stream.extend_from_slice(&f);
+    }
+    assert_eq!(decompress(&no_fcs_stream).unwrap().len(), 3000);
+    assert!(matches!(
+        decompress_with_limit(&no_fcs_stream, 2500),
+        Err(ZstdError::SizeLimit(_))
+    ));
+}
+
+#[test]
+fn concatenated_frames_isolate_history_and_entropy_state() {
+    // Frame 1 emits 64 bytes of 'A' (RLE block).
+    let mut f1 = frame_header_prefix(0, Some(7 << 3), &[]);
+    push_block_header(&mut f1, true, 1, 64);
+    f1.push(b'A');
+
+    // Frame 2 attempts to copy 16 bytes from offset 10 before emitting any bytes of its own.
+    // Even though `output` already holds 64 bytes from Frame 1, Frame 2 MUST NOT read Frame 1!
+    let mut f2 = frame_header_prefix(0, Some(7 << 3), &[]);
+    let bad_match_blk = make_single_match_block(10, 13);
+    push_block_header(&mut f2, true, 2, bad_match_blk.len());
+    f2.extend_from_slice(&bad_match_blk);
+
+    let mut combined = f1.clone();
+    combined.extend_from_slice(&f2);
+    assert!(
+        matches!(decompress(&combined), Err(ZstdError::CorruptData(_))),
+        "frame 2 must not back-reference frame 1 history"
+    );
+
+    // Frame 1 defines Huffman + FSE tables via real compression; Frame 2 attempts Treeless literals (type=3).
+    let f1_comp = compress(&benchmark_repetitive_corpus(8192), 3).unwrap();
+    let mut f2_treeless = frame_header_prefix(0, Some(7 << 3), &[]);
+    // Literals type=3 (treeless), size_format=0, regen=4, comp=2, followed by dummy bytes
+    let treeless_blk = [0x43u8, 0x80, 0x00, 0x01, 0x01, 0x00];
+    push_block_header(&mut f2_treeless, true, 2, treeless_blk.len());
+    f2_treeless.extend_from_slice(&treeless_blk);
+
+    let mut combined2 = f1_comp.clone();
+    combined2.extend_from_slice(&f2_treeless);
+    assert!(
+        matches!(decompress(&combined2), Err(ZstdError::HuffmanError(_))),
+        "frame 2 must not reuse frame 1 Huffman table"
+    );
+
+    // Frame 2 attempts Repeat FSE mode (mode=3 -> 0xFC) without defining tables in Frame 2.
+    let mut f2_repeat_fse = frame_header_prefix(0, Some(7 << 3), &[]);
+    let repeat_blk = [0x08u8, b'X', 1, 0xFC, 0x01];
+    push_block_header(&mut f2_repeat_fse, true, 2, repeat_blk.len());
+    f2_repeat_fse.extend_from_slice(&repeat_blk);
+
+    let mut combined3 = f1_comp;
+    combined3.extend_from_slice(&f2_repeat_fse);
+    assert!(
+        matches!(decompress(&combined3), Err(ZstdError::SequenceError(_))),
+        "frame 2 must not reuse frame 1 FSE tables"
+    );
+}
+
+#[test]
+fn trailing_garbage_rejected() {
+    let valid = compress(b"clean frame payload", 3).unwrap();
+
+    for trailing in [
+        &[0x00u8][..],
+        &[0x00, 0x01],
+        &[0x00, 0x01, 0x02],
+        &[0x00, 0x00, 0x00, 0x00],
+        b"trailing garbage bytes",
+    ] {
+        let mut bad = valid.clone();
+        bad.extend_from_slice(trailing);
+        let res = decompress(&bad);
+        assert!(
+            res.is_err(),
+            "expected error for trailing bytes {trailing:?}, got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn skippable_frames_all_positions_and_errors() {
+    let f1 = compress(b"alpha ", 3).unwrap();
+    let f2 = compress(b"beta", 3).unwrap();
+
+    // Leading, interleaved, and trailing skippable frames across all 16 magic variants.
+    let mut stream = Vec::new();
+    for v in 0u8..=7 {
+        write_skippable_frame(format!("lead-{v}").as_bytes(), v, &mut stream).unwrap();
+    }
+    stream.extend_from_slice(&f1);
+    write_skippable_frame(b"between frames", 8, &mut stream).unwrap();
+    write_skippable_frame(b"", 9, &mut stream).unwrap();
+    stream.extend_from_slice(&f2);
+    for v in 10u8..=15 {
+        write_skippable_frame(format!("tail-{v}").as_bytes(), v, &mut stream).unwrap();
+    }
+    assert_eq!(decompress(&stream).unwrap(), b"alpha beta");
+
+    // Skippable-only stream (empty and non-empty payloads).
+    let mut skip_only = Vec::new();
+    write_skippable_frame(b"", 0, &mut skip_only).unwrap();
+    write_skippable_frame(b"metadata only", 15, &mut skip_only).unwrap();
+    assert_eq!(decompress(&skip_only).unwrap(), b"");
+
+    // Skippable magic boundaries: magic - 1 and magic + 1 are rejected as InvalidMagic.
+    let mut below = (SKIPPABLE_MAGIC_START - 1).to_le_bytes().to_vec();
+    below.extend_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(decompress(&below), Err(ZstdError::InvalidMagic(_))));
+
+    let mut above = (SKIPPABLE_MAGIC_END + 1).to_le_bytes().to_vec();
+    above.extend_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(decompress(&above), Err(ZstdError::InvalidMagic(_))));
+
+    // Truncated skippable header (only 4..7 bytes).
+    for len in 4..8 {
+        let mut trunc = SKIPPABLE_MAGIC_START.to_le_bytes().to_vec();
+        trunc.resize(len, 0);
+        assert!(matches!(decompress(&trunc), Err(ZstdError::UnexpectedEof)));
+    }
+
+    // Truncated skippable payload.
+    let mut trunc_payload = SKIPPABLE_MAGIC_START.to_le_bytes().to_vec();
+    trunc_payload.extend_from_slice(&100u32.to_le_bytes());
+    trunc_payload.extend_from_slice(b"only 10...");
+    assert!(matches!(
+        decompress(&trunc_payload),
+        Err(ZstdError::UnexpectedEof)
+    ));
+
+    // Overflowing Frame_Size = u32::MAX must not OOM or wrap.
+    let mut huge_skip = SKIPPABLE_MAGIC_END.to_le_bytes().to_vec();
+    huge_skip.extend_from_slice(&u32::MAX.to_le_bytes());
+    huge_skip.extend_from_slice(b"tiny");
+    assert!(matches!(
+        decompress(&huge_skip),
+        Err(ZstdError::UnexpectedEof)
+    ));
+}
+
+#[test]
+fn raw_dictionary_roundtrip_all_levels_and_ratio() {
+    let dict_content = br#"{"service":"payments-api","region":"us-east-1","currency":"USD","status":"completed","merchant_id":"merch_998877","metadata":{"version":2,"retries":0}}"#.repeat(8);
+    let dict = Dictionary::from_raw(&dict_content);
+    assert_eq!(dict.id(), 0);
+    assert!(!dict.is_formatted());
+
+    let small_payload = br#"{"service":"payments-api","region":"us-east-1","currency":"USD","status":"completed","merchant_id":"merch_998877","amount":4299,"metadata":{"version":2,"retries":0}}"#;
+    let multi_block_payload: Vec<u8> = small_payload
+        .iter()
+        .copied()
+        .cycle()
+        .take(280_000)
+        .collect();
+
+    let mut comp = Compressor::new();
+    let mut decomp = Decompressor::new();
+
+    for &level in &[1, 3, 5, 9, 13, 16] {
+        for payload in [&b""[..], &b"x"[..], &small_payload[..], &multi_block_payload[..]] {
+            let compressed = comp.compress_with_dict(payload, level, &dict).unwrap();
+            let decoded = decomp.decompress_with_dict(&compressed, &dict).unwrap();
+            assert_eq!(
+                decoded,
+                payload,
+                "raw dict round-trip mismatch at level {level}, len={}",
+                payload.len()
+            );
+        }
+    }
+
+    // Dictionary must shrink small shared-prefix payload significantly vs no-dict compression.
+    let no_dict_size = compress(small_payload, 3).unwrap().len();
+    let with_dict_size = compress_with_dict(small_payload, 3, &dict).unwrap().len();
+    assert!(
+        with_dict_size < no_dict_size,
+        "expected raw dict ({with_dict_size}B) < no dict ({no_dict_size}B)"
+    );
+
+    // Reusable Compressor & Decompressor switch cleanly between dict and non-dict calls.
+    let plain = comp.compress(small_payload, 3).unwrap();
+    assert_eq!(decomp.decompress(&plain).unwrap(), small_payload);
+}
+
+#[test]
+fn formatted_dictionary_roundtrip_dict_ids_and_mismatch_errors() {
+    let content = br#"{"user":"alice","role":"admin","org":"acme-corp","permissions":["read","write","deploy"],"region":"eu-west-1"} "#.repeat(16);
+    let payload = br#"{"user":"bob","role":"admin","org":"acme-corp","permissions":["read","write","deploy"],"region":"eu-west-1"} "#;
+
+    // Exercise 0, 1-byte, 2-byte, and 4-byte Dictionary_ID encodings.
+    for dict_id in [0u32, 0x42, 0x1234, 0xCAFE_BABE] {
+        let dict_bytes = make_test_formatted_dict(dict_id, [1, 8, 32], &content);
+        let dict = Dictionary::parse(&dict_bytes).unwrap();
+        assert!(dict.is_formatted());
+        assert_eq!(dict.id(), dict_id);
+
+        for &level in &[1, 3, 5, 9, 13, 16] {
+            let compressed = compress_with_dict(payload, level, &dict).unwrap();
+            let decoded = decompress_with_dict(&compressed, &dict).unwrap();
+            assert_eq!(
+                decoded, payload,
+                "formatted dict mismatch id={dict_id:#x} level={level}"
+            );
+
+            // Empty input with formatted dict also round-trips and enforces dict_id.
+            let comp_empty = compress_with_dict(b"", level, &dict).unwrap();
+            assert_eq!(decompress_with_dict(&comp_empty, &dict).unwrap(), b"");
+
+            if dict_id != 0 {
+                // Missing dictionary -> DictionaryMismatch { expected: dict_id, actual: 0 }
+                assert!(matches!(
+                    decompress(&compressed),
+                    Err(ZstdError::DictionaryMismatch { expected, actual: 0 }) if expected == dict_id
+                ));
+
+                // Raw dictionary (id == 0) -> DictionaryMismatch
+                let raw_dict = Dictionary::from_raw(&content);
+                assert!(matches!(
+                    decompress_with_dict(&compressed, &raw_dict),
+                    Err(ZstdError::DictionaryMismatch { expected, actual: 0 }) if expected == dict_id
+                ));
+
+                // Wrong formatted dictionary -> DictionaryMismatch
+                let wrong_id = dict_id ^ 0x11;
+                let wrong_bytes = make_test_formatted_dict(wrong_id, [1, 8, 32], &content);
+                let wrong_dict = Dictionary::parse(&wrong_bytes).unwrap();
+                assert!(matches!(
+                    decompress_with_dict(&compressed, &wrong_dict),
+                    Err(ZstdError::DictionaryMismatch { expected, actual })
+                        if expected == dict_id && actual == wrong_id
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn dictionary_boundary_crossing_and_window_eviction_safety() {
+    // Test matches starting inside dictionary and crossing into frame output (both small
+    // overlapping offsets < 16 and wide offsets >= 16, verifying wildcopy bounds!).
+    let dict_bytes = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let dict = Dictionary::from_raw(dict_bytes);
+
+    // 1. Overlapping small offset (offset=3, ml=16 -> starts 3 bytes from end of dict: "XYZ",
+    //    crosses into frame and repeats "XYZXYZXYZXYZXYZX").
+    for (offset, expected) in [
+        (1usize, b"ZZZZZZZZZZZZZZZZ".to_vec()),
+        (3usize, b"XYZXYZXYZXYZXYZX".to_vec()),
+        (8usize, b"STUVWXYZSTUVWXYZ".to_vec()),
+        (15usize, b"LMNOPQRSTUVWXYZL".to_vec()),
+        (20usize, b"GHIJKLMNOPQRSTUV".to_vec()),
+    ] {
+        let mut frame = frame_header_prefix(0, Some(0x00), &[]); // wlog=10 (1024B)
+        let blk = make_single_match_block(offset, 13); // ml=16
+        push_block_header(&mut frame, true, 2, blk.len());
+        frame.extend_from_slice(&blk);
+        let decoded = decompress_with_dict(&frame, &dict).unwrap();
+        assert_eq!(decoded, expected, "boundary-crossing match failed for offset={offset}");
+    }
+
+    // 2. Offset crossing dict boundary with ml > offset for offset >= 16 (offset=18, ml=34).
+    //    Last 18 bytes of dict: "IJKLMNOPQRSTUVWXYZ" (18B), repeated to 34B.
+    {
+        let mut frame = frame_header_prefix(0, Some(0x00), &[]);
+        // ml_code=31 -> base 34, 0 extra bits -> ml=34
+        let blk = make_single_match_block(18, 31);
+        push_block_header(&mut frame, true, 2, blk.len());
+        frame.extend_from_slice(&blk);
+        let decoded = decompress_with_dict(&frame, &dict).unwrap();
+        let expected: Vec<u8> = b"IJKLMNOPQRSTUVWXYZ".iter().copied().cycle().take(34).collect();
+        assert_eq!(decoded, expected);
+    }
+
+    // 3. Dictionary window eviction: wlog=10 (window_size = 1024).
+    //    After 1024 bytes of frame output (two 512B RLE blocks), frame_pos == 1024 == window_size,
+    //    so a match referencing offset=1025 (into dict) must be rejected cleanly!
+    {
+        let mut frame = frame_header_prefix(0, Some(0x00), &[]); // wlog=10 (1024)
+        push_block_header(&mut frame, false, 1, 512);
+        frame.push(b'A');
+        push_block_header(&mut frame, false, 1, 512);
+        frame.push(b'B');
+        let blk = make_single_match_block(1025, 13);
+        push_block_header(&mut frame, true, 2, blk.len());
+        frame.extend_from_slice(&blk);
+        assert!(matches!(
+            decompress_with_dict(&frame, &dict),
+            Err(ZstdError::CorruptData(_))
+        ));
+    }
+
+    // 4. Cumulative max_output_size enforced on concatenated dictionary frames.
+    let f = compress_with_dict(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", 3, &dict).unwrap();
+    let mut concat = f.clone();
+    concat.extend_from_slice(&f);
+    assert_eq!(decompress_with_dict(&concat, &dict).unwrap().len(), 72);
+    assert!(matches!(
+        decompress_with_dict_and_limit(&concat, &dict, 71),
+        Err(ZstdError::SizeLimit(_))
+    ));
+}
+
+#[test]
+fn golden_and_edge_case_frames() {
+    // 1. 0-byte raw block + 0-byte RLE block + valid raw block in one frame.
+    let mut f = frame_header_prefix(0, Some(7 << 3), &[]);
+    push_block_header(&mut f, false, 0, 0); // 0-byte raw
+    push_block_header(&mut f, false, 1, 0); // 0-byte RLE
+    f.push(b'X'); // RLE always has 1 payload byte
+    push_block_header(&mut f, true, 0, 2);
+    f.extend_from_slice(b"ok");
+    assert_eq!(decompress(&f).unwrap(), b"ok");
+
+    // 2. 0-byte compressed block is invalid (missing literals header).
+    let mut bad_zero_comp = frame_header_prefix(0, Some(7 << 3), &[]);
+    push_block_header(&mut bad_zero_comp, true, 2, 0);
+    assert!(decompress(&bad_zero_comp).is_err());
+
+    // 3. Compressed block missing num_sequences byte is invalid.
+    let mut missing_seq = frame_header_prefix(0, Some(7 << 3), &[]);
+    let blk_no_seq = [0x08u8, b'A']; // raw lit "A", no seq count byte
+    push_block_header(&mut missing_seq, true, 2, blk_no_seq.len());
+    missing_seq.extend_from_slice(&blk_no_seq);
+    assert!(matches!(
+        decompress(&missing_seq),
+        Err(ZstdError::UnexpectedEof)
+    ));
+
+    // 4. Compressed block with num_sequences=0 and extra trailing byte is invalid.
+    let mut trail_seq = frame_header_prefix(0, Some(7 << 3), &[]);
+    let blk_trail = [0x08u8, b'A', 0x00, 0xFF];
+    push_block_header(&mut trail_seq, true, 2, blk_trail.len());
+    trail_seq.extend_from_slice(&blk_trail);
+    assert!(matches!(
+        decompress(&trail_seq),
+        Err(ZstdError::SequenceError(_))
+    ));
+
+    // 5. FHD Unused_bit (bit 4) set is accepted per RFC 8878 §3.1.1.1.1 / zstd 1.5.7.
+    let mut f_unused = frame_header_prefix(1 << 4, Some(0x00), &[]);
+    push_block_header(&mut f_unused, true, 0, 0);
+    assert_eq!(decompress(&f_unused).unwrap(), b"");
+
+    // 6. Single-segment frames with 1-byte, 2-byte (+256), 4-byte, and 8-byte FCS.
+    let mut ss1 = frame_header_prefix(1 << 5, None, &[3]);
+    push_block_header(&mut ss1, true, 0, 3);
+    ss1.extend_from_slice(b"abc");
+    assert_eq!(decompress(&ss1).unwrap(), b"abc");
+
+    let mut ss2 = frame_header_prefix((1 << 6) | (1 << 5), None, &4u16.to_le_bytes()); // 256+4 = 260
+    push_block_header(&mut ss2, true, 1, 260);
+    ss2.push(b'K');
+    assert_eq!(decompress(&ss2).unwrap(), vec![b'K'; 260]);
+
+    let mut ss8 = frame_header_prefix((3 << 6) | (1 << 5), None, &5u64.to_le_bytes());
+    push_block_header(&mut ss8, true, 0, 5);
+    ss8.extend_from_slice(b"hello");
+    assert_eq!(decompress(&ss8).unwrap(), b"hello");
+
+    // 7. Max RFC 8878 window_log = 31 (2 GiB) accepted when explicitly configured.
+    let mut max_win = frame_header_prefix(0, Some(21 << 3), &[]); // 1 << (10+21) = 1 << 31
+    push_block_header(&mut max_win, true, 0, 0);
+    assert!(matches!(
+        decompress(&max_win),
+        Err(ZstdError::WindowTooLarge(_))
+    ));
+    let mut decomp31 = Decompressor::new().with_max_window_log(31);
+    assert_eq!(decomp31.decompress(&max_win).unwrap(), b"");
+
+    // 8. Truncating a valid frame at EVERY byte offset returns an error cleanly (never panics).
+    let valid = compress(&benchmark_repetitive_corpus(4096), 5).unwrap();
+    for cut in 0..valid.len() {
+        assert!(
+            decompress(&valid[..cut]).is_err(),
+            "expected error for truncation at {cut}/{}",
+            valid.len()
+        );
     }
 }

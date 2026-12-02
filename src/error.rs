@@ -40,6 +40,12 @@ pub enum ZstdError {
 
     #[error("Invalid level {0}: must be 1-22")]
     InvalidLevel(i32),
+
+    #[error("Dictionary ID mismatch: expected {expected:#010x}, got {actual:#010x}")]
+    DictionaryMismatch { expected: u32, actual: u32 },
+
+    #[error("Invalid dictionary: {0}")]
+    InvalidDictionary(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, ZstdError>;

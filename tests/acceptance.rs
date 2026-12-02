@@ -18,7 +18,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zstd_rs::{compress, decompress};
+use zstd_rs::error::ZstdError;
+use zstd_rs::{
+    Dictionary, compress, compress_with_dict, decompress, decompress_with_dict,
+    write_skippable_frame,
+};
 
 // ── Utilities ────────────────────────────────────────────────────────────────
 
@@ -349,4 +353,287 @@ fn zstd_to_ours_skewed_multiblock_256_huffman_and_fse() {
     for level in [1, 3, 9, 15] {
         check_system_compress_our_decompress(&data, level);
     }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Phase 3C RFC 8878 Interop: Multi-Frame, Skippable Frames & Dictionaries
+// ═══════════════════════════════════════════════════════════════════════════════
+
+fn zstd_compress_bytes(data: &[u8], level: i32, dict_path: Option<&Path>, extra_args: &[&str]) -> Vec<u8> {
+    let raw = TempFile::new(".in");
+    let zst = TempFile::new(".zst");
+    std::fs::write(raw.path(), data).expect("write input");
+    let mut cmd = Command::new("zstd");
+    cmd.args(["--no-progress", "-f", "-q"]);
+    if level >= 20 {
+        cmd.arg("--ultra");
+    }
+    cmd.arg(format!("-{level}"));
+    if let Some(dp) = dict_path {
+        cmd.arg("-D").arg(dp);
+    }
+    cmd.args(extra_args)
+        .arg("-o")
+        .arg(zst.path())
+        .arg(raw.path());
+    let out = cmd.output().expect("spawn zstd compress");
+    assert!(
+        out.status.success(),
+        "zstd compress failed at level {level}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read(zst.path()).expect("read compressed")
+}
+
+fn zstd_decompress_bytes(compressed: &[u8], dict_path: Option<&Path>) -> Vec<u8> {
+    let zst = TempFile::new(".zst");
+    std::fs::write(zst.path(), compressed).expect("write zst");
+    let mut cmd = Command::new("zstd");
+    cmd.args(["-d", "--stdout", "--no-progress", "-q"]);
+    if let Some(dp) = dict_path {
+        cmd.arg("-D").arg(dp);
+    }
+    cmd.arg(zst.path());
+    let out = cmd.output().expect("spawn zstd -d");
+    assert!(
+        out.status.success(),
+        "zstd -d failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+/// Train a real RFC 8878 formatted dictionary using `zstd --train` on structured JSON/log records.
+fn train_zstd_dict(seed_tag: &str, max_dict_bytes: usize) -> (TempFile, Dictionary) {
+    let dir = tmp_path("_train_dir");
+    std::fs::create_dir_all(&dir).expect("create train dir");
+    let mut sample_paths = Vec::new();
+    for i in 0..80usize {
+        let p = dir.join(format!("sample_{i}.json"));
+        let record = format!(
+            "{{\"tag\":\"{seed_tag}\",\"event_id\":{},\"service\":\"checkout-service\",\"region\":\"us-west-2\",\"currency\":\"USD\",\"status\":\"completed\",\"sku\":\"item_{}\",\"latency_ms\":{},\"flags\":[\"v2\",\"audited\"]}}\n",
+            10_000 + i,
+            i % 9,
+            (i * 13) % 250
+        );
+        std::fs::write(&p, record.repeat(4)).expect("write sample");
+        sample_paths.push(p);
+    }
+
+    let dict_file = TempFile::new(".dict");
+    let mut cmd = Command::new("zstd");
+    cmd.args([
+        "--train",
+        &format!("--maxdict={max_dict_bytes}"),
+        "-q",
+        "-o",
+    ])
+    .arg(dict_file.path());
+    for p in &sample_paths {
+        cmd.arg(p);
+    }
+    let out = cmd.output().expect("spawn zstd --train");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "zstd --train failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dict_bytes = std::fs::read(dict_file.path()).expect("read trained dict");
+    let dict = Dictionary::from_formatted(&dict_bytes)
+        .unwrap_or_else(|e| panic!("failed to parse zstd --train dictionary: {e}"));
+    assert!(dict.is_formatted());
+    assert_ne!(dict.id(), 0);
+    (dict_file, dict)
+}
+
+#[test]
+fn interop_concatenated_multi_frame_two_way() {
+    if let Some(msg) = require_zstd() {
+        eprintln!("SKIP: {msg}");
+        return;
+    }
+
+    let parts: &[&[u8]] = &[
+        b"First concatenated frame payload! ",
+        b"",
+        &repetitive_text(4096),
+        &pseudo_random_bytes(2048),
+        b"Final frame tail.",
+    ];
+    let expected: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+
+    // Direction 1: zstd concatenated frames -> our decompress
+    let mut zstd_concat = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let lvl = [1, 3, 9, 3, 16][i];
+        zstd_concat.extend_from_slice(&zstd_compress_bytes(part, lvl, None, &[]));
+    }
+    assert_eq!(decompress(&zstd_concat).unwrap(), expected);
+
+    // Direction 2: our concatenated frames -> zstd -d
+    let mut our_concat = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let lvl = [1, 3, 5, 9, 16][i];
+        our_concat.extend_from_slice(&compress(part, lvl).unwrap());
+    }
+    assert_eq!(zstd_decompress_bytes(&our_concat, None), expected);
+}
+
+#[test]
+fn interop_skippable_frames_two_way() {
+    if let Some(msg) = require_zstd() {
+        eprintln!("SKIP: {msg}");
+        return;
+    }
+
+    let p1 = b"before skippable / ";
+    let p2 = repetitive_text(2048);
+    let mut expected = Vec::new();
+    expected.extend_from_slice(p1);
+    expected.extend_from_slice(&p2);
+
+    // Mix skippable frames with both zstd-produced and our-produced frames.
+    let mut stream = Vec::new();
+    write_skippable_frame(b"leading-header-metadata", 0, &mut stream).unwrap();
+    stream.extend_from_slice(&zstd_compress_bytes(p1, 3, None, &[]));
+    write_skippable_frame(b"interleaved-index", 7, &mut stream).unwrap();
+    stream.extend_from_slice(&compress(&p2, 9).unwrap());
+    write_skippable_frame(b"trailing-signature", 15, &mut stream).unwrap();
+
+    assert_eq!(decompress(&stream).unwrap(), expected);
+    assert_eq!(zstd_decompress_bytes(&stream, None), expected);
+
+    // Skippable-only stream -> empty output in both our decoder and zstd -d.
+    let mut skip_only = Vec::new();
+    write_skippable_frame(b"skippable only", 3, &mut skip_only).unwrap();
+    write_skippable_frame(b"", 12, &mut skip_only).unwrap();
+    assert_eq!(decompress(&skip_only).unwrap(), b"");
+    assert_eq!(zstd_decompress_bytes(&skip_only, None), b"");
+}
+
+#[test]
+fn interop_raw_dictionary_two_way_levels() {
+    if let Some(msg) = require_zstd() {
+        eprintln!("SKIP: {msg}");
+        return;
+    }
+
+    let raw_dict_bytes = br#"{"service":"inventory","warehouse":"eu-central-1","currency":"EUR","status":"reserved","sku":"SKU-987654","details":{"bin":"A12","priority":"standard"}} "#.repeat(32);
+    let dict_file = TempFile::new(".rawdict");
+    std::fs::write(dict_file.path(), &raw_dict_bytes).expect("write raw dict");
+    let dict = Dictionary::parse(&raw_dict_bytes).unwrap();
+    assert!(!dict.is_formatted());
+    assert_eq!(dict.id(), 0);
+
+    let small = br#"{"service":"inventory","warehouse":"eu-central-1","currency":"EUR","status":"reserved","sku":"SKU-987654","qty":7,"details":{"bin":"A12","priority":"standard"}} "#;
+    let multi_block: Vec<u8> = small.iter().copied().cycle().take(280_000).collect();
+
+    for &level in &[1, 3, 5, 9, 13, 16] {
+        for payload in [&b""[..], &b"A"[..], &small[..], &multi_block[..]] {
+            // zstd -D -> ours
+            let from_zstd = zstd_compress_bytes(payload, level, Some(dict_file.path()), &[]);
+            let dec_ours = decompress_with_dict(&from_zstd, &dict).unwrap_or_else(|e| {
+                panic!(
+                    "raw dict zstd->ours failed at level {level}, len={}: {e}",
+                    payload.len()
+                )
+            });
+            assert_eq!(dec_ours, payload);
+
+            // ours -> zstd -d -D
+            let from_ours = compress_with_dict(payload, level, &dict).unwrap_or_else(|e| {
+                panic!(
+                    "raw dict our compress failed at level {level}, len={}: {e}",
+                    payload.len()
+                )
+            });
+            let dec_zstd = zstd_decompress_bytes(&from_ours, Some(dict_file.path()));
+            assert_eq!(
+                dec_zstd,
+                payload,
+                "raw dict ours->zstd mismatch at level {level}, len={}",
+                payload.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn interop_formatted_trained_dictionary_two_way_levels_and_errors() {
+    if let Some(msg) = require_zstd() {
+        eprintln!("SKIP: {msg}");
+        return;
+    }
+
+    let (dict_file, dict) = train_zstd_dict("orders-v1", 8192);
+    let (_other_file, other_dict) = train_zstd_dict("billing-v2", 8192);
+    assert_ne!(dict.id(), other_dict.id());
+
+    let small = br#"{"tag":"orders-v1","event_id":99999,"service":"checkout-service","region":"us-west-2","currency":"USD","status":"completed","sku":"item_4","latency_ms":42,"flags":["v2","audited"]}\n"#;
+    let medium = small.repeat(12);
+    let multi_block: Vec<u8> = small.iter().copied().cycle().take(280_000).collect();
+
+    for &level in &[1, 3, 5, 9, 13, 16] {
+        for payload in [&b""[..], &b"Z"[..], &small[..], &medium[..], &multi_block[..]] {
+            // zstd -D trained.dict -> ours
+            let from_zstd = zstd_compress_bytes(payload, level, Some(dict_file.path()), &[]);
+            let dec_ours = decompress_with_dict(&from_zstd, &dict).unwrap_or_else(|e| {
+                panic!(
+                    "trained dict zstd->ours failed at level {level}, len={}: {e}",
+                    payload.len()
+                )
+            });
+            assert_eq!(dec_ours, payload);
+
+            // ours -> zstd -d -D trained.dict
+            let from_ours = compress_with_dict(payload, level, &dict).unwrap_or_else(|e| {
+                panic!(
+                    "trained dict our compress failed at level {level}, len={}: {e}",
+                    payload.len()
+                )
+            });
+            let dec_zstd = zstd_decompress_bytes(&from_ours, Some(dict_file.path()));
+            assert_eq!(
+                dec_zstd,
+                payload,
+                "trained dict ours->zstd mismatch at level {level}, len={}",
+                payload.len()
+            );
+        }
+    }
+
+    // --no-dictID frame from zstd still decodes with our formatted dictionary.
+    let no_did = zstd_compress_bytes(&medium, 3, Some(dict_file.path()), &["--no-dictID"]);
+    assert_eq!(decompress_with_dict(&no_did, &dict).unwrap(), medium);
+
+    // Concatenated frames + skippable frame using trained dictionary (two-way).
+    let mut concat = Vec::new();
+    concat.extend_from_slice(&compress_with_dict(small, 3, &dict).unwrap());
+    write_skippable_frame(b"dict-stream-sep", 4, &mut concat).unwrap();
+    concat.extend_from_slice(&zstd_compress_bytes(&medium, 9, Some(dict_file.path()), &[]));
+    let mut expected_concat = small.to_vec();
+    expected_concat.extend_from_slice(&medium);
+    assert_eq!(decompress_with_dict(&concat, &dict).unwrap(), expected_concat);
+    assert_eq!(
+        zstd_decompress_bytes(&concat, Some(dict_file.path())),
+        expected_concat
+    );
+
+    // Dictionary ID mismatch error cases on a zstd -D trained.dict frame.
+    let zstd_with_id = zstd_compress_bytes(&medium, 3, Some(dict_file.path()), &[]);
+    assert!(matches!(
+        decompress(&zstd_with_id),
+        Err(ZstdError::DictionaryMismatch { expected, actual: 0 }) if expected == dict.id()
+    ));
+    let raw_dict = Dictionary::from_raw(dict.content());
+    assert!(matches!(
+        decompress_with_dict(&zstd_with_id, &raw_dict),
+        Err(ZstdError::DictionaryMismatch { expected, actual: 0 }) if expected == dict.id()
+    ));
+    assert!(matches!(
+        decompress_with_dict(&zstd_with_id, &other_dict),
+        Err(ZstdError::DictionaryMismatch { expected, actual })
+            if expected == dict.id() && actual == other_dict.id()
+    ));
 }

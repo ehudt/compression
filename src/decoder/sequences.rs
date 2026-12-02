@@ -11,7 +11,7 @@ use crate::tables::sequences::{
     MATCH_LENGTH_DEFAULT_ACCURACY, MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_EXTRA,
     OFFSET_DEFAULT_ACCURACY, OFFSET_DEFAULT_NORM,
 };
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Pre-packed 8-byte sequence FSE decode entry (mirrors zstd's `ZSTD_seqSymbol`).
 ///
@@ -225,10 +225,11 @@ unsafe fn seq_symbol_info_unchecked(sym: usize, ty: TableType) -> (u32, u8) {
     }
 }
 
-/// Saved FSE decode table for cross-block Repeat mode (mode 3).
-#[derive(Clone)]
+/// Saved FSE decode table for cross-block Repeat mode (mode 3) and formatted dictionaries.
+#[derive(Debug, Clone)]
 pub enum SavedFseTable {
     Static(&'static SeqFseTable),
+    Shared(Arc<SeqFseTable>),
     Owned(SeqFseTable),
 }
 
@@ -237,6 +238,7 @@ impl SavedFseTable {
     fn as_ref(&self) -> &SeqFseTable {
         match self {
             SavedFseTable::Static(t) => t,
+            SavedFseTable::Shared(t) => t,
             SavedFseTable::Owned(t) => t,
         }
     }
@@ -264,10 +266,49 @@ impl SavedFseTable {
             TableType::MatchLength,
         )?))
     }
+
+    /// Build a shared `SavedFseTable` for literal-length codes directly from normalized counts.
+    pub(crate) fn from_ll_norm_shared(norm: &[i16], accuracy_log: u8) -> Result<Self> {
+        if accuracy_log > 9 {
+            return Err(ZstdError::SequenceError("LL accuracy_log exceeds 9"));
+        }
+        let mut t = SeqFseTable {
+            accuracy_log: 0,
+            table: Vec::with_capacity(1usize << accuracy_log),
+        };
+        t.rebuild_from_norm(norm, accuracy_log, TableType::LiteralLength)?;
+        Ok(Self::Shared(Arc::new(t)))
+    }
+
+    /// Build a shared `SavedFseTable` for offset codes directly from normalized counts.
+    pub(crate) fn from_of_norm_shared(norm: &[i16], accuracy_log: u8) -> Result<Self> {
+        if accuracy_log > 8 {
+            return Err(ZstdError::SequenceError("OF accuracy_log exceeds 8"));
+        }
+        let mut t = SeqFseTable {
+            accuracy_log: 0,
+            table: Vec::with_capacity(1usize << accuracy_log),
+        };
+        t.rebuild_from_norm(norm, accuracy_log, TableType::Offset)?;
+        Ok(Self::Shared(Arc::new(t)))
+    }
+
+    /// Build a shared `SavedFseTable` for match-length codes directly from normalized counts.
+    pub(crate) fn from_ml_norm_shared(norm: &[i16], accuracy_log: u8) -> Result<Self> {
+        if accuracy_log > 9 {
+            return Err(ZstdError::SequenceError("ML accuracy_log exceeds 9"));
+        }
+        let mut t = SeqFseTable {
+            accuracy_log: 0,
+            table: Vec::with_capacity(1usize << accuracy_log),
+        };
+        t.rebuild_from_norm(norm, accuracy_log, TableType::MatchLength)?;
+        Ok(Self::Shared(Arc::new(t)))
+    }
 }
 
 /// Frame-scoped previous sequence FSE decode tables (for Repeat mode = 3).
-#[derive(Default)]
+#[derive(Debug, Default, Clone)]
 pub struct DecoderFseTables {
     pub ll: Option<SavedFseTable>,
     pub of: Option<SavedFseTable>,
@@ -418,6 +459,73 @@ pub fn decode_and_execute_sequences_with_limits(
     limits: DecodeLimits,
     output: &mut Vec<u8>,
 ) -> Result<()> {
+    decode_and_execute_sequences_with_dict(
+        data,
+        literals,
+        repeat_offsets,
+        prev_tables,
+        limits,
+        &[],
+        0,
+        false,
+        output,
+    )
+}
+
+/// Decode and immediately execute sequences into `output`, supporting dictionary prefix history,
+/// concatenated-frame output isolation (`frame_start_out`), and RFC 8878 resource limits.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_and_execute_sequences_with_dict(
+    data: &[u8],
+    literals: &[u8],
+    repeat_offsets: &mut [usize; 3],
+    prev_tables: &mut DecoderFseTables,
+    limits: DecodeLimits,
+    dict_content: &[u8],
+    frame_start_out: usize,
+    single_segment: bool,
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    if dict_content.is_empty() && frame_start_out == 0 {
+        decode_and_execute_sequences_inner::<false>(
+            data,
+            literals,
+            repeat_offsets,
+            prev_tables,
+            limits,
+            dict_content,
+            0,
+            false,
+            output,
+        )
+    } else {
+        decode_and_execute_sequences_inner::<true>(
+            data,
+            literals,
+            repeat_offsets,
+            prev_tables,
+            limits,
+            dict_content,
+            frame_start_out,
+            single_segment,
+            output,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_and_execute_sequences_inner<const HAS_DICT_OR_OFFSET: bool>(
+    data: &[u8],
+    literals: &[u8],
+    repeat_offsets: &mut [usize; 3],
+    prev_tables: &mut DecoderFseTables,
+    limits: DecodeLimits,
+    dict_content: &[u8],
+    frame_start_out: usize,
+    single_segment: bool,
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    debug_assert!(output.len() >= frame_start_out);
     let block_start_len = output.len();
     let block_cap_len = block_start_len.saturating_add(limits.block_max_size);
     let max_out_len = match limits.max_output_size {
@@ -440,17 +548,16 @@ pub fn decode_and_execute_sequences_with_limits(
     };
 
     if data.is_empty() {
-        let target_len = block_start_len.saturating_add(literals.len());
-        check_limit(target_len)?;
-        output
-            .try_reserve(literals.len())
-            .map_err(|_| ZstdError::SizeLimit(target_len as u64))?;
-        output.extend_from_slice(literals);
-        return Ok(());
+        return Err(ZstdError::UnexpectedEof);
     }
 
     let (num_sequences, mut offset) = read_sequence_count(data)?;
     if num_sequences == 0 {
+        if offset != data.len() {
+            return Err(ZstdError::SequenceError(
+                "trailing bytes in zero-sequence section",
+            ));
+        }
         let target_len = block_start_len.saturating_add(literals.len());
         check_limit(target_len)?;
         output
@@ -693,23 +800,54 @@ pub fn decode_and_execute_sequences_with_limits(
         lit_pos = lit_end;
 
         // Copy match bytes (unconditional 16-byte wildcopy for offset >= 16 eliminates ml<=8 branch)
-        let max_valid_offset = out_len.min(window_size);
-        if seq_offset.wrapping_sub(1) >= max_valid_offset {
-            // SAFETY: Bytes `0..out_len` in `output` are all initialized.
-            unsafe {
-                output.set_len(out_len);
+        if HAS_DICT_OR_OFFSET {
+            let frame_pos = out_len - frame_start_out;
+            let max_local_offset = frame_pos.min(window_size);
+            if seq_offset.wrapping_sub(1) >= max_local_offset {
+                // SAFETY: `frame_start_out <= out_len`, `[out_ptr, out_ptr + out_len)` is initialized,
+                // and `fast_limit` guaranteed `out_len + match_length + 32 <= out_cap`.
+                if let Err(err) = unsafe {
+                    copy_match_from_dict_or_err(
+                        dict_content,
+                        frame_start_out,
+                        frame_pos,
+                        window_size,
+                        single_segment,
+                        out_ptr,
+                        out_len,
+                        seq_offset,
+                        match_length,
+                    )
+                } {
+                    // SAFETY: Bytes `0..out_len` in `output` are all initialized.
+                    unsafe {
+                        output.set_len(out_len);
+                    }
+                    return Err(err);
+                }
+                out_len += match_length;
+                continue;
             }
-            return Err(if seq_offset == 0 {
-                ZstdError::CorruptData("zero offset")
-            } else if seq_offset <= out_len {
-                ZstdError::CorruptData("offset exceeds window size")
-            } else {
-                ZstdError::CorruptData("offset exceeds available history")
-            });
+        } else {
+            let max_valid_offset = out_len.min(window_size);
+            if seq_offset.wrapping_sub(1) >= max_valid_offset {
+                // SAFETY: Bytes `0..out_len` in `output` are all initialized.
+                unsafe {
+                    output.set_len(out_len);
+                }
+                return Err(if seq_offset == 0 {
+                    ZstdError::CorruptData("zero offset")
+                } else if seq_offset <= out_len {
+                    ZstdError::CorruptData("offset exceeds window size")
+                } else {
+                    ZstdError::CorruptData("offset exceeds available history")
+                });
+            }
         }
-        // SAFETY: `1 <= seq_offset <= out_len`, so `src = out_ptr.add(out_len - seq_offset)` points
-        // into initialized history `[0..out_len)`. `out_cap - out_len >= match_length + 32`, so
-        // 16-byte wildcopy steps write at most `match_length + 15 < match_length + 32` bytes past `dst`.
+        // SAFETY: `1 <= seq_offset <= max_local_offset <= frame_pos == out_len - frame_start_out`,
+        // so `src = out_ptr.add(out_len - seq_offset)` points into initialized history
+        // `[frame_start_out..out_len)`. `out_cap - out_len >= match_length + 32`, so 16-byte
+        // wildcopy steps write at most `match_length + 15 < match_length + 32` bytes past `dst`.
         // When `seq_offset >= 16`, every iteration reads from `src + off <= dst + off - 16`, which
         // is strictly before the current write cursor and already initialized.
         unsafe {
@@ -796,6 +934,85 @@ unsafe fn copy_literals_slow(src: *const u8, dst: *mut u8, len: usize) {
             std::ptr::copy_nonoverlapping(src, dst, len);
         }
     }
+}
+
+/// Handle a match whose offset did not fall within `[1 ..= frame_pos.min(window_size)]`:
+/// either resolve it against the dictionary prefix (possibly crossing into frame output),
+/// or return the appropriate `ZstdError`.
+///
+/// # Safety
+/// - `frame_start_out <= out_len`, and `frame_pos == out_len - frame_start_out`.
+/// - `[out_ptr, out_ptr + out_len)` is initialized.
+/// - `[out_ptr + out_len, out_ptr + out_len + match_length + 32)` is writable capacity.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_match_from_dict_or_err(
+    dict_content: &[u8],
+    frame_start_out: usize,
+    frame_pos: usize,
+    window_size: usize,
+    single_segment: bool,
+    out_ptr: *mut u8,
+    out_len: usize,
+    seq_offset: usize,
+    match_length: usize,
+) -> Result<()> {
+    if seq_offset == 0 {
+        return Err(ZstdError::CorruptData("zero offset"));
+    }
+    if seq_offset <= frame_pos {
+        return Err(ZstdError::CorruptData("offset exceeds window size"));
+    }
+    if dict_content.is_empty() {
+        return Err(ZstdError::CorruptData("offset exceeds available history"));
+    }
+    if !single_segment && frame_pos >= window_size {
+        return Err(ZstdError::CorruptData("offset exceeds window size"));
+    }
+    let dict_dist = seq_offset - frame_pos;
+    if dict_dist > dict_content.len() {
+        return Err(ZstdError::CorruptData("offset exceeds available history"));
+    }
+
+    let dict_start = dict_content.len() - dict_dist;
+    let from_dict = match_length.min(dict_dist);
+
+    // SAFETY: `dict_start + from_dict <= dict_content.len()`, `[out_ptr + out_len, ... + from_dict)`
+    // is within writable capacity, and `dict_content` (shared slice) cannot alias `out_ptr`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            dict_content.as_ptr().add(dict_start),
+            out_ptr.add(out_len),
+            from_dict,
+        );
+    }
+
+    let rem = match_length - from_dict;
+    if rem > 0 {
+        // After copying `from_dict == dict_dist == seq_offset - frame_pos` bytes from the tail
+        // of `dict_content`, `(out_len + from_dict) - frame_start_out == seq_offset`.
+        // SAFETY: `src = out_ptr.add(frame_start_out)` has `seq_offset >= 1` initialized bytes
+        // up to `dst = out_ptr.add(out_len + from_dict) == src.add(seq_offset)`, and `dst` has
+        // at least `rem + 32` writable bytes of capacity.
+        unsafe {
+            let src = out_ptr.add(frame_start_out);
+            let dst = out_ptr.add(out_len + from_dict);
+            if seq_offset >= 16 {
+                let mut off = 0usize;
+                while off < rem {
+                    dst.add(off)
+                        .cast::<u128>()
+                        .write_unaligned(src.add(off).cast::<u128>().read_unaligned());
+                    off += 16;
+                }
+            } else {
+                copy_match_small_offset(src, dst, seq_offset, rem);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// # Safety

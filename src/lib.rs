@@ -36,6 +36,7 @@
 //! | [`error`] | Error types |
 
 pub mod decoder;
+pub mod dict;
 pub mod encoder;
 pub mod error;
 pub mod frame;
@@ -45,9 +46,11 @@ pub mod profiling;
 pub mod tables;
 pub mod xxhash;
 
+pub use crate::dict::{DICT_MAGIC, Dictionary};
 use crate::error::Result;
 pub use crate::frame::{
-    Compressor, DEFAULT_MAX_WINDOW_LOG, Decompressor, MAX_WINDOW_LOG,
+    Compressor, DEFAULT_MAX_WINDOW_LOG, Decompressor, MAX_WINDOW_LOG, SKIPPABLE_MAGIC_END,
+    SKIPPABLE_MAGIC_START, write_skippable_frame,
 };
 
 /// Compress `data` at the given level (1–22).
@@ -93,6 +96,29 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
 /// exceeds `max_output_size` with [`error::ZstdError::SizeLimit`].
 pub fn decompress_with_limit(data: &[u8], max_output_size: usize) -> Result<Vec<u8>> {
     frame::decompress_with_limit(data, max_output_size)
+}
+
+/// Compress `data` at the given level (1–22) using a pre-parsed [`Dictionary`].
+///
+/// Supports both raw content dictionaries and RFC 8878 §5 formatted dictionaries.
+pub fn compress_with_dict(data: &[u8], level: i32, dict: &Dictionary) -> Result<Vec<u8>> {
+    frame::compress_with_dict(data, level, dict)
+}
+
+/// Decompress a zstd stream (single or concatenated frames, with optional skippable frames)
+/// using a pre-parsed [`Dictionary`].
+pub fn decompress_with_dict(data: &[u8], dict: &Dictionary) -> Result<Vec<u8>> {
+    frame::decompress_with_dict(data, dict)
+}
+
+/// Decompress a zstd stream using a pre-parsed [`Dictionary`] and an explicit maximum
+/// cumulative decompressed output size.
+pub fn decompress_with_dict_and_limit(
+    data: &[u8],
+    dict: &Dictionary,
+    max_output_size: usize,
+) -> Result<Vec<u8>> {
+    frame::decompress_with_dict_and_limit(data, dict, max_output_size)
 }
 
 /// Estimate the compressed size of `data` at the given level without allocating the output.

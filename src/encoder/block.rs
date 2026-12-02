@@ -23,7 +23,7 @@ use crate::tables::sequences::{
     MATCH_LENGTH_DEFAULT_ACCURACY, MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_EXTRA,
     OFFSET_DEFAULT_ACCURACY, OFFSET_DEFAULT_NORM,
 };
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Reusable scratch buffers for zero-allocation-per-block compressed block encoding.
 #[derive(Default)]
@@ -41,10 +41,11 @@ impl BlockScratch {
     }
 }
 
-/// Saved encoder FSE table for cross-block Repeat mode (mode 3).
-#[derive(Clone)]
+/// Saved encoder FSE table for cross-block Repeat mode (mode 3) and formatted dictionaries.
+#[derive(Debug, Clone)]
 pub enum SavedEncoderFseTable {
     Static(&'static FseCTable),
+    Shared(Arc<FseCTable>),
     Owned(FseCTable),
 }
 
@@ -53,13 +54,14 @@ impl SavedEncoderFseTable {
     fn as_ref(&self) -> &FseCTable {
         match self {
             SavedEncoderFseTable::Static(t) => t,
+            SavedEncoderFseTable::Shared(t) => t,
             SavedEncoderFseTable::Owned(t) => t,
         }
     }
 }
 
 /// Frame-scoped previous sequence FSE tables for Repeat mode (mode 3).
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct EncoderFseTables {
     pub ll: Option<SavedEncoderFseTable>,
     pub of: Option<SavedEncoderFseTable>,
@@ -895,7 +897,7 @@ fn encode_sequences_into(
                 // and `state_table` invariants guarantee `next_idx < state_table.len()` for valid states.
                 let tt = unsafe { *$tbl.symbol_tt.get_unchecked($sym) };
                 let s = $state as u32;
-                let nb_bits = (s + tt.delta_nb_bits) >> 16;
+                let nb_bits = s.wrapping_add(tt.delta_nb_bits) >> 16;
                 pending |= ((s & ((1u32 << nb_bits) - 1)) as u64) << pending_bits;
                 pending_bits += nb_bits;
                 let next_idx = (tt.delta_find_state + (s >> nb_bits) as i32) as usize;
@@ -1063,7 +1065,7 @@ fn encode_literals_into(
         return Ok(None);
     }
 
-    if data.len() < 32 {
+    if data.len() < 32 && prev_huff.is_none() {
         write_raw_into(data, out);
         return Ok(None);
     }
@@ -1075,11 +1077,15 @@ fn encode_literals_into(
         .filter(|t| t.covers(&freqs))
         .map(|t| t.estimate_bits(&freqs).div_ceil(8) + stream_overhead);
 
-    let fresh_candidate = HuffmanTable::from_frequencies(&freqs).ok().and_then(|table| {
-        let huff_header = write_huffman_header(&table)?;
-        let est = huff_header.len() + table.estimate_bits(&freqs).div_ceil(8) + stream_overhead;
-        Some((table, huff_header, est))
-    });
+    let fresh_candidate = if data.len() >= 32 {
+        HuffmanTable::from_frequencies(&freqs).ok().and_then(|table| {
+            let huff_header = write_huffman_header(&table)?;
+            let est = huff_header.len() + table.estimate_bits(&freqs).div_ceil(8) + stream_overhead;
+            Some((table, huff_header, est))
+        })
+    } else {
+        None
+    };
 
     let use_treeless = match (treeless_est, &fresh_candidate) {
         (Some(tl), Some((_, _, fr))) => tl <= *fr && tl + 4 < data.len(),

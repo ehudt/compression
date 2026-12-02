@@ -8,18 +8,45 @@
 //! # References
 //! - <https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md#frame-concatenation>
 
-use crate::decoder::{DecodeLimits, decode_block_with_limits};
+use crate::decoder::{DecodeLimits, decode_block_with_dict_and_limits};
 use crate::decoder::sequences::DecoderFseTables;
+use crate::dict::Dictionary;
 use crate::encoder::MatchConfig;
 use crate::encoder::block::{BlockScratch, EncoderFseTables, encode_block_with_scratch};
 use crate::encoder::lz77::MatchFinder;
 use crate::error::{Result, ZstdError};
-use crate::huffman::{HuffmanDecodeTable, HuffmanTable};
+use crate::huffman::HuffmanDecodeTable;
 use crate::xxhash::xxhash32;
 use std::cell::RefCell;
 
 /// Magic number identifying a zstd frame.
 pub const MAGIC: u32 = 0xFD2F_B528;
+
+/// Lowest magic number identifying an RFC 8878 §3.1.2 skippable frame (`0x184D2A50`).
+pub const SKIPPABLE_MAGIC_START: u32 = 0x184D_2A50;
+
+/// Highest magic number identifying an RFC 8878 §3.1.2 skippable frame (`0x184D2A5F`).
+pub const SKIPPABLE_MAGIC_END: u32 = 0x184D_2A5F;
+
+/// Append an RFC 8878 §3.1.2 skippable frame carrying `user_data` to `out`.
+///
+/// `variant` selects which of the 16 skippable magic numbers (`0..=15` -> `0x184D2A50..=0x184D2A5F`)
+/// to emit.
+pub fn write_skippable_frame(user_data: &[u8], variant: u8, out: &mut Vec<u8>) -> Result<()> {
+    if variant > 15 {
+        return Err(ZstdError::CorruptData(
+            "skippable frame variant must be in 0..=15",
+        ));
+    }
+    let frame_size = u32::try_from(user_data.len())
+        .map_err(|_| ZstdError::SizeLimit(user_data.len() as u64))?;
+    let magic = SKIPPABLE_MAGIC_START + variant as u32;
+    out.reserve(8 + user_data.len());
+    out.extend_from_slice(&magic.to_le_bytes());
+    out.extend_from_slice(&frame_size.to_le_bytes());
+    out.extend_from_slice(user_data);
+    Ok(())
+}
 
 /// Default RFC 8878 maximum window log (`27` => 128 MiB).
 pub const DEFAULT_MAX_WINDOW_LOG: u8 = 27;
@@ -43,6 +70,7 @@ const MIN_INITIAL_PREALLOC: usize = 4096;
 pub struct Compressor {
     finder: Option<MatchFinder>,
     scratch: BlockScratch,
+    dict_buf: Vec<u8>,
 }
 
 impl Compressor {
@@ -51,6 +79,7 @@ impl Compressor {
         Self {
             finder: None,
             scratch: BlockScratch::new(),
+            dict_buf: Vec::new(),
         }
     }
 
@@ -70,7 +99,37 @@ impl Compressor {
         }
         let cfg = MatchConfig::for_level(level);
         out.clear();
-        self.compress_with_config_into(input, &cfg, true, out)
+        self.compress_with_config_and_dict_into(input, &cfg, true, None, out)
+    }
+
+    /// Compress `input` at `level` (1-22) using a pre-parsed [`Dictionary`].
+    pub fn compress_with_dict(
+        &mut self,
+        input: &[u8],
+        level: i32,
+        dict: &Dictionary,
+    ) -> Result<Vec<u8>> {
+        if !(1..=22).contains(&level) {
+            return Err(ZstdError::InvalidLevel(level));
+        }
+        let cfg = MatchConfig::for_level(level);
+        self.compress_with_config_and_dict(input, &cfg, true, dict)
+    }
+
+    /// Compress `input` at `level` (1-22) using a pre-parsed [`Dictionary`], writing into `out` (cleared first).
+    pub fn compress_with_dict_into(
+        &mut self,
+        input: &[u8],
+        level: i32,
+        dict: &Dictionary,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if !(1..=22).contains(&level) {
+            return Err(ZstdError::InvalidLevel(level));
+        }
+        let cfg = MatchConfig::for_level(level);
+        out.clear();
+        self.compress_with_config_and_dict_into(input, &cfg, true, Some(dict), out)
     }
 
     /// Compress using an explicit `MatchConfig`, reusing this compressor's match-finder buffers.
@@ -81,66 +140,163 @@ impl Compressor {
         content_checksum: bool,
     ) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(input.len() / 2 + 64);
-        self.compress_with_config_into(input, cfg, content_checksum, &mut out)?;
+        self.compress_with_config_and_dict_into(input, cfg, content_checksum, None, &mut out)?;
         Ok(out)
     }
 
-    fn compress_with_config_into(
+    /// Compress using an explicit `MatchConfig` and a pre-parsed [`Dictionary`].
+    pub fn compress_with_config_and_dict(
         &mut self,
         input: &[u8],
         cfg: &MatchConfig,
         content_checksum: bool,
+        dict: &Dictionary,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(input.len() / 2 + 64);
+        self.compress_with_config_and_dict_into(
+            input,
+            cfg,
+            content_checksum,
+            Some(dict),
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    fn compress_with_config_and_dict_into(
+        &mut self,
+        input: &[u8],
+        cfg: &MatchConfig,
+        content_checksum: bool,
+        dict: Option<&Dictionary>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         out.reserve(input.len() / 2 + 64);
+
+        let dict_id = dict.map_or(0, Dictionary::id);
+        let dict_content = dict.map_or(&[][..], Dictionary::content);
+
+        // Ensure window_log covers dictionary prefix content (up to DEFAULT_MAX_WINDOW_LOG)
+        // so dictionary matches remain within the declared frame window.
+        let mut effective_cfg = cfg.clone();
+        if !dict_content.is_empty() && dict_content.len() > (1usize << effective_cfg.window_log) {
+            let needed = dict_content
+                .len()
+                .saturating_sub(1)
+                .ilog2() as usize
+                + 1;
+            effective_cfg.window_log = needed
+                .max(effective_cfg.window_log)
+                .min(DEFAULT_MAX_WINDOW_LOG as usize);
+        }
 
         // Magic
         out.extend_from_slice(&MAGIC.to_le_bytes());
 
         // Frame Header Descriptor (FHD)
         let content_size = input.len() as u64;
+        let fcs_flag: u8 = if content_size <= u32::MAX as u64 { 2 } else { 3 };
         let checksum_flag: u8 = if content_checksum { 1 } else { 0 };
-        let fhd: u8 = (2u8 << 6) | (checksum_flag << 2);
+        let dict_id_flag: u8 = if dict_id == 0 {
+            0
+        } else if dict_id <= u8::MAX as u32 {
+            1
+        } else if dict_id <= u16::MAX as u32 {
+            2
+        } else {
+            3
+        };
+        let fhd: u8 = (fcs_flag << 6) | (checksum_flag << 2) | dict_id_flag;
         out.push(fhd);
 
         // Window descriptor
-        let window_byte = ((cfg.window_log - 10) as u8) << 3;
+        let window_byte = ((effective_cfg.window_log - 10) as u8) << 3;
         out.push(window_byte);
 
-        // Content size (4 bytes, FCS_flag=2)
-        out.extend_from_slice(&(content_size as u32).to_le_bytes());
+        // Dictionary_ID (RFC 8878 §3.1.1.1.3)
+        match dict_id_flag {
+            0 => {}
+            1 => out.push(dict_id as u8),
+            2 => out.extend_from_slice(&(dict_id as u16).to_le_bytes()),
+            3 => out.extend_from_slice(&dict_id.to_le_bytes()),
+            _ => unreachable!(),
+        }
+
+        // Content size (4 bytes for FCS_flag=2, 8 bytes for FCS_flag=3)
+        if fcs_flag == 2 {
+            out.extend_from_slice(&(content_size as u32).to_le_bytes());
+        } else {
+            out.extend_from_slice(&content_size.to_le_bytes());
+        }
+
+        // Handle empty input: emit a single empty last block
+        if input.is_empty() {
+            let header_val: u32 = 1; // last=1, type=0, size=0
+            out.extend_from_slice(&header_val.to_le_bytes()[..3]);
+            if content_checksum {
+                let checksum = xxhash32(input, 0);
+                out.extend_from_slice(&checksum.to_le_bytes());
+            }
+            return Ok(());
+        }
+
+        let (mut repeat_offsets, mut prev_fse, mut prev_huff) =
+            if let Some(ent) = dict.and_then(Dictionary::entropy) {
+                (
+                    ent.repeat_offsets,
+                    ent.fse_encode.clone(),
+                    Some(ent.huff_encode.clone()),
+                )
+            } else {
+                ([1usize, 4, 8], EncoderFseTables::default(), None)
+            };
+
+        let (full_data, data_start): (&[u8], usize) = if dict_content.is_empty() {
+            (input, 0)
+        } else {
+            self.dict_buf.clear();
+            let total_len = dict_content
+                .len()
+                .checked_add(input.len())
+                .ok_or(ZstdError::SizeLimit(u64::MAX))?;
+            self.dict_buf.reserve(total_len);
+            self.dict_buf.extend_from_slice(dict_content);
+            self.dict_buf.extend_from_slice(input);
+            (&self.dict_buf, dict_content.len())
+        };
 
         // Reuse or allocate frame-scoped MatchFinder (clamping table sizes for small inputs).
         let finder = match &mut self.finder {
             Some(f) => {
-                f.reset_for_size(cfg, input.len());
+                f.reset_for_size(&effective_cfg, full_data.len());
                 f
             }
             None => {
-                let mut f = MatchFinder::new(cfg);
-                if input.len() < (1 << 18) {
-                    f.reset_for_size(cfg, input.len());
+                let mut f = MatchFinder::new(&effective_cfg);
+                if full_data.len() < (1 << 18) {
+                    f.reset_for_size(&effective_cfg, full_data.len());
                 }
                 self.finder.insert(f)
             }
         };
 
-        let mut repeat_offsets = [1usize, 4, 8];
-        let mut prev_fse = EncoderFseTables::default();
-        let mut prev_huff: Option<HuffmanTable> = None;
+        if data_start > 0 {
+            finder.load_dict_prefix(full_data, data_start);
+        }
+
         let use_repeat_offsets = true;
 
         // Encode blocks
-        let mut pos = 0usize;
-        while pos < input.len() {
-            let block_end = (pos + MAX_BLOCK_SIZE).min(input.len());
-            let block_data = &input[pos..block_end];
-            let is_last = block_end == input.len();
+        let mut pos = data_start;
+        while pos < full_data.len() {
+            let block_end = (pos + MAX_BLOCK_SIZE).min(full_data.len());
+            let block_data = &full_data[pos..block_end];
+            let is_last = block_end == full_data.len();
 
             let repeated_byte = repeated_byte(block_data);
             let meta = if repeated_byte.is_none() {
                 Some(encode_block_with_scratch(
-                    input,
+                    full_data,
                     pos,
                     block_end,
                     finder,
@@ -193,13 +349,7 @@ impl Compressor {
             pos = block_end;
         }
 
-        // Handle empty input: emit a single empty last block
-        if input.is_empty() {
-            let header_val: u32 = 1; // last=1, type=0, size=0
-            out.extend_from_slice(&header_val.to_le_bytes()[..3]);
-        }
-
-        // Content checksum
+        // Content checksum (always computed over original input, never dictionary bytes)
         if content_checksum {
             let checksum = xxhash32(input, 0);
             out.extend_from_slice(&checksum.to_le_bytes());
@@ -275,20 +425,51 @@ impl Decompressor {
         self.max_output_size.map(|n| n as usize)
     }
 
-    /// Decompress a zstd frame into a newly allocated `Vec<u8>`.
+    /// Decompress a zstd stream (single or concatenated frames, with optional skippable frames)
+    /// into a newly allocated `Vec<u8>`.
     pub fn decompress(&mut self, input: &[u8]) -> Result<Vec<u8>> {
         let mut output = Vec::new();
         self.decompress_into(input, &mut output)?;
         Ok(output)
     }
 
-    /// Decompress a zstd frame into `output` (cleared first, preserving its heap allocation).
+    /// Decompress a zstd stream into `output` (cleared first, preserving its heap allocation).
     pub fn decompress_into(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<()> {
         output.clear();
-        self.fse_tables = DecoderFseTables::default();
-        self.prev_huff = None;
-        decompress_into_with_state(
+        decompress_stream_into(
             input,
+            None,
+            &mut self.fse_tables,
+            &mut self.prev_huff,
+            &mut self.lit_scratch,
+            self.max_window_log,
+            self.max_output_size,
+            output,
+        )
+    }
+
+    /// Decompress a zstd stream using a pre-parsed [`Dictionary`] into a newly allocated `Vec<u8>`.
+    pub fn decompress_with_dict(
+        &mut self,
+        input: &[u8],
+        dict: &Dictionary,
+    ) -> Result<Vec<u8>> {
+        let mut output = Vec::new();
+        self.decompress_with_dict_into(input, dict, &mut output)?;
+        Ok(output)
+    }
+
+    /// Decompress a zstd stream using a pre-parsed [`Dictionary`] into `output` (cleared first).
+    pub fn decompress_with_dict_into(
+        &mut self,
+        input: &[u8],
+        dict: &Dictionary,
+        output: &mut Vec<u8>,
+    ) -> Result<()> {
+        output.clear();
+        decompress_stream_into(
+            input,
+            Some(dict),
             &mut self.fse_tables,
             &mut self.prev_huff,
             &mut self.lit_scratch,
@@ -313,6 +494,21 @@ pub fn compress(input: &[u8], level: i32) -> Result<Vec<u8>> {
     }
     let cfg = MatchConfig::for_level(level);
     compress_with_config(input, &cfg, true)
+}
+
+/// Compress `input` into a zstd frame using the given compression level (1-22) and [`Dictionary`].
+pub fn compress_with_dict(input: &[u8], level: i32, dict: &Dictionary) -> Result<Vec<u8>> {
+    if !(1..=22).contains(&level) {
+        return Err(ZstdError::InvalidLevel(level));
+    }
+    let cfg = MatchConfig::for_level(level);
+    TLS_COMPRESSOR.with(|cell| {
+        if let Ok(mut comp) = cell.try_borrow_mut() {
+            comp.compress_with_config_and_dict(input, &cfg, true, dict)
+        } else {
+            Compressor::new().compress_with_config_and_dict(input, &cfg, true, dict)
+        }
+    })
 }
 
 /// Compress using an explicit `MatchConfig`, optionally including a content checksum.
@@ -347,7 +543,7 @@ fn repeated_byte(data: &[u8]) -> Option<u8> {
     }
 }
 
-/// Decompress a zstd frame from `input` using default RFC 8878 resource limits.
+/// Decompress a zstd stream from `input` using default RFC 8878 resource limits.
 pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
     TLS_DECOMPRESSOR.with(|cell| {
         if let Ok(mut decomp) = cell.try_borrow_mut() {
@@ -360,7 +556,7 @@ pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
     })
 }
 
-/// Decompress a zstd frame from `input`, rejecting outputs larger than `max_output_size`.
+/// Decompress a zstd stream from `input`, rejecting outputs larger than `max_output_size`.
 pub fn decompress_with_limit(input: &[u8], max_output_size: usize) -> Result<Vec<u8>> {
     TLS_DECOMPRESSOR.with(|cell| {
         if let Ok(mut decomp) = cell.try_borrow_mut() {
@@ -377,6 +573,41 @@ pub fn decompress_with_limit(input: &[u8], max_output_size: usize) -> Result<Vec
     })
 }
 
+/// Decompress a zstd stream from `input` using a pre-parsed [`Dictionary`].
+pub fn decompress_with_dict(input: &[u8], dict: &Dictionary) -> Result<Vec<u8>> {
+    TLS_DECOMPRESSOR.with(|cell| {
+        if let Ok(mut decomp) = cell.try_borrow_mut() {
+            decomp.set_max_window_log(DEFAULT_MAX_WINDOW_LOG);
+            decomp.set_max_output_size(None);
+            decomp.decompress_with_dict(input, dict)
+        } else {
+            Decompressor::new().decompress_with_dict(input, dict)
+        }
+    })
+}
+
+/// Decompress a zstd stream from `input` using a pre-parsed [`Dictionary`] and a cumulative
+/// `max_output_size` limit.
+pub fn decompress_with_dict_and_limit(
+    input: &[u8],
+    dict: &Dictionary,
+    max_output_size: usize,
+) -> Result<Vec<u8>> {
+    TLS_DECOMPRESSOR.with(|cell| {
+        if let Ok(mut decomp) = cell.try_borrow_mut() {
+            decomp.set_max_window_log(DEFAULT_MAX_WINDOW_LOG);
+            decomp.set_max_output_size(Some(max_output_size));
+            let res = decomp.decompress_with_dict(input, dict);
+            decomp.set_max_output_size(None);
+            res
+        } else {
+            Decompressor::new()
+                .with_max_output_size(max_output_size)
+                .decompress_with_dict(input, dict)
+        }
+    })
+}
+
 /// Decode an RFC 8878 §3.1.1.1.2 `Window_Descriptor` byte into a window size in bytes.
 #[inline]
 pub(crate) fn decode_window_descriptor(wd: u8) -> u64 {
@@ -386,8 +617,10 @@ pub(crate) fn decode_window_descriptor(wd: u8) -> u64 {
     window_base + (window_base >> 3) * mantissa
 }
 
-fn decompress_into_with_state(
+#[allow(clippy::too_many_arguments)]
+fn decompress_stream_into(
     input: &[u8],
+    dict: Option<&Dictionary>,
     fse_tables: &mut DecoderFseTables,
     prev_huff: &mut Option<HuffmanDecodeTable>,
     lit_scratch: &mut Vec<u8>,
@@ -395,17 +628,78 @@ fn decompress_into_with_state(
     max_output_size: Option<u64>,
     output: &mut Vec<u8>,
 ) -> Result<()> {
-    let mut pos = 0usize;
-
-    // Magic
-    if input.len() < 4 {
+    if input.is_empty() {
         return Err(ZstdError::UnexpectedEof);
     }
-    let magic = u32::from_le_bytes(input[0..4].try_into().unwrap());
-    if magic != MAGIC {
-        return Err(ZstdError::InvalidMagic(magic));
+
+    let mut pos = 0usize;
+    while pos < input.len() {
+        if input.len() - pos < 4 {
+            return Err(ZstdError::UnexpectedEof);
+        }
+        let magic = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap());
+        if (SKIPPABLE_MAGIC_START..=SKIPPABLE_MAGIC_END).contains(&magic) {
+            if input.len() - pos < 8 {
+                return Err(ZstdError::UnexpectedEof);
+            }
+            let frame_size =
+                u32::from_le_bytes(input[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let payload_end = pos
+                .checked_add(8)
+                .and_then(|v| v.checked_add(frame_size))
+                .ok_or(ZstdError::UnexpectedEof)?;
+            if payload_end > input.len() {
+                return Err(ZstdError::UnexpectedEof);
+            }
+            pos = payload_end;
+            continue;
+        }
+        if magic != MAGIC {
+            return Err(ZstdError::InvalidMagic(magic));
+        }
+
+        let consumed = decode_single_frame_into(
+            &input[pos..],
+            dict,
+            fse_tables,
+            prev_huff,
+            lit_scratch,
+            max_window_log,
+            max_output_size,
+            output,
+        )?;
+        pos += consumed;
     }
-    pos += 4;
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_single_frame_into(
+    input: &[u8],
+    dict: Option<&Dictionary>,
+    fse_tables: &mut DecoderFseTables,
+    prev_huff: &mut Option<HuffmanDecodeTable>,
+    lit_scratch: &mut Vec<u8>,
+    max_window_log: u8,
+    max_output_size: Option<u64>,
+    output: &mut Vec<u8>,
+) -> Result<usize> {
+    let frame_start_out = output.len();
+
+    // Reset per-frame entropy and repeat-offset state cleanly (seeding from formatted dict if any).
+    let mut repeat_offsets = if let Some(ent) = dict.and_then(Dictionary::entropy) {
+        *fse_tables = ent.fse_decode.clone();
+        *prev_huff = Some(ent.huff_decode.clone());
+        ent.repeat_offsets
+    } else {
+        *fse_tables = DecoderFseTables::default();
+        *prev_huff = None;
+        [1usize, 4, 8]
+    };
+
+    // Magic already verified by caller (`input.len() >= 4` and `magic == MAGIC`).
+    let mut pos = 4usize;
 
     // Frame Header Descriptor
     if pos >= input.len() {
@@ -443,12 +737,45 @@ fn decompress_into_with_state(
         ws
     };
 
-    // Dictionary id
-    let dict_id_size = [0, 1, 2, 4][dict_id_flag as usize];
-    if pos + dict_id_size > input.len() {
-        return Err(ZstdError::UnexpectedEof);
+    // Dictionary ID (RFC 8878 §3.1.1.1.3)
+    let frame_dict_id: u32 = match dict_id_flag {
+        0 => 0,
+        1 => {
+            if pos + 1 > input.len() {
+                return Err(ZstdError::UnexpectedEof);
+            }
+            let id = input[pos] as u32;
+            pos += 1;
+            id
+        }
+        2 => {
+            if pos + 2 > input.len() {
+                return Err(ZstdError::UnexpectedEof);
+            }
+            let id = u16::from_le_bytes(input[pos..pos + 2].try_into().unwrap()) as u32;
+            pos += 2;
+            id
+        }
+        3 => {
+            if pos + 4 > input.len() {
+                return Err(ZstdError::UnexpectedEof);
+            }
+            let id = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            id
+        }
+        _ => unreachable!(),
+    };
+
+    if frame_dict_id != 0 {
+        let supplied_id = dict.map_or(0, Dictionary::id);
+        if supplied_id != frame_dict_id {
+            return Err(ZstdError::DictionaryMismatch {
+                expected: frame_dict_id,
+                actual: supplied_id,
+            });
+        }
     }
-    pos += dict_id_size;
 
     // Content size
     // FCS_flag: 0=no field (unless single_segment→1 byte), 1=2 bytes, 2=4 bytes, 3=8 bytes
@@ -489,10 +816,11 @@ fn decompress_into_with_state(
         _ => None,
     };
 
-    if let (Some(sz), Some(limit)) = (content_size, max_output_size)
-        && sz > limit
-    {
-        return Err(ZstdError::SizeLimit(sz));
+    if let (Some(sz), Some(limit)) = (content_size, max_output_size) {
+        let projected = (frame_start_out as u64).saturating_add(sz);
+        if projected > limit {
+            return Err(ZstdError::SizeLimit(projected));
+        }
     }
 
     // Per RFC 8878 §3.1.1.1.2, single-segment frames use Frame_Content_Size as Window_Size.
@@ -515,6 +843,7 @@ fn decompress_into_with_state(
     // input declaring a multi-GB size cannot OOM, while legitimate compressed inputs up to
     // 64x ratio and <= 64 MiB still pre-allocate in one shot (+32B wildcopy slop).
     const WILDCOPY_SLOP: usize = 32;
+    let remaining_limit = max_output_size.map(|l| l.saturating_sub(frame_start_out as u64));
     let ratio_budget = (input.len() as u64)
         .saturating_mul(MAX_INITIAL_PREALLOC_RATIO)
         .clamp(MIN_INITIAL_PREALLOC as u64, MAX_INITIAL_PREALLOC_CAP as u64);
@@ -522,8 +851,8 @@ fn decompress_into_with_state(
         Some(0) => 0,
         Some(sz) => {
             let mut capped = sz.min(ratio_budget);
-            if let Some(limit) = max_output_size {
-                capped = capped.min(limit);
+            if let Some(rem) = remaining_limit {
+                capped = capped.min(rem);
             }
             (capped as usize).saturating_add(WILDCOPY_SLOP)
         }
@@ -531,13 +860,13 @@ fn decompress_into_with_state(
             let mut est = (input.len() as u64)
                 .saturating_mul(4)
                 .clamp(MIN_INITIAL_PREALLOC as u64, MAX_INITIAL_PREALLOC_CAP as u64);
-            if let Some(limit) = max_output_size {
-                est = est.min(limit);
+            if let Some(rem) = remaining_limit {
+                est = est.min(rem);
             }
             (est as usize).saturating_add(WILDCOPY_SLOP)
         }
     };
-    if initial_cap > 0 {
+    if initial_cap > 0 && output.capacity() - output.len() < initial_cap {
         output
             .try_reserve(initial_cap)
             .map_err(|_| ZstdError::SizeLimit(initial_cap as u64))?;
@@ -548,8 +877,8 @@ fn decompress_into_with_state(
         block_max_size,
         max_output_size,
     };
+    let dict_content = dict.map_or(&[][..], Dictionary::content);
 
-    let mut repeat_offsets = [1usize, 4, 8];
     loop {
         if pos + 3 > input.len() {
             return Err(ZstdError::UnexpectedEof);
@@ -583,7 +912,7 @@ fn decompress_into_with_state(
         let block_data = &input[pos..payload_end];
         pos = payload_end;
 
-        decode_block_with_limits(
+        decode_block_with_dict_and_limits(
             block_data,
             block_type,
             block_size,
@@ -592,6 +921,9 @@ fn decompress_into_with_state(
             prev_huff,
             lit_scratch,
             limits,
+            dict_content,
+            frame_start_out,
+            single_segment,
             output,
         )?;
 
@@ -600,21 +932,23 @@ fn decompress_into_with_state(
         }
     }
 
+    let frame_out_len = (output.len() - frame_start_out) as u64;
     if let Some(expected_size) = content_size
-        && output.len() as u64 != expected_size
+        && frame_out_len != expected_size
     {
         return Err(ZstdError::CorruptData(
             "decompressed size does not match frame content size",
         ));
     }
 
-    // Content checksum
+    // Content checksum (computed over this frame's decoded bytes only)
     if content_checksum_flag != 0 {
         if pos + 4 > input.len() {
             return Err(ZstdError::UnexpectedEof);
         }
         let stored = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap());
-        let computed = xxhash32(output, 0);
+        pos += 4;
+        let computed = xxhash32(&output[frame_start_out..], 0);
         if stored != computed {
             return Err(ZstdError::ChecksumMismatch {
                 expected: stored,
@@ -623,7 +957,7 @@ fn decompress_into_with_state(
         }
     }
 
-    Ok(())
+    Ok(pos)
 }
 
 #[cfg(test)]
@@ -758,6 +1092,37 @@ mod tests {
                 decomp.decompress_into(&cbuf, &mut dbuf).unwrap();
                 assert_eq!(dbuf.as_slice(), data, "mismatch at level {level}");
             }
+        }
+    }
+
+    #[test]
+    fn test_concatenated_frames_and_skippable_unit() {
+        let f1 = compress(b"first frame ", 1).unwrap();
+        let f2 = compress(b"", 3).unwrap();
+        let f3 = compress(b"third frame!", 9).unwrap();
+
+        let mut stream = Vec::new();
+        write_skippable_frame(b"lead", 0, &mut stream).unwrap();
+        stream.extend_from_slice(&f1);
+        write_skippable_frame(b"mid-meta", 7, &mut stream).unwrap();
+        stream.extend_from_slice(&f2);
+        stream.extend_from_slice(&f3);
+        write_skippable_frame(b"", 15, &mut stream).unwrap();
+
+        assert_eq!(decompress(&stream).unwrap(), b"first frame third frame!");
+
+        // Skippable-only stream decodes to empty.
+        let mut skip_only = Vec::new();
+        for v in 0u8..=15 {
+            write_skippable_frame(&[v; 3], v, &mut skip_only).unwrap();
+        }
+        assert_eq!(decompress(&skip_only).unwrap(), b"");
+
+        // Trailing garbage bytes rejected.
+        for extra in [&[0x01u8][..], &[1, 2, 3], &[0xDE, 0xAD, 0xBE, 0xEF]] {
+            let mut bad = f1.clone();
+            bad.extend_from_slice(extra);
+            assert!(decompress(&bad).is_err(), "expected error for trailing {extra:?}");
         }
     }
 }

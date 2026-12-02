@@ -542,6 +542,63 @@ impl MatchFinder {
         }
     }
 
+    /// Pre-populate match-finder tables with dictionary prefix history `full_data[..dict_len]`.
+    ///
+    /// Must be called after [`Self::reset_for_size`] and before parsing blocks starting at
+    /// `pos = dict_len` in `full_data`.
+    pub fn load_dict_prefix(&mut self, full_data: &[u8], dict_len: usize) {
+        let dict_len = dict_len.min(full_data.len());
+        let start_p = dict_len.saturating_sub(self.window_size);
+        if dict_len < 4 || start_p >= dict_len {
+            self.next_to_update = dict_len;
+            return;
+        }
+        match self.cfg.strategy {
+            Strategy::Fast => {
+                let limit = dict_len.min(full_data.len().saturating_sub(8));
+                let shift = (64 - self.cfg.hash_log) as u32;
+                let min_match = self.cfg.min_match;
+                for p in start_p..limit {
+                    let word = load_u64(full_data, p);
+                    let h = match min_match {
+                        7 => hash_mml_const::<7>(word, shift),
+                        6 => hash_mml_const::<6>(word, shift),
+                        5 => hash_mml_const::<5>(word, shift),
+                        _ => hash_mml_const::<4>(word, shift),
+                    };
+                    self.hash_table[h] = (p + 1) as u32;
+                }
+            }
+            Strategy::DFast => {
+                let limit = dict_len.min(full_data.len().saturating_sub(8));
+                let short_shift = (64 - self.cfg.hash_log) as u32;
+                let long_shift = (64 - self.cfg.chain_log) as u32;
+                let min_match = self.cfg.min_match;
+                for p in start_p..limit {
+                    let word = load_u64(full_data, p);
+                    let h_short = if min_match == 5 {
+                        hash_mml_const::<5>(word, short_shift)
+                    } else {
+                        hash_mml_const::<4>(word, short_shift)
+                    };
+                    let h_long = (word.wrapping_mul(PRIME8BYTES) >> long_shift) as usize;
+                    self.hash_table[h_short] = (p + 1) as u32;
+                    self.chain[h_long] = (p + 1) as u32;
+                }
+            }
+            Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2 => {
+                let limit = dict_len.min(full_data.len().saturating_sub(4));
+                for p in start_p..limit {
+                    self.row_insert(full_data, p);
+                }
+            }
+            Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
+                self.next_to_update = start_p;
+                self.dubt_update(full_data, dict_len);
+            }
+        }
+    }
+
     #[inline]
     fn hash4_value(&self, bytes: u32) -> usize {
         let h = (bytes as u64).wrapping_mul(HASH_PRIME);

@@ -4,7 +4,9 @@ pub mod literals;
 pub mod sequences;
 
 use self::literals::decode_literals_into_with_limit;
-use self::sequences::{DecoderFseTables, decode_and_execute_sequences_with_limits};
+use self::sequences::{
+    DecoderFseTables, decode_and_execute_sequences_with_dict,
+};
 use crate::error::{Result, ZstdError};
 use crate::huffman::HuffmanDecodeTable;
 
@@ -100,6 +102,39 @@ pub fn decode_block_with_limits(
     limits: DecodeLimits,
     output: &mut Vec<u8>,
 ) -> Result<()> {
+    decode_block_with_dict_and_limits(
+        data,
+        block_type,
+        block_size,
+        repeat_offsets,
+        fse_tables,
+        prev_huff,
+        lit_scratch,
+        limits,
+        &[],
+        0,
+        false,
+        output,
+    )
+}
+
+/// Decode a single zstd block with frame-persistent state, optional dictionary prefix history,
+/// concatenated-frame output isolation (`frame_start_out`), and RFC 8878 resource limits.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_block_with_dict_and_limits(
+    data: &[u8],
+    block_type: u8,
+    block_size: usize,
+    repeat_offsets: &mut [usize; 3],
+    fse_tables: &mut DecoderFseTables,
+    prev_huff: &mut Option<HuffmanDecodeTable>,
+    lit_scratch: &mut Vec<u8>,
+    limits: DecodeLimits,
+    dict_content: &[u8],
+    frame_start_out: usize,
+    single_segment: bool,
+    output: &mut Vec<u8>,
+) -> Result<()> {
     match block_type {
         0 => {
             // Raw block: data is already uncompressed
@@ -147,6 +182,9 @@ pub fn decode_block_with_limits(
                 prev_huff,
                 lit_scratch,
                 limits,
+                dict_content,
+                frame_start_out,
+                single_segment,
                 output,
             )
         }
@@ -155,6 +193,7 @@ pub fn decode_block_with_limits(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_compressed_block(
     data: &[u8],
     repeat_offsets: &mut [usize; 3],
@@ -162,6 +201,9 @@ fn decode_compressed_block(
     prev_huff: &mut Option<HuffmanDecodeTable>,
     lit_scratch: &mut Vec<u8>,
     limits: DecodeLimits,
+    dict_content: &[u8],
+    frame_start_out: usize,
+    single_segment: bool,
     output: &mut Vec<u8>,
 ) -> Result<()> {
     // Decode literals section into reusable scratch (or zero-copy borrow for raw literals)
@@ -170,12 +212,15 @@ fn decode_compressed_block(
 
     // Decode and execute sequences in a single fused pass
     let seq_data = &data[seq_start..];
-    decode_and_execute_sequences_with_limits(
+    decode_and_execute_sequences_with_dict(
         seq_data,
         literals,
         repeat_offsets,
         fse_tables,
         limits,
+        dict_content,
+        frame_start_out,
+        single_segment,
         output,
     )
 }
