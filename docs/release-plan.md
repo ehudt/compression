@@ -23,12 +23,9 @@ Actionable end-to-end checklist to review, finalize, publish, and evolve this pu
 Resolve these product/SemVer decisions **before** opening the review PR so reviewers see the exact public crate surface:
 
 - [ ] **Choose crates.io package name:** `zstd-rs` is already taken on crates.io (and crates.io treats `_` and `-` as identical), so `zstd_rs` cannot be published under its current name. Pick an available crate name and update `Cargo.toml`, `README.md`, `CHANGELOG.md`, `src/lib.rs`, tests, examples, and benches.
-- [ ] **Finalize public API & SemVer surface (`src/lib.rs`, `src/error.rs`):**
-  - Re-export `ZstdError` (and optionally `Result`) at crate root?
-  - Mark `ZstdError` as `#[non_exhaustive]` so adding error variants later is non-breaking?
-  - Decide module visibility: keep internal modules (`decoder`, `encoder`, `frame`, `fse`, `huffman`, `tables`, `xxhash`, `profiling`) `pub mod`, mark low-level modules `#[doc(hidden)]`, or restrict to `pub(crate)`?
-- [ ] **CLI binary packaging (`src/main.rs`):** Keep `[[bin]]` in the published crate, gate it behind an optional `cli` feature, or move it to `examples/`?
-- [ ] **License:** Keep MIT-only or dual-license `MIT OR Apache-2.0`?
+- [x] **Finalize public API & SemVer surface (`src/lib.rs`, `src/error.rs`):** Re-exported `ZstdError` and `Result` at crate root, added `#[non_exhaustive]` on `ZstdError`, and marked internal low-level modules `#[doc(hidden)]`.
+- [x] **CLI binary packaging (`src/main.rs`):** Gated `[[bin]]` behind an optional `cli` feature (`cli = ["std"]`, `required-features = ["cli"]`) and verified in CI.
+- [x] **License:** Dual-licensed under `MIT OR Apache-2.0` (`LICENSE-MIT` + `LICENSE-APACHE`).
 
 ---
 

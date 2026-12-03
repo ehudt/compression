@@ -22,9 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Raw content dictionaries and RFC 8878 §5 formatted dictionaries (`Dictionary::parse`, `Dictionary::from_raw`, `Dictionary::from_formatted`, `compress_with_dict`, `decompress_with_dict`).
   - Golden & malformed RFC 8878 decode conformance suite (`tests/conformance.rs`) cross-checked against `zstd 1.5.7`.
 - **Streaming & ergonomic public API:**
+  - Root-level re-exports (`ZstdError` with `#[non_exhaustive]`, `Result`, `Compressor`, `Decompressor`, `Dictionary`, `StreamEncoder`, `StreamDecoder`, `Encoder`, `Decoder`, options) with internal low-level modules marked `#[doc(hidden)]`.
   - Reusable contexts (`Compressor`, `Decompressor`) with zero-reallocation `*_into` helpers.
   - Low-level bounded-memory streaming codecs (`StreamEncoder`, `StreamDecoder`) with sliding-window compaction (available in `no_std` + `alloc`).
-  - `std::io` adapters (`Encoder`, `AutoFinishEncoder`, `Decoder`, gated on `std`) and builder options (`CompressOptions`, `DecompressOptions`).
+  - `std::io` adapters (`Encoder`, `AutoFinishEncoder`, `Decoder`, gated on `std`), optional CLI binary (`--features cli`), and builder options (`CompressOptions`, `DecompressOptions`).
+  - Dual-licensed under `MIT OR Apache-2.0`.
 - **Untrusted-input hardening, Miri & fuzzing:**
   - Configurable `max_window_log` (default 27 / 128 MiB, up to 31 / 2 GiB) and `max_output_size` / `decompress_with_limit` OOM and zip-bomb protections.
   - Capped upfront pre-allocation on untrusted `Frame_Content_Size` headers and explicit `// SAFETY:` invariants on all `unsafe` blocks.

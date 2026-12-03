@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A pure-Rust implementation of the Zstandard (RFC 8878) compression algorithm"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 authors = ["zstd_rs contributors"]
 readme = "README.md"
 repository = "https://github.com/ehudt/compression"
@@ -30,6 +30,7 @@ exclude = [
 [features]
 default = ["std"]
 std = ["thiserror/std"]
+cli = ["std"]
 profiling = ["std", "dep:pprof"]
 
 [[bench]]
@@ -47,7 +48,7 @@ harness = false
 [[bin]]
 name = "zstd_rs"
 path = "src/main.rs"
-required-features = ["std"]
+required-features = ["cli"]
 
 [dependencies]
 pprof = { version = "0.14", optional = true, features = ["criterion", "flamegraph"] }

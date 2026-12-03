@@ -26,7 +26,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --features cli --bins -- -D warnings
       - name: Check no_std + alloc build
         run: |
           cargo check --no-default-features --lib
@@ -66,7 +68,9 @@ jobs:
       - name: Run Clippy (target architecture)
         run: cargo clippy --all-targets -- -D warnings
       - name: Run release test suite
-        run: cargo test --release
+        run: |
+          cargo test --release
+          cargo test --release --features cli --bins
 
   wasm:
     name: WASM Portability Check

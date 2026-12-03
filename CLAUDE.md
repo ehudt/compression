@@ -24,8 +24,8 @@ cargo bench              # fast signal benchmark (speed + ratio)
 cargo bench --bench weighted   # weighted composite benchmark
 cargo bench --bench squash     # squash-style multi-corpus benchmark
 cargo run --example basic      # demo
-cargo run --bin zstd_rs -- compress 3 input.txt out.zst
-cargo run --bin zstd_rs -- decompress out.zst result.txt
+cargo run --features cli --bin zstd_rs -- compress 3 input.txt out.zst
+cargo run --features cli --bin zstd_rs -- decompress out.zst result.txt
 cargo test --features profiling       # verify profiling build path
 cargo bench --features profiling --no-run  # compile Criterion + pprof
 ```

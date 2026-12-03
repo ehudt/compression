@@ -24,18 +24,14 @@
 //! - **10–19**: High compression ratio (Lazy2 / BT / Optimal DP).
 //! - **20–22**: Ultra compression (slow).
 //!
-//! ## Architecture
+//! ## Public Modules
 //!
 //! | Module | Purpose |
 //! |--------|---------|
-//! | [`frame`] | Frame header encoding/decoding |
+//! | [`frame`] | Frame compression/decompression (`Compressor`, `Decompressor`, skippable frames) |
 //! | [`stream`] | Streaming codecs (`StreamEncoder`/`StreamDecoder`), options, and `std::io` adapters (`Encoder`/`Decoder`) |
-//! | [`encoder`] | Block encoder (LZ77 + literals/sequences packing) |
-//! | [`decoder`] | Block decoder (literals + sequence execution) |
-//! | [`fse`] | Finite State Entropy coding |
-//! | [`huffman`] | Huffman coding for literals |
-//! | [`xxhash`] | XXHash-64/32 content checksum |
-//! | [`error`] | Error types |
+//! | [`dict`] | Raw and RFC 8878 §5 formatted dictionaries (`Dictionary`) |
+//! | [`error`] | Error types (`ZstdError`, `Result`) |
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -43,17 +39,24 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+#[doc(hidden)]
 pub mod decoder;
 pub mod dict;
+#[doc(hidden)]
 pub mod encoder;
 pub mod error;
 pub mod frame;
+#[doc(hidden)]
 pub mod fse;
+#[doc(hidden)]
 pub mod huffman;
 #[cfg(feature = "std")]
+#[doc(hidden)]
 pub mod profiling;
 pub mod stream;
+#[doc(hidden)]
 pub mod tables;
+#[doc(hidden)]
 pub mod xxhash;
 
 pub(crate) mod once {
@@ -120,7 +123,7 @@ pub(crate) mod once {
 }
 
 pub use crate::dict::{DICT_MAGIC, Dictionary};
-use crate::error::Result;
+pub use crate::error::{Result, ZstdError};
 pub use crate::frame::{
     Compressor, DEFAULT_MAX_WINDOW_LOG, Decompressor, MAX_WINDOW_LOG, SKIPPABLE_MAGIC_END,
     SKIPPABLE_MAGIC_START, write_skippable_frame,

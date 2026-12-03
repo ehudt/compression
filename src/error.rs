@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Errors that can occur during compression or decompression.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ZstdError {
     #[error("Invalid magic number: expected 0xFD2FB528, got {0:#010x}")]
     InvalidMagic(u32),

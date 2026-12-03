@@ -211,12 +211,13 @@ cargo run --release --manifest-path benches/c_zstd_compare/Cargo.toml -- \
 ## CLI & Development Commands
 
 ```bash
-# Compress / decompress via the included CLI binary
-cargo run --release --bin zstd_rs -- compress 3 input.txt output.zst
-cargo run --release --bin zstd_rs -- decompress output.zst result.txt
+# Compress / decompress via the optional CLI binary (`--features cli`)
+cargo run --release --features cli --bin zstd_rs -- compress 3 input.txt output.zst
+cargo run --release --features cli --bin zstd_rs -- decompress output.zst result.txt
 
-# Run the full test suite (unit, integration, acceptance, proptest, doctests)
+# Run the full test suite (unit, integration, acceptance, conformance, proptest, doctests)
 cargo test --release
+cargo test --release --features cli --bins
 
 # Run Criterion microbenchmarks
 cargo bench
@@ -228,4 +229,9 @@ Optional CPU flamegraph profiling is available on Unix via `--features profiling
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Dual-licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.
