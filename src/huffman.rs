@@ -183,9 +183,6 @@ impl HuffmanDecodeTable {
         expected_count: usize,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        if expected_count == 0 {
-            return Ok(());
-        }
         if self.max_bits == 0
             || self.max_bits > MAX_CODE_LEN
             || self.entries.len() != (1usize << self.max_bits)
@@ -197,6 +194,15 @@ impl HuffmanDecodeTable {
         let entries = self.entries.as_slice();
         let mut reader = BitReader::try_new(stream)?;
         reader.reload();
+
+        if expected_count == 0 {
+            if reader.ptr() != 0 || reader.bits_consumed() != 64 {
+                return Err(ZstdError::HuffmanError(
+                    "Huffman bitstream not cleanly exhausted",
+                ));
+            }
+            return Ok(());
+        }
 
         let reserve_bytes = expected_count.saturating_add(4);
         out.try_reserve(reserve_bytes)
@@ -325,8 +331,10 @@ impl HuffmanDecodeTable {
         use_x2: bool,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        if total_regen == 0 {
-            return Ok(());
+        if total_regen < 6 {
+            return Err(ZstdError::HuffmanError(
+                "4-stream Huffman literals require regenerated size >= 6",
+            ));
         }
         if self.max_bits == 0
             || self.max_bits > MAX_CODE_LEN
@@ -1446,6 +1454,11 @@ fn decode_fse_weights_into(data: &[u8], weights_out: &mut [u8; MAX_SYMBOLS]) -> 
 
     for (sym, &n) in norm_buf[..norm_len].iter().enumerate() {
         if n == -1 {
+            if sym > MAX_CODE_LEN as usize {
+                return Err(ZstdError::HuffmanError(
+                    "FSE weight symbol exceeds max code length",
+                ));
+            }
             if high_count >= table_size {
                 return Err(ZstdError::FseError("too many low-prob symbols"));
             }
@@ -1455,6 +1468,11 @@ fn decode_fse_weights_into(data: &[u8], weights_out: &mut [u8; MAX_SYMBOLS]) -> 
             symbol_next[sym] = 1;
             total += 1;
         } else if n > 0 {
+            if sym > MAX_CODE_LEN as usize {
+                return Err(ZstdError::HuffmanError(
+                    "FSE weight symbol exceeds max code length",
+                ));
+            }
             total += n as usize;
         } else if n < -1 {
             return Err(ZstdError::FseError("invalid normalized count"));

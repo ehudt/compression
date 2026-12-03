@@ -244,6 +244,11 @@ fn decode_four_streams_into(
     use_x2: bool,
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    if total_regen < 6 {
+        return Err(ZstdError::HuffmanError(
+            "4-stream Huffman literals require regenerated size >= 6",
+        ));
+    }
     if data.len() < 6 {
         return Err(ZstdError::UnexpectedEof);
     }

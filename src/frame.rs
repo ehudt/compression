@@ -1024,6 +1024,14 @@ fn decode_single_frame_into(
             output,
         )?;
 
+        if let Some(expected_size) = content_size
+            && ((output.len() - frame_start_out) as u64) > expected_size
+        {
+            return Err(ZstdError::CorruptData(
+                "decompressed size does not match frame content size",
+            ));
+        }
+
         if last_block {
             break;
         }
