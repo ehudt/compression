@@ -45,15 +45,14 @@ Resolve these product/SemVer decisions **before** opening the review PR so revie
   - `msrv` (Rust `1.88.0`, `std` + `no_std`)
 
 ### B.2 — Automated Reviews
-- [ ] **Multi-angle automated code & security review** on the PR diff (`main..pre-release-complete`):
-  - Unsafe & soundness audit (all `unsafe` blocks, `no_std` `OnceLock`, wildcopy bounds, SIMD intrinsics).
-  - Public API & rustdoc ergonomics audit.
-  - Concurrency & bounded-memory review (`compress_chunks_parallel`, `StreamEncoder` parallel batching).
-  - RFC 8878 spec compliance & edge-case review (`tests/conformance.rs`, LDM `LdmGapSink`).
-- [ ] **Automated dependency & packaging hygiene:**
-  - `cargo package --list` (verify zero stray `fuzz/`, `benches/c_zstd_compare/`, `docs/`, or corpus files).
-  - `cargo publish --dry-run` (verify tarball builds cleanly in isolation).
-  - Optional: `cargo audit` (if installed) and `RUSTFLAGS="-Z sanitizer=address" cargo +nightly test --release` on Linux/macOS.
+- [x] **Multi-angle automated code & security review** on the PR diff (`main..pre-release-complete`):
+  - Unsafe & soundness audit: fixed `no_std` `OnceLock` `Send`/`Sync` bounds (`PhantomData<UnsafeCell<T>>`), runtime `cand < pos` + bounded backward extension in Fast/DFast/LDM, 4 GiB single-shot slice rebasing, `decode_and_execute_sequences_with_dict` `frame_start_out` check, `SeqFseTable::from_fse_table` validation, `FseCTable` field visibility, `HuffmanDecodeTable` overlap check, saturating `compress_bound`, and little-endian guard on NEON nibble mask.
+  - Public API & rustdoc ergonomics audit: hid internal `compress_with_config*` (`pub(crate)`), fixed `StreamEncoder` doc comment placement, unified `CompressOptions::window_log(u8)`, added `Debug` on all 7 stateful codecs, derived `Clone`/`PartialEq`/`Eq` + docs on `ZstdError` (removed unused `UnsupportedFrameType`), re-exported `MAGIC`, fixed `no_std` intra-doc links/doctests + added `cargo doc --no-default-features` & `cargo test --no-default-features` to CI.
+  - Concurrency & bounded-memory review: capped workers at `MAX_WORKERS = 64`, switched to `Builder::spawn_scoped` with caller-thread execution & graceful spawn fallback, fixed tiny-input `LdmTable::reset` 9 MiB allocation, and documented `workers > 1` concatenated-frame `pledged_src_size`/`flush` semantics.
+  - RFC 8878 spec compliance & edge-case review: rejected non-canonical Huffman weight headers missing weight-1 symbols (`weight_count[1] == 0`), raised `offset_code` limit from 28 to 31 for large LDM/window offsets, and added regression tests.
+- [x] **Automated dependency & packaging hygiene:**
+  - `cargo package --list` verified clean (zero stray `fuzz/`, `benches/c_zstd_compare/`, `docs/`, or corpus files).
+  - Run `cargo publish --dry-run` again after choosing final crates.io name (Phase A).
 
 ### B.3 — Manual Review (Human Sign-Off)
 Focused high-leverage review areas:

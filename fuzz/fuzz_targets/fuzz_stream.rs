@@ -96,7 +96,7 @@ fuzz_target!(|input: StreamFuzzInput| {
         &input.payload
     };
     let level = pick_level(input.raw_level);
-    let window_log = 10 + (input.window_log_off as usize % 8); // 10..=17 (1 KiB..128 KiB)
+    let window_log = 10 + (input.window_log_off % 8); // 10..=17 (1 KiB..128 KiB)
     let write_chunk = (input.write_chunk as usize % 8192).max(1);
     let flush_every = (input.flush_every as usize % 8) + 1;
 

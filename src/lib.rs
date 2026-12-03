@@ -66,13 +66,23 @@ pub(crate) mod once {
     #[cfg(not(feature = "std"))]
     pub(crate) struct OnceLock<T> {
         ptr: core::sync::atomic::AtomicPtr<T>,
+        _marker: core::marker::PhantomData<core::cell::UnsafeCell<T>>,
     }
+
+    // SAFETY: Mirrors `std::sync::OnceLock` bounds; initialization is synchronized via
+    // `AcqRel`/`Acquire` atomic pointer publication and the inner value is never mutated
+    // after publication.
+    #[cfg(not(feature = "std"))]
+    unsafe impl<T: Send> Send for OnceLock<T> {}
+    #[cfg(not(feature = "std"))]
+    unsafe impl<T: Send + Sync> Sync for OnceLock<T> {}
 
     #[cfg(not(feature = "std"))]
     impl<T> OnceLock<T> {
         pub(crate) const fn new() -> Self {
             Self {
                 ptr: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+                _marker: core::marker::PhantomData,
             }
         }
 
@@ -125,7 +135,7 @@ pub(crate) mod once {
 pub use crate::dict::{DICT_MAGIC, Dictionary};
 pub use crate::error::{Result, ZstdError};
 pub use crate::frame::{
-    Compressor, DEFAULT_MAX_WINDOW_LOG, Decompressor, MAX_WINDOW_LOG, SKIPPABLE_MAGIC_END,
+    Compressor, DEFAULT_MAX_WINDOW_LOG, Decompressor, MAGIC, MAX_WINDOW_LOG, SKIPPABLE_MAGIC_END,
     SKIPPABLE_MAGIC_START, write_skippable_frame,
 };
 #[cfg(feature = "std")]
@@ -179,7 +189,7 @@ pub fn decompress_with_limit(data: &[u8], max_output_size: usize) -> Result<Vec<
     frame::decompress_with_limit(data, max_output_size)
 }
 
-/// Compress `data` at the given level (1–22) using a pre-parsed [`Dictionary`].
+/// Compress `data` at the given level (`-5..=-1` or `1..=22`) using a pre-parsed [`Dictionary`].
 ///
 /// Supports both raw content dictionaries and RFC 8878 §5 formatted dictionaries.
 pub fn compress_with_dict(data: &[u8], level: i32, dict: &Dictionary) -> Result<Vec<u8>> {
@@ -202,10 +212,13 @@ pub fn decompress_with_dict_and_limit(
     frame::decompress_with_dict_and_limit(data, dict, max_output_size)
 }
 
-/// Estimate the compressed size of `data` at the given level without allocating the output.
+/// Estimate the maximum compressed size for an input of `data_len` bytes without allocating.
 ///
-/// Returns a conservative upper bound: `data.len() + overhead`.
+/// Returns a conservative upper bound (`data_len + overhead`), saturating at `usize::MAX`
+/// on arithmetic overflow.
 pub fn compress_bound(data_len: usize) -> usize {
     // zstd worst case: input + block headers + frame header + checksum
-    data_len + (data_len / 128 + 3) * 3 + 18 + 4
+    data_len
+        .saturating_add((data_len / 128).saturating_add(3).saturating_mul(3))
+        .saturating_add(22)
 }

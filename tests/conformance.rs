@@ -724,11 +724,14 @@ fn conformance_malformed_huffman_and_literals() {
     f.extend_from_slice(&blk);
     assert_malformed("huff4_jump_table_oob", &f, true);
 
-    // 5. Direct Huffman header errors: weight 12 (>11), all-zero weights, non-power-of-2 leftover
+    // 5. Direct Huffman header errors: weight 12 (>11), all-zero weights, non-power-of-2 leftover,
+    //    and non-canonical headers missing weight-1 symbols (RFC 8878 §4.2.1)
     for (name, hdr) in [
         ("weight_12", &[128u8, 0xC0][..]),
         ("all_zero_weights", &[129u8, 0x00][..]),
         ("non_pow2_leftover", &[129u8, 0x31][..]),
+        ("missing_weight_1_w2", &[128u8, 0x20][..]),
+        ("missing_weight_1_w11", &[128u8, 0xB0][..]),
         ("fse_size_zero", &[0x00u8][..]),
     ] {
         let mut p = hdr.to_vec();

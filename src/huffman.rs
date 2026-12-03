@@ -126,7 +126,8 @@ impl HuffmanDecodeTable {
             self.entries[base..base + fill].fill(packed);
             filled += fill;
         }
-        self.complete = valid && filled == table_size;
+        self.complete =
+            valid && filled == table_size && self.entries.iter().all(|&e| (e >> 8) != 0);
     }
 
     /// Returns true if the 2-symbol table is already built for the current Huffman tree.
@@ -1128,6 +1129,12 @@ fn canonical_codes_zstd(lengths: &[u8; MAX_SYMBOLS], max_bits: u8) -> Result<[u1
             let w = (max_bits + 1 - len) as usize;
             weight_count[w] += 1;
         }
+    }
+
+    if weight_count[1] == 0 {
+        return Err(ZstdError::HuffmanError(
+            "Huffman table missing weight-1 symbols",
+        ));
     }
 
     let mut next_code = [0u32; MAX_CODE_LEN as usize + 2];

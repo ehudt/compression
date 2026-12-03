@@ -71,15 +71,15 @@ pub struct FseSymbolTT {
 /// Fast O(table_size) tANS/FSE compression table (supports FSE, predefined, and RLE modes).
 #[derive(Debug, Clone)]
 pub struct FseCTable {
-    pub accuracy_log: u8,
-    pub symbol_tt: Vec<FseSymbolTT>,
-    pub state_table: Vec<u16>,
+    pub(crate) accuracy_log: u8,
+    pub(crate) symbol_tt: Vec<FseSymbolTT>,
+    pub(crate) state_table: Vec<u16>,
     /// Starting index in `state_table` for each symbol (used to pick initial state).
-    pub sym_start: Vec<u16>,
+    pub(crate) sym_start: Vec<u16>,
     /// Normalized counts (empty for RLE mode); used for cost estimation and Repeat checks.
-    pub norm: Vec<i16>,
+    pub(crate) norm: Vec<i16>,
     /// For RLE mode (`accuracy_log == 0`), the single symbol.
-    pub rle_symbol: Option<u8>,
+    pub(crate) rle_symbol: Option<u8>,
 }
 
 impl FseCTable {

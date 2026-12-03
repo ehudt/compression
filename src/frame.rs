@@ -128,7 +128,7 @@ impl Compressor {
     }
 
     /// Compress using an explicit `MatchConfig`, reusing this compressor's match-finder buffers.
-    pub fn compress_with_config(
+    pub(crate) fn compress_with_config(
         &mut self,
         input: &[u8],
         cfg: &MatchConfig,
@@ -140,7 +140,7 @@ impl Compressor {
     }
 
     /// Compress using an explicit `MatchConfig` and a pre-parsed [`Dictionary`].
-    pub fn compress_with_config_and_dict(
+    pub(crate) fn compress_with_config_and_dict(
         &mut self,
         input: &[u8],
         cfg: &MatchConfig,
@@ -346,7 +346,7 @@ impl Compressor {
                 ([1usize, 4, 8], EncoderFseTables::default(), None)
             };
 
-        let (full_data, data_start): (&[u8], usize) = if dict_prefix.is_empty() {
+        let (mut full_data, data_start): (&[u8], usize) = if dict_prefix.is_empty() {
             (input, 0)
         } else {
             self.dict_buf.clear();
@@ -380,10 +380,22 @@ impl Compressor {
         }
 
         let use_repeat_offsets = true;
+        // Rebase slice & shift match-finder u32 positions well before u32::MAX (4 GiB)
+        // so single-shot compression on >= 4 GiB slices never wraps u32 table indices.
+        const REBASE_THRESHOLD: usize = (1usize << 31) + (1usize << 28);
 
         // Encode blocks
         let mut pos = data_start;
         while pos < full_data.len() {
+            if pos >= REBASE_THRESHOLD {
+                let keep = window_size.min(pos);
+                let shift = pos - keep;
+                if shift > 0 {
+                    full_data = &full_data[shift..];
+                    pos -= shift;
+                    finder.shift_positions(shift);
+                }
+            }
             let block_end = (pos + block_max_size).min(full_data.len());
             let block_data = &full_data[pos..block_end];
             let is_last = block_end == full_data.len();
@@ -460,6 +472,14 @@ impl Default for Compressor {
     }
 }
 
+impl core::fmt::Debug for Compressor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Compressor")
+            .field("initialized", &self.finder.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Reusable zstd frame decompressor with configurable RFC 8878 resource limits.
 pub struct Decompressor {
     fse_tables: DecoderFseTables,
@@ -472,6 +492,15 @@ pub struct Decompressor {
 impl Default for Decompressor {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl core::fmt::Debug for Decompressor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Decompressor")
+            .field("max_window_log", &self.max_window_log)
+            .field("max_output_size", &self.max_output_size)
+            .finish_non_exhaustive()
     }
 }
 
@@ -691,7 +720,9 @@ pub(crate) fn compress_chunks_parallel(
         );
     }
 
-    let num_threads = workers.min(chunks.len());
+    let num_threads = workers
+        .clamp(1, crate::stream::MAX_WORKERS)
+        .min(chunks.len());
     // Process in bounded waves so intermediate compressed frames never exceed O(workers * job_size).
     let wave_size = num_threads.saturating_mul(2).max(2);
 
@@ -700,40 +731,44 @@ pub(crate) fn compress_chunks_parallel(
         let thread_count = num_threads.min(wave.len());
         type JobBatch = Vec<(usize, Vec<u8>)>;
 
-        let wave_results: Vec<Result<JobBatch>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..thread_count)
-                .map(|_| {
-                    let next_ref = &next_idx;
-                    s.spawn(move || -> Result<JobBatch> {
-                        let mut comp = Compressor::new();
-                        let mut local = Vec::new();
-                        loop {
-                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if idx >= wave.len() {
-                                break;
-                            }
-                            let chunk = wave[idx];
-                            let mut frame_buf = Vec::with_capacity(chunk.len() / 2 + 64);
-                            comp.compress_with_config_and_dict_inner(
-                                chunk,
-                                cfg,
-                                content_checksum,
-                                dict,
-                                explicit_window_log,
-                                ldm,
-                                &mut frame_buf,
-                            )?;
-                            local.push((idx, frame_buf));
-                        }
-                        Ok(local)
-                    })
-                })
-                .collect();
+        let run_worker = || -> Result<JobBatch> {
+            let mut comp = Compressor::new();
+            let mut local = Vec::new();
+            loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= wave.len() {
+                    break;
+                }
+                let chunk = wave[idx];
+                let mut frame_buf = Vec::with_capacity(chunk.len() / 2 + 64);
+                comp.compress_with_config_and_dict_inner(
+                    chunk,
+                    cfg,
+                    content_checksum,
+                    dict,
+                    explicit_window_log,
+                    ldm,
+                    &mut frame_buf,
+                )?;
+                local.push((idx, frame_buf));
+            }
+            Ok(local)
+        };
 
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("compression worker thread panicked"))
-                .collect()
+        let wave_results: Vec<Result<JobBatch>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(thread_count.saturating_sub(1));
+            for _ in 1..thread_count {
+                match std::thread::Builder::new().spawn_scoped(s, run_worker) {
+                    Ok(h) => handles.push(h),
+                    Err(_) => break,
+                }
+            }
+            let mut results = Vec::with_capacity(handles.len() + 1);
+            results.push(run_worker());
+            for h in handles {
+                results.push(h.join().expect("compression worker thread panicked"));
+            }
+            results
         });
 
         let mut ordered: Vec<Option<Vec<u8>>> = (0..wave.len()).map(|_| None).collect();
@@ -767,7 +802,7 @@ pub fn compress_with_dict(input: &[u8], level: i32, dict: &Dictionary) -> Result
 }
 
 /// Compress using an explicit `MatchConfig`, optionally including a content checksum.
-pub fn compress_with_config(
+pub(crate) fn compress_with_config(
     input: &[u8],
     cfg: &MatchConfig,
     content_checksum: bool,

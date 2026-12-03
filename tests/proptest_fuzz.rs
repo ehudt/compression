@@ -336,7 +336,7 @@ proptest! {
     fn prop_streaming_chunked_roundtrip(
         data in structured_or_random_bytes(48 * 1024),
         level in prop::sample::select(vec![1i32, 3, 5, 9, 13, 16]),
-        window_log in 12usize..=18,
+        window_log in 12u8..=18,
         checksum in any::<bool>(),
         use_pledged in any::<bool>(),
         write_chunk in prop::sample::select(vec![1usize, 3, 7, 64, 1024, 16384]),

@@ -233,7 +233,7 @@ impl ParseSink for SequenceCollector<'_> {
             && lit_len <= 131_071
             && (3..=131_074).contains(&length)
             && offset > 0
-            && offset < (1 << 28)
+            && offset < (1usize << 31)
         {
             if lit_len > 0 {
                 let dst_len = self.literals.len();
@@ -753,8 +753,8 @@ fn offset_code(
         offset.checked_add(3)?
     };
     let code = usize::BITS as usize - 1 - raw.leading_zeros() as usize;
-    if code >= OFFSET_DEFAULT_NORM.len() {
-        return None; // offset too large for predefined table
+    if code >= 32 {
+        return None; // RFC 8878 offset codes are 0..=31
     }
     Some((code, (raw - (1 << code)) as u32))
 }
@@ -1341,5 +1341,52 @@ mod tests {
             }
         }
         assert_eq!(match_length_code(131_075), None);
+    }
+
+    #[test]
+    fn test_offset_code_high_range_29_to_31() {
+        let mut rep = [1usize, 4, 8];
+        // Offsets whose raw value `offset + 3` falls in codes 29, 30, 31 (512 MiB .. < 4 GiB)
+        for code in 29usize..=31 {
+            let offset = (1usize << code) - 3;
+            let res = offset_code(offset, 1, &mut rep, false);
+            assert_eq!(res, Some((code, 0)), "failed for offset code {code}");
+        }
+        if usize::BITS >= 64 {
+            let too_large = (1usize << 32) - 3;
+            assert_eq!(offset_code(too_large, 1, &mut rep, false), None);
+        }
+
+        // Verify select_fse_mode + encode_sequences_into handles high offset codes (29..=31)
+        // via custom FSE table rather than predefined (which only covers 0..=28).
+        let seqs = [
+            EncodedSequence {
+                ll_code: 0,
+                ll_extra: 0,
+                ml_code: 0,
+                ml_extra: 0,
+                of_code: 30,
+                of_extra: 12345,
+            },
+            EncodedSequence {
+                ll_code: 1,
+                ll_extra: 0,
+                ml_code: 1,
+                ml_extra: 0,
+                of_code: 2,
+                of_extra: 1,
+            },
+        ];
+        let mut counts = SequenceCounts::new();
+        for s in &seqs {
+            counts.ll[s.ll_code as usize] += 1;
+            counts.ml[s.ml_code as usize] += 1;
+            counts.of[s.of_code as usize] += 1;
+        }
+        let mut encoded = Vec::new();
+        let tables =
+            encode_sequences_into(&seqs, &counts, &EncoderFseTables::default(), &mut encoded);
+        assert!(tables.is_some());
+        assert!(!encoded.is_empty());
     }
 }

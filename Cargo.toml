@@ -10,7 +10,7 @@ readme = "README.md"
 repository = "https://github.com/ehudt/compression"
 documentation = "https://docs.rs/zstd_rs"
 keywords = ["zstd", "zstandard", "compression", "pure-rust", "lz77"]
-categories = ["compression"]
+categories = ["compression", "no-std"]
 exclude = [
     ".codex/",
     ".github/",
@@ -49,6 +49,22 @@ harness = false
 name = "zstd_rs"
 path = "src/main.rs"
 required-features = ["cli"]
+
+[[test]]
+name = "integration"
+required-features = ["std"]
+
+[[test]]
+name = "acceptance"
+required-features = ["std"]
+
+[[test]]
+name = "conformance"
+required-features = ["std"]
+
+[[test]]
+name = "proptest_fuzz"
+required-features = ["std"]
 
 [dependencies]
 pprof = { version = "0.14", optional = true, features = ["criterion", "flamegraph"] }

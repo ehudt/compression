@@ -422,7 +422,9 @@ impl LdmTable {
     }
 
     fn reset(&mut self, window_log: usize, input_len: usize) {
-        let effective_log = if input_len < (1usize << window_log) && input_len >= 4096 {
+        let effective_log = if input_len < 4096 {
+            12.min(window_log)
+        } else if input_len < (1usize << window_log) {
             ((input_len - 1).ilog2() as usize + 1).clamp(12, window_log)
         } else {
             window_log
@@ -523,7 +525,7 @@ impl LdmTable {
             if (h.wrapping_mul(LDM_PRIME) >> rate_shift) == 0 {
                 let b_idx = (h.wrapping_mul(PRIME8BYTES) >> bucket_shift) as usize;
                 let tag = (h >> 32) as u32;
-                let min_idx = pos.saturating_sub(window_size) as u32;
+                let min_pos = pos.saturating_sub(window_size);
 
                 // Probe 4-way bucket for longest valid match.
                 let mut best_start = 0usize;
@@ -533,17 +535,18 @@ impl LdmTable {
                 let bucket = self.buckets[b_idx];
                 for s in 0..LDM_BUCKET_SIZE {
                     let prev = bucket.pos_plus_1[s];
-                    if prev <= min_idx || bucket.tags[s] != tag {
+                    if prev == 0 || bucket.tags[s] != tag {
                         continue;
                     }
                     let cand = (prev - 1) as usize;
-                    if cand >= pos || load_u64(data, cand) != head_u64 {
+                    if cand < min_pos || cand >= pos || load_u64(data, cand) != head_u64 {
                         continue;
                     }
                     let mut m_pos = pos;
                     let mut m_cand = cand;
                     while m_pos > min_next_start
                         && m_cand > 0
+                        && (pos - m_pos) + LDM_MIN_MATCH < max_match
                         && data[m_pos - 1] == data[m_cand - 1]
                     {
                         m_pos -= 1;
@@ -674,11 +677,13 @@ impl MatchFinder {
     /// Must be called after [`Self::reset_for_size`] and before [`Self::load_dict_prefix`]
     /// or block parsing.
     pub fn set_ldm(&mut self, enabled: bool, input_len: usize) {
-        self.ldm_enabled = enabled;
-        if enabled {
-            let ldm = self.ldm.get_or_insert_with(LdmTable::new);
-            ldm.reset(self.cfg.window_log, input_len);
+        if !enabled || input_len < LDM_MIN_MATCH {
+            self.ldm_enabled = false;
+            return;
         }
+        self.ldm_enabled = true;
+        let ldm = self.ldm.get_or_insert_with(LdmTable::new);
+        ldm.reset(self.cfg.window_log, input_len);
     }
 
     /// Returns true if this finder uses dynamic per-block Optimal BT pricing.
@@ -2198,22 +2203,38 @@ impl MatchFinder {
 /// and a direct 16-bit bitmask on `x86_64` SSE2 (`_mm_movemask_epi8`) and portable SWAR.
 #[derive(Clone, Copy)]
 struct TagMatches16 {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
     mask: u64,
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )))]
     mask: u16,
 }
 
 impl TagMatches16 {
     #[inline(always)]
     fn new(tags: &[u8; 16], tag: u8, head: usize) -> Self {
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
         {
             Self {
                 mask: match_tags_16_nibble(tags, tag).rotate_right(((head & 15) * 4) as u32),
             }
         }
-        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )))]
         {
             Self {
                 mask: match_tags_16(tags, tag).rotate_right((head & 15) as u32),
@@ -2231,9 +2252,17 @@ impl TagMatches16 {
         if self.mask == 0 {
             return None;
         }
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
         let rel = (self.mask.trailing_zeros() >> 2) as usize;
-        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )))]
         let rel = self.mask.trailing_zeros() as usize;
         self.mask &= self.mask - 1;
         Some(rel)
@@ -2241,7 +2270,11 @@ impl TagMatches16 {
 }
 
 /// Compare 16 tag bytes in parallel against `tag`, returning a 64-bit mask where bit `4*i` is 1 iff `tags[i] == tag`.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
 #[inline(always)]
 fn match_tags_16_nibble(tags: &[u8; 16], tag: u8) -> u64 {
     // SAFETY: `tags` is a valid `&[u8; 16]`, so NEON `vld1q_u8` reads 16 valid bytes.
@@ -2257,7 +2290,11 @@ fn match_tags_16_nibble(tags: &[u8; 16], tag: u8) -> u64 {
 /// Portable SWAR fallback for `match_tags_16`, comparing 16 tag bytes in two 64-bit words.
 #[cfg_attr(
     any(
-        all(target_arch = "aarch64", target_feature = "neon"),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ),
         all(target_arch = "x86_64", target_feature = "sse2")
     ),
     allow(dead_code)
@@ -2996,15 +3033,15 @@ fn parse_ranges_fast_accel<const MIN_MATCH: usize>(
             continue;
         }
 
-        let min_idx = pos.saturating_sub(window_size) as u32;
-        if prev > min_idx {
+        let min_pos = pos.saturating_sub(window_size);
+        if prev != 0 {
             let cand = (prev - 1) as usize;
-            debug_assert!(cand < pos);
-            if load_u32(data, cand) == word as u32 {
+            if cand >= min_pos && cand < pos && load_u32(data, cand) == word as u32 {
                 let mut m_pos = pos;
                 let mut m_cand = cand;
                 while m_pos > lit_start
                     && m_cand > 0
+                    && (pos - m_pos) + 4 < max_match
                     // SAFETY: `0 < m_cand < m_pos <= pos < data.len()`.
                     && unsafe { *data.get_unchecked(m_pos - 1) == *data.get_unchecked(m_cand - 1) }
                 {
@@ -3088,15 +3125,15 @@ fn parse_ranges_fast_impl<const MIN_MATCH: usize>(
             continue;
         }
 
-        let min_idx = pos.saturating_sub(window_size) as u32;
-        if prev > min_idx {
+        let min_pos = pos.saturating_sub(window_size);
+        if prev != 0 {
             let cand = (prev - 1) as usize;
-            debug_assert!(cand < pos);
-            if load_u32(data, cand) == word as u32 {
+            if cand >= min_pos && cand < pos && load_u32(data, cand) == word as u32 {
                 let mut m_pos = pos;
                 let mut m_cand = cand;
                 while m_pos > lit_start
                     && m_cand > 0
+                    && (pos - m_pos) + 4 < max_match
                     // SAFETY: `0 < m_cand < m_pos <= pos < data.len()`.
                     && unsafe { *data.get_unchecked(m_pos - 1) == *data.get_unchecked(m_cand - 1) }
                 {
@@ -3221,31 +3258,34 @@ fn parse_ranges_dfast_impl<const MIN_MATCH: usize>(
         }
 
         // 2. Check long (8-byte) hash match at pos.
-        let min_idx = pos.saturating_sub(window_size) as u32;
+        let min_pos = pos.saturating_sub(window_size);
         let mut chosen: Option<(usize, usize)> = None;
-        if prev_long > min_idx {
+        if prev_long != 0 {
             let cand_long = (prev_long - 1) as usize;
-            debug_assert!(cand_long < pos);
-            if load_u32(data, cand_long) == word as u32 {
+            if cand_long >= min_pos && cand_long < pos && load_u32(data, cand_long) == word as u32 {
                 chosen = Some((pos, cand_long));
             }
         }
-        if chosen.is_none() && prev_short > min_idx {
+        if chosen.is_none() && prev_short != 0 {
             // 3. Check short (5-byte) hash match at pos.
             let cand_short = (prev_short - 1) as usize;
-            debug_assert!(cand_short < pos);
-            if load_u32(data, cand_short) == word as u32 {
+            if cand_short >= min_pos
+                && cand_short < pos
+                && load_u32(data, cand_short) == word as u32
+            {
                 let pos1 = pos + 1;
                 let word1 = load_u64(data, pos1);
                 let h_long1 = hash_long(word1, long_shift);
                 // SAFETY: `h_long1 < long_table.len()`.
                 let prev_long1 = unsafe { *long_table.get_unchecked(h_long1) };
                 unsafe { *long_table.get_unchecked_mut(h_long1) = (pos1 + 1) as u32 };
-                let min_idx1 = pos1.saturating_sub(window_size) as u32;
-                if prev_long1 > min_idx1 {
+                let min_pos1 = pos1.saturating_sub(window_size);
+                if prev_long1 != 0 {
                     let cand_long1 = (prev_long1 - 1) as usize;
-                    debug_assert!(cand_long1 < pos1);
-                    if load_u32(data, cand_long1) == word1 as u32 {
+                    if cand_long1 >= min_pos1
+                        && cand_long1 < pos1
+                        && load_u32(data, cand_long1) == word1 as u32
+                    {
                         chosen = Some((pos1, cand_long1));
                     }
                 }
@@ -3256,8 +3296,10 @@ fn parse_ranges_dfast_impl<const MIN_MATCH: usize>(
         }
 
         if let Some((mut m_pos, mut m_cand)) = chosen {
+            let orig_pos = m_pos;
             while m_pos > lit_start
                 && m_cand > 0
+                && (orig_pos - m_pos) + 4 < max_match
                 // SAFETY: `0 < m_cand < m_pos <= pos + 1 < data.len()`.
                 && unsafe { *data.get_unchecked(m_pos - 1) == *data.get_unchecked(m_cand - 1) }
             {

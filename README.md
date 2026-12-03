@@ -30,7 +30,7 @@ zstd_rs = "0.1"
 ```rust
 use zstd_rs::{compress, decompress};
 
-fn main() -> zstd_rs::error::Result<()> {
+fn main() -> zstd_rs::Result<()> {
     let original = b"Hello, world! Pure-Rust Zstandard compression.";
     let compressed = compress(original, 3)?;
     let decompressed = decompress(&compressed)?;
@@ -46,7 +46,7 @@ Reuse internal match-finder tables and scratch buffers across calls to avoid per
 ```rust
 use zstd_rs::{Compressor, Decompressor};
 
-fn main() -> zstd_rs::error::Result<()> {
+fn main() -> zstd_rs::Result<()> {
     let mut comp = Compressor::new();
     let mut decomp = Decompressor::new();
     let mut compressed = Vec::new();
@@ -94,7 +94,7 @@ fn main() -> std::io::Result<()> {
 ```rust
 use zstd_rs::{Dictionary, compress_with_dict, decompress_with_dict};
 
-fn main() -> zstd_rs::error::Result<()> {
+fn main() -> zstd_rs::Result<()> {
     // Accepts either raw prefix bytes or a formatted RFC 8878 §5 dictionary (`zstd --train`).
     let dict = Dictionary::parse(b"{\"service\":\"billing\",\"region\":\"us-east-1\",\"status\":")?;
     let record = b"{\"service\":\"billing\",\"region\":\"us-east-1\",\"status\":\"ok\"}";
@@ -111,7 +111,7 @@ fn main() -> zstd_rs::error::Result<()> {
 ```rust
 use zstd_rs::{CompressOptions, Compressor, decompress};
 
-fn main() -> zstd_rs::error::Result<()> {
+fn main() -> zstd_rs::Result<()> {
     let payload = b"repeated block data for fast and parallel zstd compression! ".repeat(8192);
     let mut comp = Compressor::new();
 
@@ -140,7 +140,7 @@ Protect against zip bombs or oversized untrusted frames:
 use zstd_rs::{compress, decompress_with_limit};
 use zstd_rs::error::ZstdError;
 
-fn main() -> zstd_rs::error::Result<()> {
+fn main() -> zstd_rs::Result<()> {
     let bomb = compress(&vec![0u8; 256 * 1024], 3)?;
     let err = decompress_with_limit(&bomb, 4096).unwrap_err();
     assert!(matches!(err, ZstdError::SizeLimit(_)));

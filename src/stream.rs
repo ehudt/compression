@@ -4,7 +4,8 @@
 //! - Configuration builders: [`CompressOptions`] and [`DecompressOptions`].
 //! - Low-level buffer-to-buffer streaming codecs with bounded sliding-window memory:
 //!   [`StreamEncoder`] and [`StreamDecoder`].
-//! - Ergonomic `std::io` adapters: [`Encoder`], [`AutoFinishEncoder`], and [`Decoder`].
+//! - Ergonomic `std::io` adapters (when the `std` feature is enabled): `Encoder`,
+//!   `AutoFinishEncoder`, and `Decoder`.
 
 use crate::decoder::sequences::DecoderFseTables;
 use crate::decoder::{DecodeLimits, decode_block_with_dict_and_limits};
@@ -27,23 +28,25 @@ use std::io::{self, Read, Write};
 #[cfg(feature = "std")]
 const IO_BUF_SIZE: usize = 64 * 1024;
 
-/// Builder configuring Zstandard compression for [`StreamEncoder`], [`Encoder`],
+/// Hard upper bound on worker threads spawned for multi-threaded compression.
+#[cfg(feature = "std")]
+pub(crate) const MAX_WORKERS: usize = 64;
+
+/// Builder configuring Zstandard compression for [`StreamEncoder`], `Encoder` (`std`),
 /// and [`crate::Compressor::compress_with_options`].
 ///
 /// # Example
 ///
 /// ```rust
-/// use std::io::Write;
-/// use zstd_rs::{CompressOptions, Encoder, decompress};
+/// use zstd_rs::{CompressOptions, Compressor, decompress};
 ///
 /// let opts = CompressOptions::new()
 ///     .level(5)
 ///     .content_checksum(true)
 ///     .window_log(18);
 ///
-/// let mut encoder = Encoder::with_options(Vec::new(), opts).unwrap();
-/// encoder.write_all(b"hello streaming zstd!").unwrap();
-/// let compressed = encoder.finish().unwrap();
+/// let mut comp = Compressor::new();
+/// let compressed = comp.compress_with_options(b"hello streaming zstd!", &opts).unwrap();
 /// assert_eq!(decompress(&compressed).unwrap(), b"hello streaming zstd!");
 /// ```
 #[derive(Debug, Clone)]
@@ -51,7 +54,7 @@ pub struct CompressOptions {
     level: i32,
     content_checksum: bool,
     pledged_src_size: Option<u64>,
-    window_log: Option<usize>,
+    window_log: Option<u8>,
     dictionary: Option<Dictionary>,
     long_distance_matching: bool,
     #[cfg(feature = "std")]
@@ -67,7 +70,7 @@ impl Default for CompressOptions {
 impl CompressOptions {
     /// Create default compression options (`level = 3`, `content_checksum = true`,
     /// no pledged source size, level-default `window_log`, no dictionary,
-    /// `long_distance_matching = false`, `workers = 1`).
+    /// `long_distance_matching = false`, and `workers = 1` when `std` is enabled).
     pub fn new() -> Self {
         Self {
             level: 3,
@@ -96,6 +99,9 @@ impl CompressOptions {
     /// Declare the exact uncompressed input size in the frame header (`Frame_Content_Size`).
     ///
     /// When set, the encoder verifies that the total compressed input equals `size` bytes.
+    /// Note that when multi-threaded compression (`workers > 1`) splits input into multiple
+    /// concatenated RFC 8878 frames, `pledged_src_size` validates cumulative input length
+    /// across the stream while each emitted sub-frame records its own chunk size.
     pub fn pledged_src_size(mut self, size: u64) -> Self {
         self.pledged_src_size = Some(size);
         self
@@ -106,7 +112,7 @@ impl CompressOptions {
     /// When unset, the level's default window log is used (automatically raised if needed
     /// to cover a supplied dictionary, or raised to `27` / 128 MiB when
     /// [`long_distance_matching`](Self::long_distance_matching) is enabled).
-    pub fn window_log(mut self, window_log: usize) -> Self {
+    pub fn window_log(mut self, window_log: u8) -> Self {
         self.window_log = Some(window_log);
         self
     }
@@ -131,8 +137,8 @@ impl CompressOptions {
     ///
     /// - `1` runs single-threaded (default).
     /// - `0` auto-detects available CPU parallelism via `std::thread::available_parallelism`.
-    /// - `n >= 2` uses up to `n` worker threads via `std::thread::scope` with bounded memory,
-    ///   emitting standard RFC 8878 concatenated zstd frames.
+    /// - `n >= 2` uses up to `min(n, 64)` worker threads via `std::thread::scope` with bounded
+    ///   memory, emitting standard RFC 8878 concatenated zstd frames.
     #[cfg(feature = "std")]
     pub fn workers(mut self, workers: usize) -> Self {
         self.workers = workers;
@@ -155,7 +161,7 @@ impl CompressOptions {
     }
 
     /// Return the explicit window log override, if any.
-    pub fn get_window_log(&self) -> Option<usize> {
+    pub fn get_window_log(&self) -> Option<u8> {
         self.window_log
     }
 
@@ -175,13 +181,14 @@ impl CompressOptions {
         self.workers
     }
 
-    /// Resolve the effective worker count (`>= 1`).
+    /// Resolve the effective worker count (`1..=MAX_WORKERS`).
     #[cfg(feature = "std")]
     pub(crate) fn resolve_workers(&self) -> usize {
-        match self.workers {
+        let raw = match self.workers {
             0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
             n => n,
-        }
+        };
+        raw.clamp(1, MAX_WORKERS)
     }
 
     /// Resolve and validate `MatchConfig` for these options.
@@ -192,10 +199,10 @@ impl CompressOptions {
             if wl < 10 {
                 return Err(ZstdError::CorruptData("window_log must be at least 10"));
             }
-            if wl > MAX_WINDOW_LOG as usize {
-                return Err(ZstdError::WindowTooLarge(1u64 << wl.min(63)));
+            if wl > MAX_WINDOW_LOG {
+                return Err(ZstdError::WindowTooLarge(1u64 << (wl.min(63) as u32)));
             }
-            cfg.window_log = wl;
+            cfg.window_log = wl as usize;
         } else {
             if self.long_distance_matching {
                 cfg.window_log = cfg.window_log.max(DEFAULT_MAX_WINDOW_LOG as usize);
@@ -214,23 +221,21 @@ impl CompressOptions {
     }
 }
 
-/// Builder configuring Zstandard decompression for [`StreamDecoder`], [`Decoder`],
+/// Builder configuring Zstandard decompression for [`StreamDecoder`], `Decoder` (`std`),
 /// and [`crate::Decompressor::decompress_with_options`].
 ///
 /// # Example
 ///
 /// ```rust
-/// use std::io::Read;
-/// use zstd_rs::{DecompressOptions, Decoder, compress};
+/// use zstd_rs::{DecompressOptions, Decompressor, compress};
 ///
 /// let compressed = compress(b"bounded streaming decode", 3).unwrap();
 /// let opts = DecompressOptions::new()
 ///     .max_window_log(22)
 ///     .max_output_size(1024);
 ///
-/// let mut decoder = Decoder::with_options(&compressed[..], opts);
-/// let mut out = Vec::new();
-/// decoder.read_to_end(&mut out).unwrap();
+/// let mut decomp = Decompressor::new();
+/// let out = decomp.decompress_with_options(&compressed, &opts).unwrap();
 /// assert_eq!(out, b"bounded streaming decode");
 /// ```
 #[derive(Debug, Clone)]
@@ -302,12 +307,6 @@ pub struct StreamProgress {
 
 // ── Low-level Streaming Encoder ──────────────────────────────────────────────
 
-/// Low-level buffer-to-buffer Zstandard streaming encoder with bounded sliding-window memory.
-///
-/// Accepts arbitrary input chunks via [`compress_chunk`](Self::compress_chunk), emits valid
-/// zstd blocks (up to `min(window_size, 128 KiB)`) incrementally while keeping cross-block
-/// match history bounded to `O(window_size)`, and supports explicit [`flush`](Self::flush)
-/// and [`finish`](Self::finish).
 #[cfg(feature = "std")]
 struct ParallelStreamState {
     workers: usize,
@@ -318,6 +317,12 @@ struct ParallelStreamState {
     emitted_any: bool,
 }
 
+/// Low-level buffer-to-buffer Zstandard streaming encoder with bounded sliding-window memory.
+///
+/// Accepts arbitrary input chunks via [`compress_chunk`](Self::compress_chunk), emits valid
+/// zstd blocks (up to `min(window_size, 128 KiB)`) incrementally while keeping cross-block
+/// match history bounded to `O(window_size)`, and supports explicit [`flush`](Self::flush)
+/// and [`finish`](Self::finish).
 pub struct StreamEncoder {
     cfg: MatchConfig,
     window_size: usize,
@@ -575,7 +580,8 @@ impl StreamEncoder {
         })
     }
 
-    /// Flush any buffered uncompressed input as a complete non-final zstd block and drain
+    /// Flush any buffered uncompressed input as a complete non-final zstd block (or as complete
+    /// concatenated zstd frame(s) when multi-threaded `workers > 1` is enabled) and drain
     /// compressed bytes into `output`.
     ///
     /// Call repeatedly while [`pending_output_len`](Self::pending_output_len) `> 0` if `output`
@@ -956,9 +962,32 @@ pub struct StreamDecoder {
     total_output_bytes: u64,
 }
 
+impl core::fmt::Debug for StreamEncoder {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StreamEncoder")
+            .field("window_size", &self.window_size)
+            .field("total_input_bytes", &self.total_input_bytes)
+            .field("pending_output_len", &self.pending_output_len())
+            .field("finalized", &self.finalized)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for StreamDecoder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl core::fmt::Debug for StreamDecoder {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StreamDecoder")
+            .field("max_window_log", &self.max_window_log)
+            .field("max_output_size", &self.max_output_size)
+            .field("total_output_bytes", &self.total_output_bytes)
+            .field("pending_output_len", &self.pending_output_len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -1583,14 +1612,35 @@ mod io_adapters {
     ///
     /// assert_eq!(decompress(&compressed).unwrap(), b"streaming zstd compression!");
     /// ```
-    pub struct Encoder<W: Write> {
+    pub struct Encoder<W> {
         writer: W,
         stream: StreamEncoder,
         out_buf: Vec<u8>,
     }
 
+    impl<W: core::fmt::Debug> core::fmt::Debug for Encoder<W> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("Encoder")
+                .field("writer", &self.writer)
+                .field("stream", &self.stream)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl<W> Encoder<W> {
+        /// Borrow the underlying writer.
+        pub fn get_ref(&self) -> &W {
+            &self.writer
+        }
+
+        /// Mutably borrow the underlying writer.
+        pub fn get_mut(&mut self) -> &mut W {
+            &mut self.writer
+        }
+    }
+
     impl<W: Write> Encoder<W> {
-        /// Create a new streaming encoder writing compressed data to `writer` at `level` (`1..=22`).
+        /// Create a new streaming encoder writing compressed data to `writer` at `level` (`-5..=-1` or `1..=22`).
         pub fn new(writer: W, level: i32) -> io::Result<Self> {
             Self::with_options(writer, CompressOptions::new().level(level))
         }
@@ -1603,16 +1653,6 @@ mod io_adapters {
                 stream,
                 out_buf: vec![0u8; IO_BUF_SIZE],
             })
-        }
-
-        /// Borrow the underlying writer.
-        pub fn get_ref(&self) -> &W {
-            &self.writer
-        }
-
-        /// Mutably borrow the underlying writer.
-        pub fn get_mut(&mut self) -> &mut W {
-            &mut self.writer
         }
 
         /// Finalize the zstd frame, flush the underlying writer, and return it.
@@ -1688,6 +1728,14 @@ mod io_adapters {
         encoder: Option<Encoder<W>>,
     }
 
+    impl<W: Write + core::fmt::Debug> core::fmt::Debug for AutoFinishEncoder<W> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("AutoFinishEncoder")
+                .field("encoder", &self.encoder)
+                .finish()
+        }
+    }
+
     impl<W: Write> AutoFinishEncoder<W> {
         /// Borrow the underlying writer.
         pub fn get_ref(&self) -> &W {
@@ -1755,13 +1803,40 @@ mod io_adapters {
     /// decoder.read_to_string(&mut out).unwrap();
     /// assert_eq!(out, "hello from Decoder<R>!");
     /// ```
-    pub struct Decoder<R: Read> {
+    pub struct Decoder<R> {
         reader: R,
         stream: StreamDecoder,
         in_buf: Vec<u8>,
         in_pos: usize,
         in_len: usize,
         eof_reached: bool,
+    }
+
+    impl<R: core::fmt::Debug> core::fmt::Debug for Decoder<R> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("Decoder")
+                .field("reader", &self.reader)
+                .field("stream", &self.stream)
+                .field("eof_reached", &self.eof_reached)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl<R> Decoder<R> {
+        /// Borrow the underlying reader.
+        pub fn get_ref(&self) -> &R {
+            &self.reader
+        }
+
+        /// Mutably borrow the underlying reader.
+        pub fn get_mut(&mut self) -> &mut R {
+            &mut self.reader
+        }
+
+        /// Consume this decoder and return the underlying reader.
+        pub fn into_inner(self) -> R {
+            self.reader
+        }
     }
 
     impl<R: Read> Decoder<R> {
@@ -1780,21 +1855,6 @@ mod io_adapters {
                 in_len: 0,
                 eof_reached: false,
             }
-        }
-
-        /// Borrow the underlying reader.
-        pub fn get_ref(&self) -> &R {
-            &self.reader
-        }
-
-        /// Mutably borrow the underlying reader.
-        pub fn get_mut(&mut self) -> &mut R {
-            &mut self.reader
-        }
-
-        /// Consume this decoder and return the underlying reader.
-        pub fn into_inner(self) -> R {
-            self.reader
         }
     }
 

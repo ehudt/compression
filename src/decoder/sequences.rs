@@ -39,10 +39,29 @@ pub struct SeqFseTable {
 
 impl SeqFseTable {
     fn from_fse_table(src: &FseDecodeTable, ty: TableType) -> Result<Self> {
-        let table_size = src.table.len();
+        let max_log = match ty {
+            TableType::LiteralLength | TableType::MatchLength => 9,
+            TableType::Offset => 8,
+        };
+        if src.accuracy_log > max_log {
+            return Err(ZstdError::SequenceError("FSE accuracy_log exceeds maximum"));
+        }
+        let table_size = 1usize << src.accuracy_log;
+        if src.table.len() != table_size {
+            return Err(ZstdError::SequenceError(
+                "FSE table length does not match accuracy_log",
+            ));
+        }
         let mut table = Vec::with_capacity(table_size);
         for entry in &src.table {
-            let max_next = entry.base_line as usize + (1usize << entry.num_bits);
+            if entry.num_bits > src.accuracy_log {
+                return Err(ZstdError::SequenceError(
+                    "FSE entry num_bits exceeds accuracy_log",
+                ));
+            }
+            let max_next = (entry.base_line as usize)
+                .checked_add(1usize << entry.num_bits)
+                .ok_or(ZstdError::SequenceError("FSE table transition overflow"))?;
             if max_next > table_size {
                 return Err(ZstdError::SequenceError(
                     "FSE table transition out of bounds",
@@ -532,7 +551,11 @@ fn decode_and_execute_sequences_inner<const HAS_DICT_OR_OFFSET: bool>(
     single_segment: bool,
     output: &mut Vec<u8>,
 ) -> Result<()> {
-    debug_assert!(output.len() >= frame_start_out);
+    if output.len() < frame_start_out {
+        return Err(ZstdError::CorruptData(
+            "frame_start_out exceeds output length",
+        ));
+    }
     let block_start_len = output.len();
     let block_cap_len = block_start_len.saturating_add(limits.block_max_size);
     let max_out_len = match limits.max_output_size {

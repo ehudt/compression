@@ -1813,3 +1813,146 @@ fn multithreaded_compression_roundtrip_streaming_and_speedup() {
         }
     }
 }
+
+#[test]
+fn test_review_regressions_api_and_safety() {
+    use std::io::Write;
+    use zstd_rs::decoder::DecodeLimits;
+    use zstd_rs::decoder::sequences::{
+        DecoderFseTables, SavedFseTable, decode_and_execute_sequences_with_dict,
+    };
+    use zstd_rs::fse::{FseDecodeEntry, FseDecodeTable};
+    use zstd_rs::{
+        CompressOptions, Compressor, Decoder, DecompressOptions, Decompressor, Encoder, MAGIC,
+        StreamDecoder, StreamEncoder, ZstdError, compress_bound, decompress,
+    };
+
+    // 1. Root MAGIC re-export and saturating compress_bound
+    assert_eq!(MAGIC, 0xFD2F_B528);
+    assert_eq!(compress_bound(usize::MAX), usize::MAX);
+
+    // 2. ZstdError derives Clone, PartialEq, Eq
+    let e1 = ZstdError::InvalidLevel(99);
+    let e2 = e1.clone();
+    assert_eq!(e1, e2);
+    assert_ne!(e1, ZstdError::UnexpectedEof);
+
+    // 3. Debug impls on all public stateful codecs
+    let comp = Compressor::new();
+    let decomp = Decompressor::new();
+    let s_enc = StreamEncoder::new(3).unwrap();
+    let s_dec = StreamDecoder::new();
+    let io_enc = Encoder::new(Vec::new(), 3).unwrap();
+    let io_dec = Decoder::new(&[][..]);
+    assert!(format!("{comp:?}").contains("Compressor"));
+    assert!(format!("{decomp:?}").contains("Decompressor"));
+    assert!(format!("{s_enc:?}").contains("StreamEncoder"));
+    assert!(format!("{s_dec:?}").contains("StreamDecoder"));
+    assert!(format!("{io_enc:?}").contains("Encoder"));
+    assert!(format!("{io_dec:?}").contains("Decoder"));
+    let auto_enc = io_enc.auto_finish();
+    assert!(format!("{auto_enc:?}").contains("AutoFinishEncoder"));
+    drop(auto_enc);
+
+    // 4. Uncapped workers(usize::MAX) is safely clamped (no OS thread exhaustion)
+    let payload = b"clamped parallel workers test payload! ".repeat(20_000);
+    let mut comp = Compressor::new();
+    let mt_max = comp
+        .compress_with_options(
+            &payload,
+            &CompressOptions::new().level(1).workers(usize::MAX),
+        )
+        .unwrap();
+    assert_eq!(decompress(&mt_max).unwrap(), payload);
+
+    // 5. LDM on tiny inputs (< 64 bytes and < 4096 bytes) round-trips cleanly without huge allocs
+    for len in [0usize, 1, 16, 63, 64, 512, 4095, 4096] {
+        let tiny: Vec<u8> = (0..len).map(|i| (i * 31) as u8).collect();
+        let c = comp
+            .compress_with_options(
+                &tiny,
+                &CompressOptions::new().level(3).long_distance_matching(true),
+            )
+            .unwrap();
+        assert_eq!(decompress(&c).unwrap(), tiny);
+
+        let mut enc = Encoder::with_options(
+            Vec::new(),
+            CompressOptions::new().level(3).long_distance_matching(true),
+        )
+        .unwrap();
+        enc.write_all(&tiny).unwrap();
+        let cs = enc.finish().unwrap();
+        assert_eq!(decompress(&cs).unwrap(), tiny);
+    }
+
+    // 6. decode_and_execute_sequences_with_dict rejects frame_start_out > output.len()
+    let mut out = Vec::new();
+    let mut rep = [1usize, 4, 8];
+    let mut prev = DecoderFseTables::default();
+    let err = decode_and_execute_sequences_with_dict(
+        &[0x00],
+        &[],
+        &mut rep,
+        &mut prev,
+        DecodeLimits::default(),
+        &[],
+        10,
+        false,
+        &mut out,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ZstdError::CorruptData("frame_start_out exceeds output length")
+    );
+
+    // 7. SavedFseTable rejects crafted FseDecodeTable with invalid accuracy_log / len / num_bits
+    let bad_acc = FseDecodeTable {
+        accuracy_log: 9,
+        table: vec![
+            FseDecodeEntry {
+                symbol: 0,
+                num_bits: 0,
+                base_line: 0,
+                next_state: 0,
+            };
+            512
+        ],
+    };
+    assert!(SavedFseTable::from_of_decode(&bad_acc).is_err());
+
+    let bad_len = FseDecodeTable {
+        accuracy_log: 5,
+        table: vec![
+            FseDecodeEntry {
+                symbol: 0,
+                num_bits: 0,
+                base_line: 0,
+                next_state: 0,
+            };
+            16
+        ],
+    };
+    assert!(SavedFseTable::from_ll_decode(&bad_len).is_err());
+
+    let bad_nbits = FseDecodeTable {
+        accuracy_log: 5,
+        table: vec![
+            FseDecodeEntry {
+                symbol: 0,
+                num_bits: 6,
+                base_line: 0,
+                next_state: 0,
+            };
+            32
+        ],
+    };
+    assert!(SavedFseTable::from_ml_decode(&bad_nbits).is_err());
+
+    // 8. DecompressOptions::max_window_log and CompressOptions::window_log both use u8
+    let c_opts = CompressOptions::new().window_log(16u8);
+    let d_opts = DecompressOptions::new().max_window_log(16u8);
+    assert_eq!(c_opts.get_window_log(), Some(16u8));
+    assert_eq!(d_opts.get_max_window_log(), 16u8);
+}
