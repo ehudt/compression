@@ -12,3 +12,4 @@
 /fuzz/target/
 /fuzz/artifacts/
 /fuzz/corpus/
+/benches/c_zstd_compare/target/

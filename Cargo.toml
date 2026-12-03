@@ -16,6 +16,7 @@ exclude = [
     ".github/",
     "AGENTS.md",
     "CLAUDE.md",
+    "benches/c_zstd_compare/",
     "campaigns.tsv",
     "docs/",
     "fuzz/",

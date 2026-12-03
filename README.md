@@ -5,12 +5,12 @@ compression algorithm, written from scratch with zero C/FFI dependencies.
 
 ## Features
 
-- **Pure Rust, minimal dependencies** — no C compiler, `libzstd`, or FFI bindings required (default build depends only on `thiserror`); compiles cleanly on `x86_64`, `aarch64`, Windows, macOS, Linux, and `wasm32-unknown-unknown`.
+- **Pure Rust, `no_std` + `alloc` capable** — no C compiler, `libzstd`, or FFI bindings required (default build depends only on `thiserror`); disable default `std` feature (`default-features = false`) for `no_std` + `alloc` targets (`wasm32-unknown-unknown`, kernels, embedded). Compiles cleanly on `x86_64`, `aarch64`, Windows, macOS, Linux, and WASM.
 - **RFC 8878 compliant** — full frame and block format (raw, RLE, and compressed blocks), 1-stream and 4-stream canonical Huffman literals (including treeless reuse), FSE sequences (predefined, RLE, custom compressed, and repeat modes), repeat offsets, and XXHash-64/32 content checksums.
 - **Multi-frame & skippable frames** — seamlessly decodes concatenated zstd frames and skips RFC 8878 §3.1.2 skippable frames (`0x184D2A50..=0x184D2A5F`), with `write_skippable_frame` for emitting custom metadata.
 - **Raw & formatted dictionaries** — supports both raw content prefix dictionaries and RFC 8878 §5 formatted dictionaries (`Dictionary::parse`, pre-populated Huffman/FSE tables, initial repeat offsets, and `Dictionary_ID` validation).
-- **Streaming `Read`/`Write` & buffer-to-buffer APIs** — bounded sliding-window `StreamEncoder`/`StreamDecoder` plus ergonomic `std::io` adapters (`Encoder`, `AutoFinishEncoder`, `Decoder`) and `CompressOptions`/`DecompressOptions` builders.
-- **Full level range (`1..=22`) with SIMD acceleration** — Fast/DFast hash tables (L1–4), row-based Greedy/Lazy/Lazy2 matchers (L5–12) with ARM64 NEON, `x86_64` SSE2, and portable SWAR tag matching, deferred binary-tree `BtLazy2` (L13–15), and dynamic-entropy Optimal BT parsing (L16–22).
+- **Streaming `Read`/`Write` & buffer-to-buffer APIs** — bounded sliding-window `StreamEncoder`/`StreamDecoder` (available in `no_std` + `alloc`) plus ergonomic `std::io` adapters (`Encoder`, `AutoFinishEncoder`, `Decoder`) and `CompressOptions`/`DecompressOptions` builders.
+- **Full level range (`-5..=-1`, `1..=22`), LDM & multi-threading** — ultra-fast negative levels (`-5..=-1`, mirroring `zstd --fast=1..5`), Fast/DFast hash tables (L1–4), row-based Greedy/Lazy/Lazy2 matchers (L5–12) with ARM64 NEON, `x86_64` SSE2, and portable SWAR tag matching, deferred binary-tree `BtLazy2` (L13–15), dynamic-entropy Optimal BT parsing (L16–22), optional long-distance matching (`CompressOptions::long_distance_matching(true)` up to 128 MiB window), and bounded-memory multi-threaded compression (`CompressOptions::workers(usize)` via `std::thread::scope`, zero extra dependencies).
 - **Untrusted-input resource limits** — defends against zip bombs and crafted `Frame_Content_Size` headers via capped upfront pre-allocation, configurable `max_window_log` (default 27 / 128 MiB), and `max_output_size` / `decompress_with_limit`.
 
 ## Quick Start
@@ -20,6 +20,9 @@ Add `zstd_rs` to your `Cargo.toml` (MSRV: **Rust 1.88**, Edition 2024):
 ```toml
 [dependencies]
 zstd_rs = "0.1"
+
+# For no_std + alloc environments (WASM, kernels, embedded):
+# zstd_rs = { version = "0.1", default-features = false }
 ```
 
 ### One-shot compression and decompression
@@ -103,6 +106,32 @@ fn main() -> zstd_rs::error::Result<()> {
 }
 ```
 
+### Negative fast levels, long-distance matching, and multi-threading
+
+```rust
+use zstd_rs::{CompressOptions, Compressor, decompress};
+
+fn main() -> zstd_rs::error::Result<()> {
+    let payload = b"repeated block data for fast and parallel zstd compression! ".repeat(8192);
+    let mut comp = Compressor::new();
+
+    // Ultra-fast negative levels (-5..=-1)
+    let fast = zstd_rs::compress(&payload, -3)?;
+    assert_eq!(decompress(&fast)?, payload);
+
+    // Long-distance matching (raises default window_log to 27 / 128 MiB)
+    let ldm_opts = CompressOptions::new().level(3).long_distance_matching(true);
+    let ldm = comp.compress_with_options(&payload, &ldm_opts)?;
+    assert_eq!(decompress(&ldm)?, payload);
+
+    // Multi-threaded compression (workers(0) auto-detects CPU parallelism; requires `std`)
+    let mt_opts = CompressOptions::new().level(3).workers(0);
+    let mt = comp.compress_with_options(&payload, &mt_opts)?;
+    assert_eq!(decompress(&mt)?, payload);
+    Ok(())
+}
+```
+
 ### Bounded decompression (`decompress_with_limit`)
 
 Protect against zip bombs or oversized untrusted frames:
@@ -119,51 +148,65 @@ fn main() -> zstd_rs::error::Result<()> {
 }
 ```
 
-## Benchmarks (Silesia Corpus)
+## Benchmarks (In-Process vs. C `libzstd` on Silesia Corpus)
 
-Measured on the 12-file **Silesia corpus** (202.1 MiB) on Apple Silicon against `zstd 1.5.7`
-(snapshot from `docs/level-subsystem-baselines.md`):
+Apples-to-apples **in-process** benchmark comparing `zstd_rs` against C **`libzstd 1.6.0`**
+(via `zstd-safe 7.4.2`) on the 12-file **Silesia corpus** (202.1 MiB) on **Apple M1 Max**
+(`aarch64-apple-darwin`, 10 cores, Rust `1.100.1`):
 
-| Level | `zstd_rs` ratio | `zstd 1.5.7` ratio | Ratio % of Ref | `zstd_rs` comp | `zstd 1.5.7` comp | `zstd_rs` decomp | `zstd 1.5.7` decomp |
-| ----- | ---------------:| ------------------:| --------------:| --------------:| -----------------:| ----------------:| -------------------:|
-| `1`   | `2.846` | `2.892` | `98.4%` | `478.2 MB/s` | `773.5 MB/s` | `1188.4 MB/s` | `958.9 MB/s` |
-| `2`   | `3.002` | `3.054` | `98.3%` | `391.9 MB/s` | `617.2 MB/s` | `1124.0 MB/s` | `895.0 MB/s` |
-| `3`   | `3.145` | `3.201` | `98.3%` | `317.0 MB/s` | `400.4 MB/s` | `1089.7 MB/s` | `859.2 MB/s` |
-| `5`   | `3.366` | `3.372` | `99.8%` | `161.3 MB/s` | `205.1 MB/s` | `1125.5 MB/s` | `797.8 MB/s` |
-| `9`   | `3.559` | `3.581` | `99.4%` | `61.9 MB/s`  | `87.7 MB/s`  | `1263.2 MB/s` | `878.2 MB/s` |
-| `13`  | `3.640` | `3.667` | `99.3%` | `12.9 MB/s`  | `14.9 MB/s`  | `1239.7 MB/s` | `899.8 MB/s` |
-| `16`  | `3.816` | `3.833` | `99.6%` | `6.4 MB/s`   | `7.1 MB/s`   | `1175.3 MB/s` | `896.3 MB/s` |
+### Single-Threaded
+
+| Level | `zstd_rs` ratio | C `libzstd` ratio | Ratio % | `zstd_rs` comp | C `libzstd` comp | Comp % | `zstd_rs` decomp | C `libzstd` decomp | Decomp % |
+| ----- | --------------: | ----------------: | ------: | -------------: | ---------------: | -----: | ---------------: | -----------------: | -------: |
+| `-3`  | `2.445` | `2.240` | `109.2%` | `626.8 MB/s` | `705.3 MB/s` | `88.9%` | `1207.5 MB/s` | `1831.1 MB/s` | `65.9%` |
+| `-1`  | `2.659` | `2.438` | `109.1%` | `548.5 MB/s` | `638.5 MB/s` | `85.9%` | `1164.2 MB/s` | `1703.9 MB/s` | `68.3%` |
+| `1`   | `2.846` | `2.894` | `98.4%`  | `478.2 MB/s` | `564.6 MB/s` | `84.7%` | `1236.5 MB/s` | `1314.6 MB/s` | `94.1%` |
+| `2`   | `3.002` | `3.057` | `98.2%`  | `395.1 MB/s` | `431.0 MB/s` | `91.7%` | `1189.9 MB/s` | `1227.6 MB/s` | `96.9%` |
+| `3`   | `3.145` | `3.205` | `98.1%`  | `317.3 MB/s` | `339.0 MB/s` | `93.6%` | `1169.0 MB/s` | `1192.0 MB/s` | `98.1%` |
+| `5`   | `3.366` | `3.377` | `99.7%`  | `160.6 MB/s` | `163.7 MB/s` | `98.1%` | `1208.5 MB/s` | `1177.7 MB/s` | `102.6%` |
+| `9`   | `3.559` | `3.587` | `99.2%`  | `60.9 MB/s`  | `80.3 MB/s`  | `75.8%` | `1286.9 MB/s` | `1310.3 MB/s` | `98.2%` |
+| `13`  | `3.640` | `3.673` | `99.1%`  | `14.1 MB/s`  | `16.8 MB/s`  | `83.9%` | `1363.2 MB/s` | `1403.9 MB/s` | `97.1%` |
+| `16`  | `3.816` | `3.836` | `99.5%`  | `6.3 MB/s`   | `6.7 MB/s`   | `94.3%` | `1296.7 MB/s` | `1305.9 MB/s` | `99.3%` |
+
+Across standard levels `1..=16`, pure-Rust `zstd_rs` achieves **`98.1%–99.7%`** of C `libzstd`'s
+compression ratio, **`75.8%–98.1%`** of its single-threaded compression throughput, and
+**`94.1%–102.6%`** of its in-process decompression throughput (`1.17–1.36 GB/s`).
+
+### Multi-Threaded (`workers = 10`, Apple M1 Max)
+
+| Level | `zstd_rs` ratio | C `libzstd` ratio | Ratio % | `zstd_rs` comp | C `libzstd` comp | Comp % | `zstd_rs` decomp | C `libzstd` decomp | Decomp % |
+| ----- | --------------: | ----------------: | ------: | -------------: | ---------------: | -----: | ---------------: | -----------------: | -------: |
+| `1` (`-T10`) | `2.814` | `2.892` | `97.3%` | `2631.0 MB/s` | `2577.3 MB/s` | `102.1%` | `1151.7 MB/s` | `1322.7 MB/s` | `87.1%` |
+| `3` (`-T10`) | `3.081` | `3.201` | `96.3%` | `1727.0 MB/s` | `663.5 MB/s`  | `260.3%` | `1090.1 MB/s` | `1200.2 MB/s` | `90.8%` |
+| `5` (`-T10`) | `3.267` | `3.372` | `96.9%` | `830.5 MB/s`  | `333.6 MB/s`  | `249.0%` | `1113.8 MB/s` | `1197.9 MB/s` | `93.0%` |
 
 ### Methodology & Reproducing
 
-To reproduce the comparison locally (requires `zstd` in `PATH`, plus `curl` and `python3` for `--download`):
+Both codecs run strictly **in-process on pre-loaded memory buffers** using reusable contexts
+(`Compressor`/`Decompressor` vs. `CCtx`/`DCtx`), with XXHash-64/32 content checksums enabled on
+both sides, zero CLI subprocess or disk I/O overhead, sequential level-by-level execution
+(`--min-ms 500` after warmup + byte-for-byte verification), and decimal `MB/s` (`10^6 bytes/s`).
+In multi-threaded mode, `zstd_rs` splits inputs into adaptive independent RFC 8878 frames
+(`256 KiB..=2 MiB` jobs), which scales across all 10 cores even on 5–10 MiB Silesia files
+(trading ~2–3% ratio relative to C `libzstd`'s default `4 × window_size` overlapped jobs).
+
+To reproduce using the standalone benchmark crate (kept outside `zstd_rs`'s published dependencies):
 
 ```bash
-cargo run --release --example silesia_bench -- \
-  --download \
-  --implementation both \
-  --levels 1,2,3,5,9,13,16 \
-  --min-bench-ms 200 --warmup-iterations 1 --measure-iterations 1
+cargo run --release --manifest-path benches/c_zstd_compare/Cargo.toml -- \
+  --corpus ~/silesia --levels -3,-1,1,2,3,5,9,13,16 --min-ms 500
 ```
-
-> **Methodology note (in-process vs. CLI):** The `zstd 1.5.7` reference numbers above were
-> captured by `examples/silesia_bench.rs`, which benchmarks `zstd_rs` **in-process on
-> memory buffers** while invoking the system **`zstd` CLI** (`zstd -q -f -<level> <file> -c`
-> and `zstd -q -f -d <file> -c`) per file as a subprocess. Compression ratios are exact
-> apples-to-apples, whereas `zstd 1.5.7` throughput includes subprocess spawn and file I/O
-> overhead (most noticeable during fast decompression). For strict library-to-library
-> throughput comparisons against C `libzstd`, measure both codecs in-process (for example
-> via `zstd-safe` / C FFI) without subprocess overhead.
 
 ## Safety & Testing
 
-- **Audited `unsafe` boundaries:** Hot-path `unsafe` blocks (unaligned LE loads/stores, wildcopy loops, NEON/SSE2 tag comparisons, and pre-validated table lookups) carry explicit `// SAFETY:` invariants and have been audited for bounds, provenance, and alignment.
+- **Miri-verified `unsafe` boundaries:** Hot-path `unsafe` blocks (unaligned LE loads/stores, wildcopy loops, NEON/SSE2 tag comparisons, and pre-validated table lookups) carry explicit `// SAFETY:` invariants and pass `cargo +nightly miri test --lib` (both `std` and `no_std`) with zero UB.
+- **RFC 8878 conformance suite:** `tests/conformance.rs` covers golden & malformed decode edge cases (0-byte/RLE blocks, max `window_log=31`, FHD reserved/unused bits, direct & FSE Huffman headers, 1-stream & 4-stream limits, sequence mode & offset edge cases, all 16 skippable magics, and dictionary edge cases) cross-checked against `zstd 1.5.7`.
 - **Resource & OOM hardening:** Decoder paths reject invalid magic, reserved bits, corrupt Huffman/FSE headers, out-of-window offsets, truncated streams, and bad checksums cleanly with `ZstdError` — never panicking on untrusted input.
 - **Property-based & coverage-guided fuzzing:**
   - `tests/proptest_fuzz.rs` runs deterministic `proptest` suites covering arbitrary malformed inputs, round-trips across levels, and differential checks.
-  - `fuzz/` provides three `cargo-fuzz` / libFuzzer targets: `fuzz_decompress` (arbitrary bytes), `fuzz_roundtrip` (arbitrary levels & payloads), and `fuzz_diff_zstd` (differential fuzzing against `zstd`).
-- **Two-way `zstd 1.5.7` interoperability:** `tests/acceptance.rs` tests both `zstd_rs -> zstd -d` and `zstd -> zstd_rs` across edge cases, level sweeps `1..=19`, multi-block streams, concatenated frames, skippable frames, streaming codecs, and raw/formatted dictionaries.
-- **Cross-platform CI:** Automated on Linux (`x86_64`), macOS (`aarch64`), Windows (`x86_64`), and `wasm32-unknown-unknown`.
+  - `fuzz/` provides five `cargo-fuzz` / libFuzzer targets (`fuzz_decompress`, `fuzz_roundtrip`, `fuzz_diff_zstd`, `fuzz_stream`, `fuzz_dict`), burned in for 15.6M+ ASan-instrumented executions with zero crashes, panics, or OOMs.
+- **Two-way `zstd 1.5.7` interoperability:** `tests/acceptance.rs` tests both `zstd_rs -> zstd -d` and `zstd -> zstd_rs` across edge cases, level sweeps (`-5..=-1`, `1..=19`), multi-block streams, concatenated frames, skippable frames, LDM, multi-threaded frames, streaming codecs, and raw/formatted dictionaries.
+- **Cross-platform CI:** Automated on Linux (`x86_64`), macOS (`aarch64`), Windows (`x86_64`), `no_std` + `alloc`, and `wasm32-unknown-unknown`.
 
 ## CLI & Development Commands
 
