@@ -11,7 +11,7 @@ use crate::decoder::{DecodeLimits, decode_block_with_dict_and_limits};
 use crate::dict::Dictionary;
 use crate::encoder::MatchConfig;
 use crate::encoder::block::{BlockScratch, EncoderFseTables, encode_block_with_scratch};
-use crate::encoder::lz77::MatchFinder;
+use crate::encoder::lz77::{MatchFinder, validate_level};
 use crate::error::{Result, ZstdError};
 use crate::frame::{
     DEFAULT_MAX_WINDOW_LOG, MAGIC, MAX_BLOCK_SIZE, MAX_WINDOW_LOG, SKIPPABLE_MAGIC_END,
@@ -53,6 +53,9 @@ pub struct CompressOptions {
     pledged_src_size: Option<u64>,
     window_log: Option<usize>,
     dictionary: Option<Dictionary>,
+    long_distance_matching: bool,
+    #[cfg(feature = "std")]
+    workers: usize,
 }
 
 impl Default for CompressOptions {
@@ -63,7 +66,8 @@ impl Default for CompressOptions {
 
 impl CompressOptions {
     /// Create default compression options (`level = 3`, `content_checksum = true`,
-    /// no pledged source size, level-default `window_log`, no dictionary).
+    /// no pledged source size, level-default `window_log`, no dictionary,
+    /// `long_distance_matching = false`, `workers = 1`).
     pub fn new() -> Self {
         Self {
             level: 3,
@@ -71,10 +75,13 @@ impl CompressOptions {
             pledged_src_size: None,
             window_log: None,
             dictionary: None,
+            long_distance_matching: false,
+            #[cfg(feature = "std")]
+            workers: 1,
         }
     }
 
-    /// Set the compression level (`1..=22`, default `3`).
+    /// Set the compression level (`-5..=-1` for ultra-fast negative levels or `1..=22`, default `3`).
     pub fn level(mut self, level: i32) -> Self {
         self.level = level;
         self
@@ -97,7 +104,8 @@ impl CompressOptions {
     /// Override the history window log (`10..=31`, i.e. 1 KiB to 2 GiB).
     ///
     /// When unset, the level's default window log is used (automatically raised if needed
-    /// to cover a supplied dictionary).
+    /// to cover a supplied dictionary, or raised to `27` / 128 MiB when
+    /// [`long_distance_matching`](Self::long_distance_matching) is enabled).
     pub fn window_log(mut self, window_log: usize) -> Self {
         self.window_log = Some(window_log);
         self
@@ -106,6 +114,28 @@ impl CompressOptions {
     /// Attach a pre-parsed [`Dictionary`] (raw content or RFC 8878 §5 formatted).
     pub fn dictionary(mut self, dict: Dictionary) -> Self {
         self.dictionary = Some(dict);
+        self
+    }
+
+    /// Enable or disable long-distance matching (`--long`, default `false`).
+    ///
+    /// When enabled, a sparse rolling-hash table searches for long (`>= 64`-byte) matches
+    /// across a wide window (automatically raising default `window_log` to `27` / 128 MiB
+    /// unless overridden via [`window_log`](Self::window_log)).
+    pub fn long_distance_matching(mut self, enabled: bool) -> Self {
+        self.long_distance_matching = enabled;
+        self
+    }
+
+    /// Set the number of worker threads for multi-threaded compression (default `1`).
+    ///
+    /// - `1` runs single-threaded (default).
+    /// - `0` auto-detects available CPU parallelism via `std::thread::available_parallelism`.
+    /// - `n >= 2` uses up to `n` worker threads via `std::thread::scope` with bounded memory,
+    ///   emitting standard RFC 8878 concatenated zstd frames.
+    #[cfg(feature = "std")]
+    pub fn workers(mut self, workers: usize) -> Self {
+        self.workers = workers;
         self
     }
 
@@ -134,11 +164,29 @@ impl CompressOptions {
         self.dictionary.as_ref()
     }
 
+    /// Return whether long-distance matching is enabled.
+    pub fn has_long_distance_matching(&self) -> bool {
+        self.long_distance_matching
+    }
+
+    /// Return the configured worker count (`0` means auto-detect parallelism).
+    #[cfg(feature = "std")]
+    pub fn get_workers(&self) -> usize {
+        self.workers
+    }
+
+    /// Resolve the effective worker count (`>= 1`).
+    #[cfg(feature = "std")]
+    pub(crate) fn resolve_workers(&self) -> usize {
+        match self.workers {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            n => n,
+        }
+    }
+
     /// Resolve and validate `MatchConfig` for these options.
     pub(crate) fn resolve_config(&self) -> Result<MatchConfig> {
-        if !(1..=22).contains(&self.level) {
-            return Err(ZstdError::InvalidLevel(self.level));
-        }
+        validate_level(self.level)?;
         let mut cfg = MatchConfig::for_level(self.level);
         if let Some(wl) = self.window_log {
             if wl < 10 {
@@ -148,13 +196,18 @@ impl CompressOptions {
                 return Err(ZstdError::WindowTooLarge(1u64 << wl.min(63)));
             }
             cfg.window_log = wl;
-        } else if let Some(dict) = &self.dictionary {
-            let dict_len = dict.content().len();
-            if dict_len > (1usize << cfg.window_log) {
-                let needed = dict_len.saturating_sub(1).ilog2() as usize + 1;
-                cfg.window_log = needed
-                    .max(cfg.window_log)
-                    .min(DEFAULT_MAX_WINDOW_LOG as usize);
+        } else {
+            if self.long_distance_matching {
+                cfg.window_log = cfg.window_log.max(DEFAULT_MAX_WINDOW_LOG as usize);
+            }
+            if let Some(dict) = &self.dictionary {
+                let dict_len = dict.content().len();
+                if dict_len > (1usize << cfg.window_log) {
+                    let needed = dict_len.saturating_sub(1).ilog2() as usize + 1;
+                    cfg.window_log = needed
+                        .max(cfg.window_log)
+                        .min(DEFAULT_MAX_WINDOW_LOG as usize);
+                }
             }
         }
         Ok(cfg)
@@ -255,6 +308,16 @@ pub struct StreamProgress {
 /// zstd blocks (up to `min(window_size, 128 KiB)`) incrementally while keeping cross-block
 /// match history bounded to `O(window_size)`, and supports explicit [`flush`](Self::flush)
 /// and [`finish`](Self::finish).
+#[cfg(feature = "std")]
+struct ParallelStreamState {
+    workers: usize,
+    job_size: usize,
+    batch_limit: usize,
+    explicit_window_log: bool,
+    dict: Option<Dictionary>,
+    emitted_any: bool,
+}
+
 pub struct StreamEncoder {
     cfg: MatchConfig,
     window_size: usize,
@@ -263,13 +326,15 @@ pub struct StreamEncoder {
     content_checksum: bool,
     pledged_src_size: Option<u64>,
     dict_id: u32,
+    ldm_enabled: bool,
     header_written: bool,
     finalized: bool,
     failed: bool,
     total_input_bytes: u64,
     hasher: XxHash64,
     /// Sliding window of recent history `[0..block_start]` plus currently accumulating
-    /// uncompressed block `[block_start..history.len()]`.
+    /// uncompressed block `[block_start..history.len()]` (or bounded batch staging buffer
+    /// when multi-threaded streaming is enabled).
     history: Vec<u8>,
     block_start: usize,
     finder: Option<MatchFinder>,
@@ -280,10 +345,12 @@ pub struct StreamEncoder {
     /// Encoded frame/block bytes waiting to be drained into caller output slices.
     pending_out: Vec<u8>,
     pending_out_pos: usize,
+    #[cfg(feature = "std")]
+    parallel: Option<ParallelStreamState>,
 }
 
 impl StreamEncoder {
-    /// Create a new streaming encoder at compression `level` (`1..=22`) with default options.
+    /// Create a new streaming encoder at compression `level` (`-5..=-1` or `1..=22`) with default options.
     pub fn new(level: i32) -> Result<Self> {
         Self::with_options(CompressOptions::new().level(level))
     }
@@ -295,6 +362,30 @@ impl StreamEncoder {
         let block_max_size = window_size.min(MAX_BLOCK_SIZE);
         let compact_slack = window_size.clamp(block_max_size, 1024 * 1024);
         let compact_threshold = window_size.saturating_add(compact_slack);
+        let ldm_enabled = options.long_distance_matching;
+
+        #[cfg(feature = "std")]
+        let parallel = {
+            let workers = options.resolve_workers();
+            if workers > 1 {
+                let job_size = if ldm_enabled {
+                    8 * 1024 * 1024
+                } else {
+                    (1usize << cfg.window_log.min(20)).clamp(512 * 1024, 1024 * 1024)
+                };
+                let batch_limit = workers.min(16).saturating_mul(job_size);
+                Some(ParallelStreamState {
+                    workers,
+                    job_size,
+                    batch_limit,
+                    explicit_window_log: options.window_log.is_some(),
+                    dict: options.dictionary.clone(),
+                    emitted_any: false,
+                })
+            } else {
+                None
+            }
+        };
 
         let dict = options.dictionary.as_ref();
         let dict_id = dict.map_or(0, Dictionary::id);
@@ -310,7 +401,12 @@ impl StreamEncoder {
             };
 
         let mut history = Vec::new();
-        if let Some(dict_content) = dict.map(Dictionary::content)
+        #[cfg(feature = "std")]
+        let seed_history = parallel.is_none();
+        #[cfg(not(feature = "std"))]
+        let seed_history = true;
+        if seed_history
+            && let Some(dict_content) = dict.map(Dictionary::content)
             && !dict_content.is_empty()
         {
             let tail_start = dict_content.len().saturating_sub(window_size);
@@ -326,6 +422,7 @@ impl StreamEncoder {
             content_checksum: options.content_checksum,
             pledged_src_size: options.pledged_src_size,
             dict_id,
+            ldm_enabled,
             header_written: false,
             finalized: false,
             failed: false,
@@ -340,6 +437,8 @@ impl StreamEncoder {
             prev_huff,
             pending_out: Vec::new(),
             pending_out_pos: 0,
+            #[cfg(feature = "std")]
+            parallel,
         })
     }
 
@@ -383,6 +482,51 @@ impl StreamEncoder {
 
         let mut bytes_read = 0usize;
         let mut bytes_written = self.drain_pending(output);
+
+        #[cfg(feature = "std")]
+        if self.parallel.is_some() {
+            while bytes_read < input.len() && self.pending_output_len() == 0 {
+                let batch_limit = self.parallel.as_ref().unwrap().batch_limit;
+                let room = batch_limit - self.history.len();
+                let take = room.min(input.len() - bytes_read);
+                let slice = &input[bytes_read..bytes_read + take];
+
+                let new_total =
+                    self.total_input_bytes
+                        .checked_add(take as u64)
+                        .ok_or_else(|| {
+                            self.failed = true;
+                            ZstdError::SizeLimit(u64::MAX)
+                        })?;
+                if let Some(pledged) = self.pledged_src_size
+                    && new_total > pledged
+                {
+                    self.failed = true;
+                    return Err(ZstdError::CorruptData(
+                        "input size exceeds pledged source size",
+                    ));
+                }
+
+                self.history.extend_from_slice(slice);
+                self.total_input_bytes = new_total;
+                bytes_read += take;
+
+                if self.history.len() >= batch_limit {
+                    if let Err(err) = self.flush_parallel_batch(false) {
+                        self.failed = true;
+                        return Err(err);
+                    }
+                    bytes_written += self.drain_pending(&mut output[bytes_written..]);
+                    if self.pending_output_len() > 0 {
+                        break;
+                    }
+                }
+            }
+            return Ok(StreamProgress {
+                bytes_read,
+                bytes_written,
+            });
+        }
 
         while bytes_read < input.len() && self.pending_output_len() == 0 {
             let buffered_in_block = self.history.len() - self.block_start;
@@ -447,6 +591,17 @@ impl StreamEncoder {
         }
 
         let mut written = self.drain_pending(output);
+        #[cfg(feature = "std")]
+        if self.parallel.is_some() {
+            if self.pending_output_len() == 0 && !self.history.is_empty() {
+                if let Err(err) = self.flush_parallel_batch(false) {
+                    self.failed = true;
+                    return Err(err);
+                }
+                written += self.drain_pending(&mut output[written..]);
+            }
+            return Ok(written);
+        }
         if self.pending_output_len() == 0 && self.history.len() > self.block_start {
             if let Err(err) = self.emit_current_block(false) {
                 self.failed = true;
@@ -478,6 +633,16 @@ impl StreamEncoder {
                     "input size does not match pledged source size",
                 ));
             }
+            #[cfg(feature = "std")]
+            if self.parallel.is_some() {
+                if let Err(err) = self.flush_parallel_batch(true) {
+                    self.failed = true;
+                    return Err(err);
+                }
+                self.finalized = true;
+                written += self.drain_pending(&mut output[written..]);
+                return Ok(written);
+            }
             if let Err(err) = self.emit_current_block(true) {
                 self.failed = true;
                 return Err(err);
@@ -486,6 +651,48 @@ impl StreamEncoder {
             written += self.drain_pending(&mut output[written..]);
         }
         Ok(written)
+    }
+
+    #[cfg(feature = "std")]
+    fn flush_parallel_batch(&mut self, is_final: bool) -> Result<()> {
+        let Some(p) = &mut self.parallel else {
+            return Ok(());
+        };
+        if self.history.is_empty() {
+            if is_final && !p.emitted_any {
+                p.emitted_any = true;
+                crate::frame::compress_chunks_parallel(
+                    &[],
+                    p.job_size,
+                    p.workers,
+                    &self.cfg,
+                    self.content_checksum,
+                    p.dict.as_ref(),
+                    p.explicit_window_log,
+                    self.ldm_enabled,
+                    &mut self.pending_out,
+                )?;
+            }
+            return Ok(());
+        }
+        p.emitted_any = true;
+        let workers = p.workers;
+        let job_size = p.job_size;
+        let explicit_window_log = p.explicit_window_log;
+        let dict = p.dict.as_ref();
+        crate::frame::compress_chunks_parallel(
+            &self.history,
+            job_size,
+            workers,
+            &self.cfg,
+            self.content_checksum,
+            dict,
+            explicit_window_log,
+            self.ldm_enabled,
+            &mut self.pending_out,
+        )?;
+        self.history.clear();
+        Ok(())
     }
 
     fn drain_pending(&mut self, output: &mut [u8]) -> usize {
@@ -591,6 +798,9 @@ impl StreamEncoder {
                         usize::MAX
                     };
                     let mut f = MatchFinder::new_for_size(&self.cfg, size_hint);
+                    if self.ldm_enabled {
+                        f.set_ldm(true, size_hint);
+                    }
                     if pos > 0 {
                         f.load_dict_prefix(&self.history, pos);
                     }

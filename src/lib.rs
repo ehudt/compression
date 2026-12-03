@@ -17,10 +17,11 @@
 //!
 //! ## Compression Levels
 //!
-//! Levels 1–22 are supported (matching zstd conventions):
-//! - **1–3**: Fast, lower compression ratio.
-//! - **4–9**: Balanced speed and ratio.
-//! - **10–19**: High compression ratio.
+//! Levels `-5..=-1` and `1..=22` are supported (matching zstd conventions):
+//! - **-5 to -1**: Ultra-fast accelerated compression (mirrors `zstd --fast=1..5`).
+//! - **1–3**: Fast, balanced speed and compression ratio.
+//! - **4–9**: Medium-high compression ratio.
+//! - **10–19**: High compression ratio (Lazy2 / BT / Optimal DP).
 //! - **20–22**: Ultra compression (slow).
 //!
 //! ## Architecture
@@ -130,13 +131,13 @@ pub use crate::stream::{
     CompressOptions, DecompressOptions, StreamDecoder, StreamEncoder, StreamProgress,
 };
 
-/// Compress `data` at the given level (1–22).
+/// Compress `data` at the given level (`-5..=-1` or `1..=22`).
 ///
 /// Returns a complete zstd frame, compatible with the reference `zstd` tool.
 ///
 /// # Errors
 ///
-/// Returns [`error::ZstdError::InvalidLevel`] if `level` is outside 1–22.
+/// Returns [`error::ZstdError::InvalidLevel`] if `level` is `0`, `< -5`, or `> 22`.
 ///
 /// # Example
 ///

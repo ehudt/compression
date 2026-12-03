@@ -38,7 +38,7 @@ pub enum ZstdError {
     #[error("Window too large: {0} bytes")]
     WindowTooLarge(u64),
 
-    #[error("Invalid level {0}: must be 1-22")]
+    #[error("Invalid level {0}: must be -5..=-1 or 1..=22")]
     InvalidLevel(i32),
 
     #[error("Dictionary ID mismatch: expected {expected:#010x}, got {actual:#010x}")]

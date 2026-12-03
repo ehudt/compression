@@ -71,15 +71,36 @@ impl Default for MatchConfig {
     }
 }
 
+/// Validate a public compression level (`-5..=-1` or `1..=22`).
+#[inline]
+pub(crate) fn validate_level(level: i32) -> crate::error::Result<()> {
+    if (-5..=-1).contains(&level) || (1..=22).contains(&level) {
+        Ok(())
+    } else {
+        Err(crate::error::ZstdError::InvalidLevel(level))
+    }
+}
+
 impl MatchConfig {
-    /// Create a config tuned for a given compression level (1-22).
+    /// Create a config tuned for a given compression level (`-5..=-1` or `1..=22`).
     ///
-    /// Parameters match the reference zstd implementation's `clevels.h` table
-    /// for inputs > 256 KiB. Levels 20-22 use level-19 values.
+    /// - Negative levels (`-5..=-1`) enable ultra-fast accelerated `Strategy::Fast`
+    ///   matching (higher skip step via `target_length`, mirroring `zstd --fast=1..5`).
+    /// - Positive levels (`1..=22`) match the reference zstd implementation's `clevels.h`
+    ///   table for inputs > 256 KiB. Levels 20–22 use level-19 values.
     pub fn for_level(level: i32) -> Self {
-        let level = level.clamp(1, 22);
+        let level = if level < 0 {
+            level.clamp(-5, -1)
+        } else {
+            level.clamp(1, 22)
+        };
         let (window_log, chain_log, hash_log, search_log, min_match, target_length, strategy) =
             match level {
+                -5 => (19, 12, 12, 1, 7, 6, Strategy::Fast),
+                -4 => (19, 12, 13, 1, 7, 5, Strategy::Fast),
+                -3 => (19, 12, 13, 1, 7, 4, Strategy::Fast),
+                -2 => (19, 13, 14, 1, 7, 3, Strategy::Fast),
+                -1 => (19, 13, 14, 1, 7, 2, Strategy::Fast),
                 1 => (19, 13, 14, 1, 7, 0, Strategy::Fast),
                 2 => (20, 15, 16, 1, 6, 0, Strategy::Fast),
                 3 => (21, 16, 17, 1, 5, 0, Strategy::DFast),
@@ -362,6 +383,217 @@ struct OptScratch {
     path: Vec<(usize, usize, usize)>,
 }
 
+/// Minimum match length for long-distance matching (64 bytes, matching zstd `--long`).
+const LDM_MIN_MATCH: usize = 64;
+const LDM_PRIME: u64 = 0x9E37_79B1_85EB_CA87;
+const LDM_PRIME_POW_64: u64 = LDM_PRIME.wrapping_pow(LDM_MIN_MATCH as u32);
+const LDM_BUCKET_SIZE: usize = 4;
+
+#[derive(Clone, Copy, Default)]
+struct LdmBucket {
+    pos_plus_1: [u32; LDM_BUCKET_SIZE],
+    tags: [u32; LDM_BUCKET_SIZE],
+    next_slot: u8,
+}
+
+#[derive(Clone, Copy)]
+struct LdmMatch {
+    start: usize,
+    offset: usize,
+    len: usize,
+}
+
+/// Sparse rolling-hash long-distance match table (4-way associative, bounded memory).
+struct LdmTable {
+    buckets: Vec<LdmBucket>,
+    bucket_log: usize,
+    rate_shift: u32,
+    matches: Vec<LdmMatch>,
+}
+
+impl LdmTable {
+    fn new() -> Self {
+        Self {
+            buckets: Vec::new(),
+            bucket_log: 0,
+            rate_shift: 64 - 6,
+            matches: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, window_log: usize, input_len: usize) {
+        let effective_log = if input_len < (1usize << window_log) && input_len >= 4096 {
+            ((input_len - 1).ilog2() as usize + 1).clamp(12, window_log)
+        } else {
+            window_log
+        };
+        let bucket_log = effective_log.saturating_sub(9).clamp(12, 18);
+        let num_buckets = 1usize << bucket_log;
+        // Sample rate targets ~1-2x load across the full window.
+        let hash_rate_log = window_log.saturating_sub(bucket_log + 2).clamp(2, 6);
+        self.bucket_log = bucket_log;
+        self.rate_shift = 64 - hash_rate_log as u32;
+        if self.buckets.len() == num_buckets {
+            self.buckets.fill(LdmBucket::default());
+        } else {
+            self.buckets.clear();
+            self.buckets.resize(num_buckets, LdmBucket::default());
+        }
+        self.matches.clear();
+    }
+
+    #[inline(always)]
+    fn rolling_init(slice: &[u8]) -> u64 {
+        let mut h = 0u64;
+        for &b in &slice[..LDM_MIN_MATCH] {
+            h = h.wrapping_mul(LDM_PRIME).wrapping_add(b as u64);
+        }
+        h
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, hash: u64, pos: usize) {
+        let b_idx = (hash.wrapping_mul(PRIME8BYTES) >> (64 - self.bucket_log)) as usize;
+        let tag = (hash >> 32) as u32;
+        let bucket = &mut self.buckets[b_idx];
+        let slot = (bucket.next_slot as usize) & (LDM_BUCKET_SIZE - 1);
+        bucket.pos_plus_1[slot] = (pos + 1) as u32;
+        bucket.tags[slot] = tag;
+        bucket.next_slot = bucket.next_slot.wrapping_add(1);
+    }
+
+    fn load_prefix(&mut self, full_data: &[u8], start_p: usize, dict_len: usize) {
+        let limit = dict_len.min(full_data.len());
+        if limit < start_p + LDM_MIN_MATCH {
+            return;
+        }
+        let end_pos = limit - LDM_MIN_MATCH;
+        let mut pos = start_p;
+        let mut h = Self::rolling_init(&full_data[pos..pos + LDM_MIN_MATCH]);
+        loop {
+            if (h.wrapping_mul(LDM_PRIME) >> self.rate_shift) == 0 {
+                self.insert(h, pos);
+            }
+            if pos >= end_pos {
+                break;
+            }
+            let out_b = full_data[pos] as u64;
+            let in_b = full_data[pos + LDM_MIN_MATCH] as u64;
+            h = h
+                .wrapping_mul(LDM_PRIME)
+                .wrapping_sub(out_b.wrapping_mul(LDM_PRIME_POW_64))
+                .wrapping_add(in_b);
+            pos += 1;
+        }
+    }
+
+    fn shift_positions(&mut self, shift: usize) {
+        let shift32 = u32::try_from(shift).unwrap_or(u32::MAX);
+        for bucket in &mut self.buckets {
+            for p in &mut bucket.pos_plus_1 {
+                *p = p.saturating_sub(shift32);
+            }
+        }
+    }
+
+    /// Scan `full_data[start..end]` with an O(1) rolling hash, indexing sparse anchors and
+    /// collecting non-overlapping long matches (`len >= LDM_MIN_MATCH`) into `self.matches`.
+    fn find_block_matches(
+        &mut self,
+        full_data: &[u8],
+        start: usize,
+        end: usize,
+        window_size: usize,
+        max_match: usize,
+    ) {
+        self.matches.clear();
+        if end < start + LDM_MIN_MATCH {
+            return;
+        }
+        let data = &full_data[..end];
+        let end_pos = end - LDM_MIN_MATCH;
+        let bucket_shift = (64 - self.bucket_log) as u32;
+        let rate_shift = self.rate_shift;
+
+        let mut pos = start;
+        let mut min_next_start = start;
+        let mut h = Self::rolling_init(&data[pos..pos + LDM_MIN_MATCH]);
+
+        loop {
+            if (h.wrapping_mul(LDM_PRIME) >> rate_shift) == 0 {
+                let b_idx = (h.wrapping_mul(PRIME8BYTES) >> bucket_shift) as usize;
+                let tag = (h >> 32) as u32;
+                let min_idx = pos.saturating_sub(window_size) as u32;
+
+                // Probe 4-way bucket for longest valid match.
+                let mut best_start = 0usize;
+                let mut best_offset = 0usize;
+                let mut best_len = 0usize;
+                let head_u64 = load_u64(data, pos);
+                let bucket = self.buckets[b_idx];
+                for s in 0..LDM_BUCKET_SIZE {
+                    let prev = bucket.pos_plus_1[s];
+                    if prev <= min_idx || bucket.tags[s] != tag {
+                        continue;
+                    }
+                    let cand = (prev - 1) as usize;
+                    if cand >= pos || load_u64(data, cand) != head_u64 {
+                        continue;
+                    }
+                    let mut m_pos = pos;
+                    let mut m_cand = cand;
+                    while m_pos > min_next_start
+                        && m_cand > 0
+                        && data[m_pos - 1] == data[m_cand - 1]
+                    {
+                        m_pos -= 1;
+                        m_cand -= 1;
+                    }
+                    let max_len = (end - m_pos).min(max_match);
+                    let len = match_length(data, m_cand, m_pos, max_len);
+                    if len >= LDM_MIN_MATCH && len > best_len {
+                        best_start = m_pos;
+                        best_offset = m_pos - m_cand;
+                        best_len = len;
+                    }
+                }
+
+                // Always insert current anchor into the bucket (round-robin replacement).
+                let slot = (self.buckets[b_idx].next_slot as usize) & (LDM_BUCKET_SIZE - 1);
+                self.buckets[b_idx].pos_plus_1[slot] = (pos + 1) as u32;
+                self.buckets[b_idx].tags[slot] = tag;
+                self.buckets[b_idx].next_slot = self.buckets[b_idx].next_slot.wrapping_add(1);
+
+                if best_len >= LDM_MIN_MATCH {
+                    self.matches.push(LdmMatch {
+                        start: best_start,
+                        offset: best_offset,
+                        len: best_len,
+                    });
+                    min_next_start = best_start + best_len;
+                    if min_next_start > end_pos {
+                        break;
+                    }
+                    pos = min_next_start;
+                    h = Self::rolling_init(&data[pos..pos + LDM_MIN_MATCH]);
+                    continue;
+                }
+            }
+
+            if pos >= end_pos {
+                break;
+            }
+            let out_b = data[pos] as u64;
+            let in_b = data[pos + LDM_MIN_MATCH] as u64;
+            h = h
+                .wrapping_mul(LDM_PRIME)
+                .wrapping_sub(out_b.wrapping_mul(LDM_PRIME_POW_64))
+                .wrapping_add(in_b);
+            pos += 1;
+        }
+    }
+}
+
 pub struct MatchFinder {
     cfg: MatchConfig,
     /// Hash table: most-recent absolute position (Fast/DFast/BT).
@@ -386,6 +618,10 @@ pub struct MatchFinder {
     opt_prices: OptPrices,
     /// Reused Optimal BT DP scratch buffers.
     opt_scratch: OptScratch,
+    /// Optional long-distance match table (lazily allocated when LDM is enabled).
+    ldm: Option<LdmTable>,
+    /// Whether LDM is enabled for the active frame.
+    ldm_enabled: bool,
 }
 
 const BT_EMPTY: u32 = u32::MAX;
@@ -426,9 +662,23 @@ impl MatchFinder {
             next_to_update: 0,
             opt_prices: OptPrices::default(),
             opt_scratch: OptScratch::default(),
+            ldm: None,
+            ldm_enabled: false,
         };
         finder.reset_for_size(cfg, input_len);
         finder
+    }
+
+    /// Enable or disable long-distance matching for the current frame.
+    ///
+    /// Must be called after [`Self::reset_for_size`] and before [`Self::load_dict_prefix`]
+    /// or block parsing.
+    pub fn set_ldm(&mut self, enabled: bool, input_len: usize) {
+        self.ldm_enabled = enabled;
+        if enabled {
+            let ldm = self.ldm.get_or_insert_with(LdmTable::new);
+            ldm.reset(self.cfg.window_log, input_len);
+        }
     }
 
     /// Returns true if this finder uses dynamic per-block Optimal BT pricing.
@@ -475,6 +725,7 @@ impl MatchFinder {
         self.cfg = effective.clone();
         self.window_size = 1usize << cfg.window_log;
         self.next_to_update = 0;
+        self.ldm_enabled = false;
         if matches!(
             effective.strategy,
             Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
@@ -604,6 +855,11 @@ impl MatchFinder {
                 self.dubt_update(full_data, dict_len);
             }
         }
+        if self.ldm_enabled
+            && let Some(ldm) = &mut self.ldm
+        {
+            ldm.load_prefix(full_data, start_p, dict_len);
+        }
     }
 
     /// Shift all stored match-finder positions down by `shift` bytes after compacting a
@@ -667,6 +923,11 @@ impl MatchFinder {
                 self.chain.fill(BT_EMPTY);
                 self.next_to_update = 0;
             }
+        }
+        if self.ldm_enabled
+            && let Some(ldm) = &mut self.ldm
+        {
+            ldm.shift_positions(shift);
         }
     }
 
@@ -2230,8 +2491,36 @@ pub fn parse_ranges(
     parse_ranges_with_rep(full_data, start, end, finder, [1, 4, 8], sink);
 }
 
-/// Run LZ77 on `[start, end)` of `full_data` seeded with the frame's current repeat offsets.
-pub fn parse_ranges_with_rep(
+/// Sink wrapper used when splicing long-distance matches into a block parsed by the
+/// underlying strategy: forwards sequences directly while holding trailing gap literals
+/// so the immediately following LDM match absorbs them cleanly.
+struct LdmGapSink<'a, S: ParseSink> {
+    inner: &'a mut S,
+    pending_lit_start: usize,
+    rep: [usize; 3],
+}
+
+impl<S: ParseSink> ParseSink for LdmGapSink<'_, S> {
+    #[inline]
+    fn literals(&mut self, _lit_start: usize, _lit_end: usize) {
+        // Hold trailing literals so the next match (or LDM match / tail flush) emits them.
+    }
+
+    #[inline]
+    fn matched(&mut self, pos: usize, offset: usize, length: usize) {
+        let lit_start = self.pending_lit_start;
+        self.inner.sequence(lit_start, pos, offset, length);
+        update_repcodes(&mut self.rep, offset, pos > lit_start);
+        self.pending_lit_start = pos + length;
+    }
+
+    #[inline]
+    fn sequence(&mut self, _lit_start: usize, lit_end: usize, offset: usize, length: usize) {
+        self.matched(lit_end, offset, length);
+    }
+}
+
+fn dispatch_strategy(
     full_data: &[u8],
     start: usize,
     end: usize,
@@ -2262,6 +2551,68 @@ pub fn parse_ranges_with_rep(
             parse_ranges_optimal(full_data, start, end, finder, initial_rep, sink);
         }
     }
+}
+
+/// Run LZ77 on `[start, end)` of `full_data` seeded with the frame's current repeat offsets.
+pub fn parse_ranges_with_rep(
+    full_data: &[u8],
+    start: usize,
+    end: usize,
+    finder: &mut MatchFinder,
+    initial_rep: [usize; 3],
+    mut sink: impl ParseSink,
+) {
+    if finder.ldm_enabled && end >= start + LDM_MIN_MATCH {
+        let window_size = finder.window_size;
+        let max_match = finder.cfg.max_match;
+        if let Some(mut ldm) = finder.ldm.take() {
+            ldm.find_block_matches(full_data, start, end, window_size, max_match);
+            let has_matches = !ldm.matches.is_empty();
+            if has_matches {
+                let mut cur = start;
+                let mut gap_sink = LdmGapSink {
+                    inner: &mut sink,
+                    pending_lit_start: start,
+                    rep: initial_rep,
+                };
+                for &m in &ldm.matches {
+                    if m.start > cur {
+                        dispatch_strategy(
+                            full_data,
+                            cur,
+                            m.start,
+                            finder,
+                            gap_sink.rep,
+                            &mut gap_sink,
+                        );
+                    }
+                    let lit_start = gap_sink.pending_lit_start;
+                    gap_sink.inner.sequence(lit_start, m.start, m.offset, m.len);
+                    update_repcodes(&mut gap_sink.rep, m.offset, m.start > lit_start);
+                    cur = m.start + m.len;
+                    gap_sink.pending_lit_start = cur;
+                }
+                let final_lit_start = gap_sink.pending_lit_start;
+                let final_rep = gap_sink.rep;
+                if cur < end {
+                    let mut tail_sink = LdmGapSink {
+                        inner: &mut sink,
+                        pending_lit_start: final_lit_start,
+                        rep: final_rep,
+                    };
+                    dispatch_strategy(full_data, cur, end, finder, tail_sink.rep, &mut tail_sink);
+                    if tail_sink.pending_lit_start < end {
+                        tail_sink.inner.literals(tail_sink.pending_lit_start, end);
+                    }
+                }
+                finder.ldm = Some(ldm);
+                return;
+            }
+            finder.ldm = Some(ldm);
+        }
+    }
+
+    dispatch_strategy(full_data, start, end, finder, initial_rep, sink);
 }
 
 /// Update the 3 repeat-offset history registers per RFC 8878 §3.1.1.5.
@@ -2580,11 +2931,111 @@ fn parse_ranges_fast(
     initial_rep0: usize,
     sink: impl ParseSink,
 ) {
+    if finder.cfg.target_length > 1 {
+        parse_ranges_fast_accel::<7>(full_data, start, end, finder, initial_rep0, sink);
+        return;
+    }
     match finder.cfg.min_match {
         7 => parse_ranges_fast_impl::<7>(full_data, start, end, finder, initial_rep0, sink),
         6 => parse_ranges_fast_impl::<6>(full_data, start, end, finder, initial_rep0, sink),
         5 => parse_ranges_fast_impl::<5>(full_data, start, end, finder, initial_rep0, sink),
         _ => parse_ranges_fast_impl::<4>(full_data, start, end, finder, initial_rep0, sink),
+    }
+}
+
+/// Ultra-fast accelerated LZ77 for negative levels (`-1..=-5`), mirroring `zstd --fast=N`.
+///
+/// Advances misses by `step = base_step + ((pos - lit_start) >> 5)` where `base_step` is
+/// `cfg.target_length` (`2..=6`), trading modest ratio for maximum throughput.
+fn parse_ranges_fast_accel<const MIN_MATCH: usize>(
+    full_data: &[u8],
+    start: usize,
+    end: usize,
+    finder: &mut MatchFinder,
+    initial_rep0: usize,
+    mut sink: impl ParseSink,
+) {
+    let data = &full_data[..end];
+    let window_size = finder.window_size;
+    let max_match = finder.cfg.max_match;
+    let hash_log = finder.cfg.hash_log;
+    let base_step = finder.cfg.target_length.max(2);
+    let shift = (64 - hash_log) as u32;
+    let mut pos = start;
+    let mut lit_start = start;
+    let mut rep0 = if initial_rep0 <= window_size {
+        initial_rep0
+    } else {
+        usize::MAX
+    };
+
+    let hash_table = finder.hash_table.as_mut_slice();
+    debug_assert_eq!(hash_table.len(), 1usize << hash_log);
+
+    while pos + 8 <= end {
+        let word = load_u64(data, pos);
+        let h = hash_mml_const::<MIN_MATCH>(word, shift);
+        // SAFETY: `shift == 64 - hash_log`, so `h < (1 << hash_log) == hash_table.len()`.
+        let prev = unsafe { *hash_table.get_unchecked(h) };
+        unsafe { *hash_table.get_unchecked_mut(h) = (pos + 1) as u32 };
+
+        let rep_pos = pos + 1;
+        if rep_pos >= rep0 && load_u32(data, rep_pos - rep0) == (word >> 8) as u32 {
+            let max_len = (end - rep_pos).min(max_match);
+            let len = match_length(data, rep_pos - rep0, rep_pos, max_len);
+            sink.sequence(lit_start, rep_pos, rep0, len);
+            let match_end = rep_pos + len;
+            if match_end >= 2 && match_end - 2 + 8 <= end && len >= 8 {
+                let p = match_end - 2;
+                let h_end = hash_mml_const::<MIN_MATCH>(load_u64(data, p), shift);
+                // SAFETY: `h_end < hash_table.len()`.
+                unsafe { *hash_table.get_unchecked_mut(h_end) = (p + 1) as u32 };
+            }
+            pos = match_end;
+            lit_start = pos;
+            continue;
+        }
+
+        let min_idx = pos.saturating_sub(window_size) as u32;
+        if prev > min_idx {
+            let cand = (prev - 1) as usize;
+            debug_assert!(cand < pos);
+            if load_u32(data, cand) == word as u32 {
+                let mut m_pos = pos;
+                let mut m_cand = cand;
+                while m_pos > lit_start
+                    && m_cand > 0
+                    // SAFETY: `0 < m_cand < m_pos <= pos < data.len()`.
+                    && unsafe { *data.get_unchecked(m_pos - 1) == *data.get_unchecked(m_cand - 1) }
+                {
+                    m_pos -= 1;
+                    m_cand -= 1;
+                }
+                let max_len = (end - m_pos).min(max_match);
+                let len = match_length(data, m_cand, m_pos, max_len);
+                let offset = m_pos - m_cand;
+                sink.sequence(lit_start, m_pos, offset, len);
+                rep0 = offset;
+
+                let match_end = m_pos + len;
+                if match_end >= 2 && match_end - 2 + 8 <= end {
+                    let p2 = match_end - 2;
+                    let h2 = hash_mml_const::<MIN_MATCH>(load_u64(data, p2), shift);
+                    // SAFETY: `h2 < hash_table.len()`.
+                    unsafe { *hash_table.get_unchecked_mut(h2) = (p2 + 1) as u32 };
+                }
+                pos = match_end;
+                lit_start = pos;
+                continue;
+            }
+        }
+
+        let step = base_step + ((pos - lit_start) >> 5);
+        pos += step;
+    }
+
+    if lit_start < end {
+        sink.literals(lit_start, end);
     }
 }
 

@@ -13,7 +13,7 @@ use crate::decoder::{DecodeLimits, decode_block_with_dict_and_limits};
 use crate::dict::Dictionary;
 use crate::encoder::MatchConfig;
 use crate::encoder::block::{BlockScratch, EncoderFseTables, encode_block_with_scratch};
-use crate::encoder::lz77::MatchFinder;
+use crate::encoder::lz77::{MatchFinder, validate_level};
 use crate::error::{Result, ZstdError};
 use crate::huffman::HuffmanDecodeTable;
 use crate::stream::{CompressOptions, DecompressOptions};
@@ -86,40 +86,34 @@ impl Compressor {
         }
     }
 
-    /// Compress `input` into a new `Vec<u8>` at `level` (1-22).
+    /// Compress `input` into a new `Vec<u8>` at `level` (`-5..=-1` or `1..=22`).
     pub fn compress(&mut self, input: &[u8], level: i32) -> Result<Vec<u8>> {
-        if !(1..=22).contains(&level) {
-            return Err(ZstdError::InvalidLevel(level));
-        }
+        validate_level(level)?;
         let cfg = MatchConfig::for_level(level);
         self.compress_with_config(input, &cfg, true)
     }
 
-    /// Compress `input` at `level` (1-22), writing the zstd frame into `out` (cleared first).
+    /// Compress `input` at `level` (`-5..=-1` or `1..=22`), writing the zstd frame into `out` (cleared first).
     pub fn compress_into(&mut self, input: &[u8], level: i32, out: &mut Vec<u8>) -> Result<()> {
-        if !(1..=22).contains(&level) {
-            return Err(ZstdError::InvalidLevel(level));
-        }
+        validate_level(level)?;
         let cfg = MatchConfig::for_level(level);
         out.clear();
         self.compress_with_config_and_dict_into(input, &cfg, true, None, out)
     }
 
-    /// Compress `input` at `level` (1-22) using a pre-parsed [`Dictionary`].
+    /// Compress `input` at `level` (`-5..=-1` or `1..=22`) using a pre-parsed [`Dictionary`].
     pub fn compress_with_dict(
         &mut self,
         input: &[u8],
         level: i32,
         dict: &Dictionary,
     ) -> Result<Vec<u8>> {
-        if !(1..=22).contains(&level) {
-            return Err(ZstdError::InvalidLevel(level));
-        }
+        validate_level(level)?;
         let cfg = MatchConfig::for_level(level);
         self.compress_with_config_and_dict(input, &cfg, true, dict)
     }
 
-    /// Compress `input` at `level` (1-22) using a pre-parsed [`Dictionary`], writing into `out` (cleared first).
+    /// Compress `input` at `level` (`-5..=-1` or `1..=22`) using a pre-parsed [`Dictionary`], writing into `out` (cleared first).
     pub fn compress_with_dict_into(
         &mut self,
         input: &[u8],
@@ -127,9 +121,7 @@ impl Compressor {
         dict: &Dictionary,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        if !(1..=22).contains(&level) {
-            return Err(ZstdError::InvalidLevel(level));
-        }
+        validate_level(level)?;
         let cfg = MatchConfig::for_level(level);
         out.clear();
         self.compress_with_config_and_dict_into(input, &cfg, true, Some(dict), out)
@@ -192,13 +184,44 @@ impl Compressor {
             ));
         }
         let cfg = options.resolve_config()?;
+        let ldm = options.has_long_distance_matching();
         out.clear();
+
+        #[cfg(feature = "std")]
+        {
+            let workers = options.resolve_workers();
+            if workers > 1 {
+                let min_job = if ldm { 8 * 1024 * 1024 } else { 256 * 1024 };
+                let max_job = (1usize << cfg.window_log.min(22))
+                    .clamp(512 * 1024, 2 * 1024 * 1024)
+                    .max(min_job);
+                let job_size = input
+                    .len()
+                    .div_ceil(workers.saturating_mul(2))
+                    .clamp(min_job, max_job);
+                if input.len() > job_size {
+                    return compress_chunks_parallel(
+                        input,
+                        job_size,
+                        workers,
+                        &cfg,
+                        options.has_content_checksum(),
+                        options.get_dictionary(),
+                        options.get_window_log().is_some(),
+                        ldm,
+                        out,
+                    );
+                }
+            }
+        }
+
         self.compress_with_config_and_dict_inner(
             input,
             &cfg,
             options.has_content_checksum(),
             options.get_dictionary(),
             options.get_window_log().is_some(),
+            ldm,
             out,
         )
     }
@@ -211,16 +234,26 @@ impl Compressor {
         dict: Option<&Dictionary>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        self.compress_with_config_and_dict_inner(input, cfg, content_checksum, dict, false, out)
+        self.compress_with_config_and_dict_inner(
+            input,
+            cfg,
+            content_checksum,
+            dict,
+            false,
+            false,
+            out,
+        )
     }
 
-    fn compress_with_config_and_dict_inner(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compress_with_config_and_dict_inner(
         &mut self,
         input: &[u8],
         cfg: &MatchConfig,
         content_checksum: bool,
         dict: Option<&Dictionary>,
         explicit_window_log: bool,
+        ldm: bool,
         out: &mut Vec<u8>,
     ) -> Result<()> {
         out.reserve(input.len() / 2 + 64);
@@ -334,13 +367,13 @@ impl Compressor {
                 f
             }
             None => {
-                let mut f = MatchFinder::new(&effective_cfg);
-                if full_data.len() < (1 << 18) {
-                    f.reset_for_size(&effective_cfg, full_data.len());
-                }
+                let f = MatchFinder::new_for_size(&effective_cfg, full_data.len());
                 self.finder.insert(f)
             }
         };
+        if ldm {
+            finder.set_ldm(true, full_data.len());
+        }
 
         if data_start > 0 {
             finder.load_dict_prefix(full_data, data_start);
@@ -614,22 +647,121 @@ fn with_decompressor<R>(f: impl FnOnce(&mut Decompressor) -> R) -> R {
     }
 }
 
-/// Compress `input` into a zstd frame using the given compression level (1-22).
+/// Compress `input` into concatenated RFC 8878 zstd frames in parallel using `std::thread::scope`
+/// and bounded-memory waves (`O(workers * (sizeof(Compressor) + job_size))`).
+#[cfg(feature = "std")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compress_chunks_parallel(
+    input: &[u8],
+    job_size: usize,
+    workers: usize,
+    cfg: &MatchConfig,
+    content_checksum: bool,
+    dict: Option<&Dictionary>,
+    explicit_window_log: bool,
+    ldm: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    if input.is_empty() {
+        let mut comp = Compressor::new();
+        return comp.compress_with_config_and_dict_inner(
+            input,
+            cfg,
+            content_checksum,
+            dict,
+            explicit_window_log,
+            ldm,
+            out,
+        );
+    }
+
+    let chunks: Vec<&[u8]> = input.chunks(job_size.max(1)).collect();
+    if chunks.len() <= 1 || workers <= 1 {
+        let mut comp = Compressor::new();
+        return comp.compress_with_config_and_dict_inner(
+            input,
+            cfg,
+            content_checksum,
+            dict,
+            explicit_window_log,
+            ldm,
+            out,
+        );
+    }
+
+    let num_threads = workers.min(chunks.len());
+    // Process in bounded waves so intermediate compressed frames never exceed O(workers * job_size).
+    let wave_size = num_threads.saturating_mul(2).max(2);
+
+    for wave in chunks.chunks(wave_size) {
+        let next_idx = AtomicUsize::new(0);
+        let thread_count = num_threads.min(wave.len());
+        type JobBatch = Vec<(usize, Vec<u8>)>;
+
+        let wave_results: Vec<Result<JobBatch>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..thread_count)
+                .map(|_| {
+                    let next_ref = &next_idx;
+                    s.spawn(move || -> Result<JobBatch> {
+                        let mut comp = Compressor::new();
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= wave.len() {
+                                break;
+                            }
+                            let chunk = wave[idx];
+                            let mut frame_buf = Vec::with_capacity(chunk.len() / 2 + 64);
+                            comp.compress_with_config_and_dict_inner(
+                                chunk,
+                                cfg,
+                                content_checksum,
+                                dict,
+                                explicit_window_log,
+                                ldm,
+                                &mut frame_buf,
+                            )?;
+                            local.push((idx, frame_buf));
+                        }
+                        Ok(local)
+                    })
+                })
+                .collect();
+
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("compression worker thread panicked"))
+                .collect()
+        });
+
+        let mut ordered: Vec<Option<Vec<u8>>> = (0..wave.len()).map(|_| None).collect();
+        for res in wave_results {
+            for (idx, buf) in res? {
+                ordered[idx] = Some(buf);
+            }
+        }
+        for buf in ordered.into_iter().flatten() {
+            out.extend_from_slice(&buf);
+        }
+    }
+
+    Ok(())
+}
+
+/// Compress `input` into a zstd frame using the given compression level (`-5..=-1` or `1..=22`).
 ///
 /// Reuses a thread-local [`Compressor`] context when the `std` feature is enabled.
 pub fn compress(input: &[u8], level: i32) -> Result<Vec<u8>> {
-    if !(1..=22).contains(&level) {
-        return Err(ZstdError::InvalidLevel(level));
-    }
+    validate_level(level)?;
     let cfg = MatchConfig::for_level(level);
     compress_with_config(input, &cfg, true)
 }
 
-/// Compress `input` into a zstd frame using the given compression level (1-22) and [`Dictionary`].
+/// Compress `input` into a zstd frame using the given compression level (`-5..=-1` or `1..=22`) and [`Dictionary`].
 pub fn compress_with_dict(input: &[u8], level: i32, dict: &Dictionary) -> Result<Vec<u8>> {
-    if !(1..=22).contains(&level) {
-        return Err(ZstdError::InvalidLevel(level));
-    }
+    validate_level(level)?;
     let cfg = MatchConfig::for_level(level);
     with_compressor(|comp| comp.compress_with_config_and_dict(input, &cfg, true, dict))
 }

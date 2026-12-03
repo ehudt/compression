@@ -1617,3 +1617,199 @@ fn streaming_error_handling_and_limits() {
     let dec = Decoder::new(&short_compressed[..]);
     assert_eq!(dec.into_inner(), &short_compressed[..]);
 }
+
+// ── Milestone 3: Negative Fast Levels, LDM, and Multi-Threading Tests ───────
+
+#[test]
+fn negative_fast_levels_roundtrip_and_bounds() {
+    assert!(matches!(
+        compress(b"x", -6),
+        Err(ZstdError::InvalidLevel(-6))
+    ));
+    assert!(matches!(compress(b"x", 0), Err(ZstdError::InvalidLevel(0))));
+    assert!(matches!(
+        compress(b"x", 23),
+        Err(ZstdError::InvalidLevel(23))
+    ));
+
+    let rep = make_streaming_corpus(300_000);
+    let mut prng = Vec::with_capacity(150_000);
+    let mut s = 0xDEAD_BEEF_CAFE_BABEu64;
+    for _ in 0..150_000 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+        prng.push((s >> 56) as u8);
+    }
+
+    for level in -5..=-1 {
+        for payload in [
+            &b""[..],
+            &b"a"[..],
+            &b"hello negative fast!"[..],
+            &rep[..],
+            &prng[..],
+        ] {
+            let compressed = compress(payload, level).unwrap();
+            let decoded = decompress(&compressed).unwrap();
+            assert_eq!(decoded, payload, "negative level {level} roundtrip failed");
+
+            let mut enc = Encoder::new(Vec::new(), level).unwrap();
+            enc.write_all(payload).unwrap();
+            let streamed = enc.finish().unwrap();
+            assert_eq!(
+                decompress(&streamed).unwrap(),
+                payload,
+                "streaming negative level {level} roundtrip failed"
+            );
+        }
+        // Negative levels should still compress repetitive data substantially.
+        let comp_rep = compress(&rep, level).unwrap();
+        assert!(
+            comp_rep.len() < rep.len() / 2,
+            "negative level {level} failed to compress repetitive corpus: {} vs {}",
+            comp_rep.len(),
+            rep.len()
+        );
+    }
+}
+
+#[test]
+fn long_distance_matching_large_repetitive_input() {
+    // Construct a >5.5 MiB input with two identical 512 KiB chunks separated by 5 MiB of
+    // incompressible pseudo-random bytes (exceeding default L1/L3 window_log = 19..21 = 0.5..2 MiB).
+    let chunk_size = 512 * 1024;
+    let gap_size = 5 * 1024 * 1024;
+    let mut repeated = Vec::with_capacity(chunk_size);
+    let mut s = 0x1357_9BDF_2468_ACE0u64;
+    for _ in 0..chunk_size {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        repeated.push((s >> 56) as u8);
+    }
+
+    let mut data = Vec::with_capacity(chunk_size * 2 + gap_size);
+    data.extend_from_slice(&repeated);
+    for _ in 0..gap_size {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        data.push((s >> 56) as u8);
+    }
+    data.extend_from_slice(&repeated);
+
+    let mut comp = Compressor::new();
+    for level in [1, 3] {
+        let without_ldm = comp
+            .compress_with_options(&data, &CompressOptions::new().level(level))
+            .unwrap();
+        let with_ldm = comp
+            .compress_with_options(
+                &data,
+                &CompressOptions::new()
+                    .level(level)
+                    .long_distance_matching(true),
+            )
+            .unwrap();
+
+        assert_eq!(decompress(&with_ldm).unwrap(), data);
+        // LDM should deduplicate almost the entire 512 KiB distant copy (> 450 KiB savings!).
+        assert!(
+            with_ldm.len() + 450_000 < without_ldm.len(),
+            "LDM at level {level} did not deduplicate 5 MiB distant copy: ldm={} vs non-ldm={}",
+            with_ldm.len(),
+            without_ldm.len()
+        );
+    }
+
+    // Also verify streaming Encoder with LDM enabled.
+    let mut enc = Encoder::with_options(
+        Vec::new(),
+        CompressOptions::new().level(1).long_distance_matching(true),
+    )
+    .unwrap();
+    for part in data.chunks(128 * 1024) {
+        enc.write_all(part).unwrap();
+    }
+    let streamed_ldm = enc.finish().unwrap();
+    assert_eq!(decompress(&streamed_ldm).unwrap(), data);
+    assert!(
+        streamed_ldm.len() < gap_size + chunk_size + 64 * 1024,
+        "streaming LDM did not deduplicate 5 MiB distant copy: {}",
+        streamed_ldm.len()
+    );
+}
+
+#[test]
+fn multithreaded_compression_roundtrip_streaming_and_speedup() {
+    let payload = make_streaming_corpus(4 * 1024 * 1024);
+    let dict =
+        Dictionary::from_raw(&b"streaming-zstd-block-history-pattern-0123456789 ".repeat(64));
+
+    let mut comp = Compressor::new();
+
+    // 1. One-shot Compressor with workers(4) and workers(0) across empty, tiny, and multi-MB
+    for workers in [0usize, 2, 4] {
+        for data in [&b""[..], &b"tiny"[..], &payload[..]] {
+            let opts = CompressOptions::new()
+                .level(3)
+                .workers(workers)
+                .content_checksum(true)
+                .pledged_src_size(data.len() as u64);
+            let encoded = comp.compress_with_options(data, &opts).unwrap();
+            assert_eq!(decompress(&encoded).unwrap(), data);
+
+            // Also with dictionary
+            let dict_opts = CompressOptions::new()
+                .level(3)
+                .workers(workers)
+                .dictionary(dict.clone());
+            let dict_enc = comp.compress_with_options(data, &dict_opts).unwrap();
+            assert_eq!(decompress_with_dict(&dict_enc, &dict).unwrap(), data);
+        }
+    }
+
+    // 2. Streaming Encoder with workers(4), partial writes, explicit flush, and pledged size
+    let mut enc = Encoder::with_options(
+        Vec::new(),
+        CompressOptions::new()
+            .level(3)
+            .workers(4)
+            .pledged_src_size(payload.len() as u64),
+    )
+    .unwrap();
+    for (i, part) in payload.chunks(100_000).enumerate() {
+        enc.write_all(part).unwrap();
+        if i == 5 {
+            enc.flush().unwrap();
+        }
+    }
+    let streamed_mt = enc.finish().unwrap();
+    assert_eq!(decompress(&streamed_mt).unwrap(), payload);
+
+    // 3. Verify real multi-core wall-clock speedup in release mode when >= 4 CPUs are available
+    #[cfg(not(debug_assertions))]
+    {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if cpus >= 4 {
+            let bench_data = make_streaming_corpus(12 * 1024 * 1024);
+            let t1_start = std::time::Instant::now();
+            let c1 = comp
+                .compress_with_options(&bench_data, &CompressOptions::new().level(5).workers(1))
+                .unwrap();
+            let t1 = t1_start.elapsed();
+
+            let t4_start = std::time::Instant::now();
+            let c4 = comp
+                .compress_with_options(&bench_data, &CompressOptions::new().level(5).workers(4))
+                .unwrap();
+            let t4 = t4_start.elapsed();
+
+            assert_eq!(decompress(&c1).unwrap(), bench_data);
+            assert_eq!(decompress(&c4).unwrap(), bench_data);
+            assert!(
+                t4 < t1,
+                "expected 4-worker compression ({t4:?}) to beat 1-worker ({t1:?}) on {cpus} CPUs"
+            );
+        }
+    }
+}

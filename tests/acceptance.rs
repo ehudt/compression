@@ -826,3 +826,98 @@ fn interop_streaming_dictionary_two_way() {
         }
     }
 }
+
+#[test]
+fn interop_negative_fast_levels_two_way() {
+    if let Some(msg) = require_zstd() {
+        eprintln!("SKIP: {msg}");
+        return;
+    }
+
+    let rep = b"negative fast level zstd interop test payload 0123456789!\n".repeat(4096);
+    let mut prng = Vec::with_capacity(140_000);
+    let mut s = 0x5555_AAAA_1234_5678u64;
+    for _ in 0..140_000 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+        prng.push((s >> 56) as u8);
+    }
+
+    for level in -5..=-1 {
+        let fast_arg = format!("--fast={}", -level);
+        for payload in [&b""[..], &b"z"[..], &rep[..], &prng[..]] {
+            // Our negative level -> zstd -d
+            let ours = compress(payload, level).unwrap();
+            assert_eq!(
+                zstd_decompress_bytes(&ours, None),
+                payload,
+                "ours level {level} -> zstd -d failed"
+            );
+
+            // zstd --fast=N -> our decompress
+            let mut child = Command::new("zstd")
+                .args([fast_arg.as_str(), "-c"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn zstd --fast");
+            child.stdin.as_mut().unwrap().write_all(payload).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "zstd {fast_arg} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                decompress(&output.stdout).unwrap(),
+                payload,
+                "zstd {fast_arg} -> our decompress failed"
+            );
+        }
+    }
+}
+
+#[test]
+fn interop_ldm_and_multithreaded_to_zstd() {
+    if let Some(msg) = require_zstd() {
+        eprintln!("SKIP: {msg}");
+        return;
+    }
+
+    // 1. LDM (>4 MiB distant copy) -> zstd -d
+    let mut chunk = Vec::with_capacity(256 * 1024);
+    let mut s = 0xFACE_B00C_1234_9876u64;
+    for _ in 0..(256 * 1024) {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+        chunk.push((s >> 56) as u8);
+    }
+    let mut ldm_data = Vec::with_capacity(5 * 1024 * 1024);
+    ldm_data.extend_from_slice(&chunk);
+    for _ in 0..(4 * 1024 * 1024 + 512 * 1024) {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ldm_data.push((s >> 56) as u8);
+    }
+    ldm_data.extend_from_slice(&chunk);
+
+    let mut comp = zstd_rs::Compressor::new();
+    let ldm_comp = comp
+        .compress_with_options(
+            &ldm_data,
+            &CompressOptions::new().level(1).long_distance_matching(true),
+        )
+        .unwrap();
+    assert_eq!(zstd_decompress_bytes(&ldm_comp, None), ldm_data);
+
+    // 2. Multi-threaded (one-shot and streaming) -> zstd -d
+    let mt_data = b"multithreaded zstd_rs frame interop payload line 0123456789\n".repeat(60_000);
+    let mt_oneshot = comp
+        .compress_with_options(&mt_data, &CompressOptions::new().level(3).workers(4))
+        .unwrap();
+    assert_eq!(zstd_decompress_bytes(&mt_oneshot, None), mt_data);
+
+    let mut enc =
+        Encoder::with_options(Vec::new(), CompressOptions::new().level(3).workers(0)).unwrap();
+    enc.write_all(&mt_data).unwrap();
+    let mt_streamed = enc.finish().unwrap();
+    assert_eq!(zstd_decompress_bytes(&mt_streamed, None), mt_data);
+}
