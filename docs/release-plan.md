@@ -1,82 +1,99 @@
 # Release & Post-v0.1.0 Plan
 
-Actionable checklist to validate, publish, and evolve `zstd_rs` now that Phases 2–3E are complete on `main`.
+Actionable end-to-end checklist to review, finalize, publish, and evolve this pure-Rust Zstandard crate.
 
 ---
 
-## Step 1 — Push `main` & Verify Cross-Platform CI
+## Completed Pre-Release Work
 
-`main` is currently ahead of `origin/main` with Phases 3A–3E.
-
-- [ ] Push `main` to `origin` to trigger `.github/workflows/ci.yml`.
-- [ ] Verify all CI jobs pass cleanly:
-  - `ubuntu-latest` (`x86_64`, SSE2 `match_tags_16` path + `zstd` interop)
-  - `macos-latest` (`aarch64`, NEON path + `zstd` interop)
-  - `windows-latest` (`x86_64`, MSVC + SSE2 path)
-  - `wasm32-unknown-unknown` (portable SWAR fallback + 32-bit `usize` check)
-  - `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, `cargo doc --no-deps`, and `--features profiling`
-- [ ] Fix any platform-specific or formatting issues uncovered by CI before tagging.
-
----
-
-## Step 2 — Fuzzing & `miri` Burn-In (Covering Phases 3C & 3D)
-
-Phases 3C (dictionaries, concatenated & skippable frames) and 3D (streaming `StreamEncoder`/`StreamDecoder`, `Encoder`/`Decoder`) landed after the Phase 3B audit.
-
-- [x] Extend `fuzz/` targets (`fuzz_stream` and `fuzz_dict`) so streaming chunk splits and dictionary decoding are exercised under libFuzzer.
-- [x] Run nightly fuzzing burn-in across all 5 targets (5 minutes / 15.6M+ total ASan-instrumented executions, 0 crashes/OOMs/UB):
-  ```bash
-  cargo +nightly fuzz run fuzz_decompress -- -max_total_time=300
-  cargo +nightly fuzz run fuzz_roundtrip -- -max_total_time=300
-  cargo +nightly fuzz run fuzz_diff_zstd -- -max_total_time=300
-  cargo +nightly fuzz run fuzz_stream -- -max_total_time=300
-  cargo +nightly fuzz run fuzz_dict -- -max_total_time=300
-  ```
-- [x] Run `miri` on library unit tests (60/60 `std` + `no_std` tests clean, zero UB):
-  ```bash
-  cargo +nightly miri test --lib
-  ```
-- [x] Add regression tests in `tests/conformance.rs` and `tests/integration.rs` for edge cases discovered during conformance audit and hardening.
+- [x] **Core engine & productization (Phases 2–3E on `main`):** Full level range `1..=22`, ARM64 NEON + `x86_64` SSE2 + SWAR tag matching, concatenated & skippable frames, raw & formatted dictionaries, streaming `StreamEncoder`/`StreamDecoder` + `Encoder`/`Decoder`, resource/OOM limits, cross-platform CI (`7a2a2cc`).
+- [x] **`no_std` + `alloc` support (`098a9f0`):** Default `std` feature, `no_std` + `alloc` library build, `wasm32-unknown-unknown` `no_std` verified, CI job added.
+- [x] **RFC 8878 golden & malformed decode conformance (`c4d55a7`):** `tests/conformance.rs` cross-checked against `zstd 1.5.7`, plus Huffman 4-stream/zero-regen/weight-range & mid-frame FCS fixes.
+- [x] **Negative fast levels (`-5..=-1`), LDM (`--long`), and multi-threading (`88e20dc`):** Ultra-fast negative levels, 64-byte rolling-hash LDM up to 128 MiB window, bounded-memory `std::thread::scope` parallel compression (`CompressOptions::workers`), two-way `zstd 1.5.7` interop & speedup tests.
+- [x] **`miri` & `cargo-fuzz` burn-in (`518315b`):**
+  - `cargo +nightly miri test --lib` (`std` 60/60 + `no_std`) — **0 UB**.
+  - 5-target ASan + libFuzzer burn-in (`fuzz_decompress`, `fuzz_roundtrip`, `fuzz_diff_zstd`, `fuzz_stream`, `fuzz_dict`) — **15.6M+ executions, 0 crashes/panics/OOMs/UB**.
+- [x] **In-process C `libzstd` benchmark comparison (`5310bfc`):** Standalone `benches/c_zstd_compare/` crate (`zstd-safe 7.4.2` / C `libzstd 1.6.0`), excluded from `cargo package --list`, verified on Silesia (Apple M1 Max, levels `-3, -1, 1, 2, 3, 5, 9, 13, 16` + 10-worker MT), `README.md` & `docs/level-subsystem-baselines.md` updated.
+- [x] **MSRV 1.88 & release metadata:** Verified `cargo +1.88.0 check` across `--lib`, `--no-default-features --lib`, and `--all-targets`; added MSRV CI job, `[package.metadata.docs.rs]`, and updated `CHANGELOG.md`.
 
 ---
 
-## Step 3 — In-Process `libzstd` Benchmark Comparison
+## Phase A — Final Pre-Review Decisions & API Polish (On `pre-release-complete`)
 
-`examples/silesia_bench.rs` compares `zstd_rs` in-process against the system `zstd 1.5.7` CLI binary; `benches/c_zstd_compare/` now provides a standalone apples-to-apples in-process comparison against C `libzstd` (`zstd-safe`).
+Resolve these product/SemVer decisions **before** opening the review PR so reviewers see the exact public crate surface:
 
-- [x] Add a standalone dev/bench comparison against in-process C `libzstd` (`benches/c_zstd_compare/` via `zstd-safe`, excluded from `cargo package --list` so runtime dependencies stay unchanged).
-- [x] Capture apples-to-apples in-process Silesia numbers (ratio, compression MB/s, decompression MB/s across levels `-3, -1, 1, 2, 3, 5, 9, 13, 16` + 10-worker multi-threaded) on `aarch64` (Apple M1 Max). *(Optional follow-up: capture `x86_64` Linux numbers as well.)*
-- [x] Update `README.md` with the verified in-process C `libzstd 1.6.0` vs `zstd_rs` table and exact hardware/methodology notes.
+- [ ] **Choose crates.io package name:** `zstd-rs` is already taken on crates.io (and crates.io treats `_` and `-` as identical), so `zstd_rs` cannot be published under its current name. Pick an available crate name and update `Cargo.toml`, `README.md`, `CHANGELOG.md`, `src/lib.rs`, tests, examples, and benches.
+- [ ] **Finalize public API & SemVer surface (`src/lib.rs`, `src/error.rs`):**
+  - Re-export `ZstdError` (and optionally `Result`) at crate root?
+  - Mark `ZstdError` as `#[non_exhaustive]` so adding error variants later is non-breaking?
+  - Decide module visibility: keep internal modules (`decoder`, `encoder`, `frame`, `fse`, `huffman`, `tables`, `xxhash`, `profiling`) `pub mod`, mark low-level modules `#[doc(hidden)]`, or restrict to `pub(crate)`?
+- [ ] **CLI binary packaging (`src/main.rs`):** Keep `[[bin]]` in the published crate, gate it behind an optional `cli` feature, or move it to `examples/`?
+- [ ] **License:** Keep MIT-only or dual-license `MIT OR Apache-2.0`?
 
 ---
 
-## Step 4 — Publish `v0.1.0`
+## Phase B — Automated & Manual Review Gate (PR `pre-release-complete` → `main`)
 
-- [ ] Check crate name availability on [crates.io](https://crates.io) (note: crates.io treats `_` and `-` as equivalent; verify `zstd_rs` / `zstd-rs` availability or choose a distinct name if taken).
-- [ ] Verify package contents and dry-run publish:
+**This is where manual and automated reviews fit:** right after Phase A locks down the public API/name, and **before** merging to `main` or tagging `v0.1.0`.
+
+### B.1 — Push Branch & Open PR (Cross-Platform CI Gate)
+- [ ] Push `pre-release-complete` to `origin` and open a PR against `main`.
+- [ ] Verify **all 7 CI jobs** pass cleanly on the PR:
+  - `ubuntu-latest` (`x86_64`, SSE2 `match_tags_16` + `zstd` interop)
+  - `macos-latest` (`aarch64`, NEON + `zstd` interop)
+  - `windows-latest` (`x86_64`, MSVC + SSE2)
+  - `wasm32-unknown-unknown` (`std` + `no_std`)
+  - `lint` (`rustfmt`, `clippy --all-targets`, `no_std` clippy/tests, `rustdoc -D warnings`)
+  - `profiling` (`--features profiling`)
+  - `msrv` (Rust `1.88.0`, `std` + `no_std`)
+
+### B.2 — Automated Reviews
+- [ ] **Multi-angle automated code & security review** on the PR diff (`main..pre-release-complete`):
+  - Unsafe & soundness audit (all `unsafe` blocks, `no_std` `OnceLock`, wildcopy bounds, SIMD intrinsics).
+  - Public API & rustdoc ergonomics audit.
+  - Concurrency & bounded-memory review (`compress_chunks_parallel`, `StreamEncoder` parallel batching).
+  - RFC 8878 spec compliance & edge-case review (`tests/conformance.rs`, LDM `LdmGapSink`).
+- [ ] **Automated dependency & packaging hygiene:**
+  - `cargo package --list` (verify zero stray `fuzz/`, `benches/c_zstd_compare/`, `docs/`, or corpus files).
+  - `cargo publish --dry-run` (verify tarball builds cleanly in isolation).
+  - Optional: `cargo audit` (if installed) and `RUSTFLAGS="-Z sanitizer=address" cargo +nightly test --release` on Linux/macOS.
+
+### B.3 — Manual Review (Human Sign-Off)
+Focused high-leverage review areas:
+- [ ] **Public API contract:** `src/lib.rs`, `src/error.rs`, `src/stream.rs` (`CompressOptions`, `DecompressOptions`, `StreamEncoder`, `StreamDecoder`, `Encoder`, `Decoder`), `src/frame.rs` (`Compressor`, `Decompressor`), `src/dict.rs` (`Dictionary`).
+- [ ] **Safety-critical `unsafe` blocks:** `src/lib.rs` (`once::OnceLock`), `src/decoder/sequences.rs`, `src/huffman.rs`, `src/fse.rs`, `src/encoder/lz77.rs`.
+- [ ] **New Milestone 1–5 logic:** `no_std` feature gating, Huffman conformance fixes, negative fast levels (`-5..=-1`), LDM rolling hash + `LdmGapSink`, multi-threaded wave scheduler.
+- [ ] **External-facing docs:** `README.md`, `CHANGELOG.md`, `Cargo.toml` metadata, and crate-level rustdoc (`cargo doc --no-deps --open`).
+- [ ] Address all automated + manual review findings on `pre-release-complete` and confirm CI stays green.
+
+---
+
+## Phase C — Merge, Tag & Publish `v0.1.0`
+
+- [ ] Set final release date in `CHANGELOG.md`.
+- [ ] Merge `pre-release-complete` → `main` and confirm CI is green on `main`.
+- [ ] Run final local pre-publish check on clean `main`:
   ```bash
   cargo package --list
   cargo publish --dry-run
   ```
-- [ ] Tag and publish:
+- [ ] Tag and publish to crates.io:
   ```bash
   git tag -a v0.1.0 -m "v0.1.0: Initial pure-Rust Zstandard release"
   git push origin v0.1.0
   cargo publish
   ```
-- [ ] Clean up merged local feature branches (`phase2-architecture`, `autoresearch-*`, `phase3*`).
+- [ ] Verify the crate page on crates.io and confirm the `docs.rs` documentation build succeeds.
+- [ ] Create a GitHub Release for `v0.1.0` from `CHANGELOG.md`.
+- [ ] Clean up merged local & remote feature branches (`phase2-architecture`, `autoresearch-*`, `phase3*`, `pre-release-complete`).
 
 ---
 
-## Step 5 — Post-`v0.1.0` Roadmap (v0.2+)
+## Post-`v0.1.0` Roadmap (v0.2+)
 
-Prioritized follow-up features after the initial release:
-
-- [x] **1. `no_std` + `alloc` support:** Gate `std::io` adapters behind the default `std` feature so core `compress`/`decompress` and streaming chunk APIs work in WASM, kernels, and embedded environments.
-- [x] **2. Official Facebook `zstd` decode test corpus:** Comprehensive RFC 8878 golden and malformed-frame conformance suite (`tests/conformance.rs`) verified against `zstd 1.5.7` in CI.
-- [x] **3. Multi-threaded frame compression (`-T0` style):** Bounded-memory parallel chunk compression (`CompressOptions::workers(usize)`) via `std::thread::scope` with zero extra runtime dependencies.
-- [x] **4. Negative fast levels (`-1` to `-5`) & long-distance matching (`--long`):** Ultra-fast accelerated mode (`-5..=-1`) and large-window (`window_log` up to `27` / 128 MiB) rolling-hash LDM (`CompressOptions::long_distance_matching(true)`).
-- [ ] **5. Targeted speed follow-ups (from `ideas.md`):**
-   - `ZSTD_ROW_HASH_CACHE` for Greedy/Lazy (L5–12)
-   - True 3-byte hashing (`PRIME3BYTES`) for Optimal BT (L18–19)
-   - `rep1` zero-literal chaining + treeless Huffman reuse heuristic for Fast/DFast (L1–4)
+- [ ] Capture `x86_64` Linux in-process C `libzstd` vs `zstd_rs` benchmark numbers and add them to `README.md`.
+- [ ] Targeted speed follow-ups (from `ideas.md`):
+  - `ZSTD_ROW_HASH_CACHE` for Greedy/Lazy (L5–12)
+  - True 3-byte hashing (`PRIME3BYTES`) for Optimal BT (L18–19)
+  - `rep1` zero-literal chaining + treeless Huffman reuse heuristic for Fast/DFast (L1–4)
+- [ ] Single-frame overlapped multi-threaded compression (bringing MT ratio within `<0.2%` of single-threaded).

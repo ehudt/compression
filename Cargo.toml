@@ -61,3 +61,7 @@ proptest = "1"
 inherits = "release"
 debug = true
 strip = "none"
+
+[package.metadata.docs.rs]
+features = ["std"]
+all-features = false

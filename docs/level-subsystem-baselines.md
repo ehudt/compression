@@ -1,10 +1,38 @@
 # Compression Level Subsystem Baselines
 
-This document records the current post-Phase-2.5 Silesia comparison against
-reference `zstd` (`v1.5.7`) and the tradeoff policy for each compression
-subsystem.
+This document records Silesia corpus reference numbers for `zstd_rs` and the tradeoff
+policy for each compression subsystem.
 
-Use this as the static reference table during autoresearch runs (`--implementation ours`).
+## Current In-Process Baseline (`zstd_rs` vs. C `libzstd 1.6.0`, Apple M1 Max)
+
+Captured apples-to-apples **in-process** on Silesia (12 files / 202.1 MiB, checksums enabled,
+reusable contexts, zero CLI subprocess overhead) via:
+
+```bash
+cargo run --release --manifest-path benches/c_zstd_compare/Cargo.toml -- \
+  --corpus ~/silesia --levels -3,-1,1,2,3,5,9,13,16 --min-ms 500
+```
+
+| Level | `zstd_rs` ratio | C `libzstd` ratio | Ratio % | `zstd_rs` comp | C `libzstd` comp | Comp % | `zstd_rs` decomp | C `libzstd` decomp | Decomp % |
+| ----- | --------------: | ----------------: | ------: | -------------: | ---------------: | -----: | ---------------: | -----------------: | -------: |
+| `-3`  | `2.445` | `2.240` | `109.2%` | `626.8 MB/s` | `705.3 MB/s` | `88.9%` | `1207.5 MB/s` | `1831.1 MB/s` | `65.9%` |
+| `-1`  | `2.659` | `2.438` | `109.1%` | `548.5 MB/s` | `638.5 MB/s` | `85.9%` | `1164.2 MB/s` | `1703.9 MB/s` | `68.3%` |
+| `1`   | `2.846` | `2.894` | `98.4%`  | `478.2 MB/s` | `564.6 MB/s` | `84.7%` | `1236.5 MB/s` | `1314.6 MB/s` | `94.1%` |
+| `2`   | `3.002` | `3.057` | `98.2%`  | `395.1 MB/s` | `431.0 MB/s` | `91.7%` | `1189.9 MB/s` | `1227.6 MB/s` | `96.9%` |
+| `3`   | `3.145` | `3.205` | `98.1%`  | `317.3 MB/s` | `339.0 MB/s` | `93.6%` | `1169.0 MB/s` | `1192.0 MB/s` | `98.1%` |
+| `5`   | `3.366` | `3.377` | `99.7%`  | `160.6 MB/s` | `163.7 MB/s` | `98.1%` | `1208.5 MB/s` | `1177.7 MB/s` | `102.6%` |
+| `9`   | `3.559` | `3.587` | `99.2%`  | `60.9 MB/s`  | `80.3 MB/s`  | `75.8%` | `1286.9 MB/s` | `1310.3 MB/s` | `98.2%` |
+| `13`  | `3.640` | `3.673` | `99.1%`  | `14.1 MB/s`  | `16.8 MB/s`  | `83.9%` | `1363.2 MB/s` | `1403.9 MB/s` | `97.1%` |
+| `16`  | `3.816` | `3.836` | `99.5%`  | `6.3 MB/s`   | `6.7 MB/s`   | `94.3%` | `1296.7 MB/s` | `1305.9 MB/s` | `99.3%` |
+
+*(Multi-threaded `workers = 10`: L1 `2631.0 MB/s`, L3 `1727.0 MB/s`, L5 `830.5 MB/s`.)*
+
+---
+
+## Historical CLI Reference Snapshot (Post-Phase-2.5 Autoresearch)
+
+Use this static reference table during autoresearch runs (`examples/silesia_bench --implementation ours`).
+Note that the `Ref` columns below invoked the `zstd 1.5.7` CLI binary as a subprocess.
 Do **not** re-run `--implementation both` on every experiment.
 
 ## Subsystems
