@@ -11,8 +11,9 @@ struct RoundtripInput {
 }
 
 fuzz_target!(|input: RoundtripInput| {
-    // Clamp level to valid 1..=19 range (20..=22 mirror 19) and bound length for throughput.
-    let level = (input.raw_level % 19) as i32 + 1;
+    // Exercise both negative fast levels (-5..=-1) and positive levels (1..=19).
+    let idx = (input.raw_level % 24) as i32;
+    let level = if idx < 5 { -(idx + 1) } else { idx - 4 };
     let slice = if input.data.len() > 262_144 {
         &input.data[..262_144]
     } else {

@@ -1247,7 +1247,12 @@ mod tests {
 
     #[test]
     fn test_various_sizes() {
-        for size in [0, 1, 255, 256, 1024, 10_000, 100_000] {
+        let sizes: &[usize] = if cfg!(miri) {
+            &[0, 1, 255, 256, 1024, 4096]
+        } else {
+            &[0, 1, 255, 256, 1024, 10_000, 100_000]
+        };
+        for &size in sizes {
             let data: Vec<u8> = (0..size).map(|i| (i * 7 + 13) as u8).collect();
             let compressed = compress(&data, 1).unwrap();
             let decompressed = decompress(&compressed).unwrap();
@@ -1295,10 +1300,11 @@ mod tests {
     fn test_large_window_round_trip() {
         // 512 KiB of repetitive text — spans 4 blocks, level 9 window_log=22 (4 MiB).
         // Cross-block history should improve compression vs no history.
+        let total = if cfg!(miri) { 8 * 1024 } else { 512 * 1024 };
         let data: Vec<u8> = b"the quick brown fox jumps over the lazy dog. "
             .iter()
             .cycle()
-            .take(512 * 1024)
+            .take(total)
             .cloned()
             .collect();
         let compressed = compress(&data, 9).unwrap();
@@ -1319,12 +1325,11 @@ mod tests {
         let mut cbuf = Vec::new();
         let mut dbuf = Vec::new();
 
-        let inputs: &[&[u8]] = &[
-            b"",
-            b"short test",
-            &b"the quick brown fox jumps over the lazy dog. ".repeat(400),
-            &(0..=255u8).cycle().take(16_384).collect::<Vec<_>>(),
-        ];
+        let rep_count = if cfg!(miri) { 40 } else { 400 };
+        let cycle_len = if cfg!(miri) { 2048 } else { 16_384 };
+        let rep_buf = b"the quick brown fox jumps over the lazy dog. ".repeat(rep_count);
+        let cycle_buf: Vec<u8> = (0..=255u8).cycle().take(cycle_len).collect();
+        let inputs: &[&[u8]] = &[b"", b"short test", &rep_buf, &cycle_buf];
 
         for &level in &[1, 3, 5, 9, 16] {
             for &data in inputs {

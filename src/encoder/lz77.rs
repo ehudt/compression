@@ -2452,7 +2452,7 @@ impl ParseSink for EventSink<'_> {
 /// Run LZ77 on `data` and produce a sequence of events.
 pub fn parse(data: &[u8], cfg: &MatchConfig) -> Vec<Event> {
     let mut events = Vec::new();
-    let mut finder = MatchFinder::new(cfg);
+    let mut finder = MatchFinder::new_for_size(cfg, data.len());
     parse_ranges(
         data,
         0,
@@ -2467,7 +2467,7 @@ pub fn parse(data: &[u8], cfg: &MatchConfig) -> Vec<Event> {
 
 /// Run LZ77 on `data` and stream events to `sink`.
 pub fn parse_with_sink(data: &[u8], cfg: &MatchConfig, sink: impl ParseSink) {
-    let mut finder = MatchFinder::new(cfg);
+    let mut finder = MatchFinder::new_for_size(cfg, data.len());
     parse_ranges(data, 0, data.len(), &mut finder, sink);
 }
 
@@ -4337,7 +4337,7 @@ mod tests {
             min_match: 3,
             ..MatchConfig::for_level(1)
         };
-        let mut finder3 = MatchFinder::new(&cfg3);
+        let mut finder3 = MatchFinder::new_for_size(&cfg3, data.len());
 
         // First lookup inserts pos=0; no prior entry → no match.
         assert!(finder3.lookup_fast(data, 0).is_none());
@@ -4360,7 +4360,7 @@ mod tests {
             min_match: 7,
             ..MatchConfig::for_level(1)
         };
-        let mut finder7 = MatchFinder::new(&cfg7);
+        let mut finder7 = MatchFinder::new_for_size(&cfg7, data.len());
         finder7.lookup_fast(data, 0);
         assert!(
             finder7.lookup_fast(data, 8).is_none(),
@@ -4385,7 +4385,7 @@ mod tests {
             min_match: 4,
             ..MatchConfig::for_level(3)
         }; // DFast
-        let mut finder = MatchFinder::new(&cfg);
+        let mut finder = MatchFinder::new_for_size(&cfg, data.len());
 
         // Insert pos=0; no prior entries → no match.
         assert!(finder.lookup_dfast(&data, 0).is_none());
@@ -4500,7 +4500,7 @@ mod tests {
             min_match: 4,
             ..MatchConfig::for_level(13)
         };
-        let mut finder = MatchFinder::new(&cfg);
+        let mut finder = MatchFinder::new_for_size(&cfg, data.len());
         let full_data_len = data.len();
         let data_slice = &data[..full_data_len];
 
@@ -4526,7 +4526,7 @@ mod tests {
             min_match: 4,
             ..MatchConfig::for_level(13)
         };
-        let mut finder = MatchFinder::new(&cfg);
+        let mut finder = MatchFinder::new_for_size(&cfg, data.len());
         let data_slice = &data[..];
 
         // Insert pos=0.
@@ -4756,7 +4756,7 @@ mod tests {
             min_match: 3,
             ..MatchConfig::for_level(5)
         };
-        let mut finder = MatchFinder::new(&cfg);
+        let mut finder = MatchFinder::new_for_size(&cfg, full_data.len());
         let mut events = Vec::new();
 
         // Process block 1 first to populate the history.

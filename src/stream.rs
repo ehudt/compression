@@ -1851,10 +1851,15 @@ mod tests {
 
     #[test]
     fn test_stream_encoder_decoder_roundtrip_and_memory_bounds() {
-        // Use small window_log = 15 (32 KiB) over 512 KiB of data to exercise multiple
+        // Use small window_log over multi-window data to exercise multiple
         // compactions in both StreamEncoder and StreamDecoder.
-        let mut data = Vec::with_capacity(512 * 1024);
-        for i in 0..(512 * 1024 / 64) {
+        let (total_len, wlog, in_chunk) = if cfg!(miri) {
+            (12 * 1024, 11, 1500)
+        } else {
+            (512 * 1024, 15, 10_000)
+        };
+        let mut data = Vec::with_capacity(total_len);
+        for i in 0..(total_len / 64) {
             let line = format!(
                 "record-{:05}: the quick brown fox jumps over the lazy dog!\n",
                 i % 97
@@ -1862,16 +1867,19 @@ mod tests {
             data.extend_from_slice(line.as_bytes());
         }
 
-        let enc_opts = CompressOptions::new()
+        let mut enc_opts = CompressOptions::new()
             .level(3)
-            .window_log(15)
+            .window_log(wlog)
             .content_checksum(true);
+        if cfg!(miri) {
+            enc_opts = enc_opts.pledged_src_size(data.len() as u64);
+        }
         let mut enc = StreamEncoder::with_options(enc_opts).unwrap();
         let mut compressed = Vec::new();
         let mut out_chunk = [0u8; 4096];
 
         let mut peak_enc_history = 0usize;
-        for chunk in data.chunks(10_000) {
+        for chunk in data.chunks(in_chunk) {
             let mut pos = 0;
             while pos < chunk.len() {
                 let p = enc.compress_chunk(&chunk[pos..], &mut out_chunk).unwrap();
@@ -1911,12 +1919,15 @@ mod tests {
         assert_eq!(decompressed, data);
 
         // Decoder sliding window must stay bounded around window_size + slack (~160 KiB),
-        // strictly less than the full 512 KiB output!
-        assert!(
-            peak_dec_window < data.len(),
-            "decoder window was not compacted: {peak_dec_window} vs total {}",
-            data.len()
-        );
+        // strictly less than the full 512 KiB output! (Under Miri, input is scaled to 12 KiB
+        // which is below the 128 KiB compaction slack.)
+        if !cfg!(miri) {
+            assert!(
+                peak_dec_window < data.len(),
+                "decoder window was not compacted: {peak_dec_window} vs total {}",
+                data.len()
+            );
+        }
     }
 
     #[cfg(feature = "std")]
@@ -1976,16 +1987,24 @@ mod tests {
     #[test]
     fn test_all_strategies_compact_cleanly() {
         // Exercise Fast (1), DFast (3), Greedy (5), Lazy (7), Lazy2 (10), BtLazy2 (13), BtOpt (16)
-        // with small window_log = 14 (16 KiB) over 96 KiB so compaction triggers across every strategy.
+        // with small window_log so compaction triggers across every strategy.
+        let (total_len, wlog) = if cfg!(miri) {
+            (6 * 1024, 11)
+        } else {
+            (96 * 1024, 14)
+        };
         let data: Vec<u8> = b"alpha beta gamma delta epsilon zeta eta theta 0123456789\n"
             .iter()
             .copied()
             .cycle()
-            .take(96 * 1024)
+            .take(total_len)
             .collect();
 
         for level in [1, 3, 5, 7, 10, 13, 16] {
-            let opts = CompressOptions::new().level(level).window_log(14);
+            let mut opts = CompressOptions::new().level(level).window_log(wlog);
+            if cfg!(miri) {
+                opts = opts.pledged_src_size(data.len() as u64);
+            }
             let mut enc = Encoder::with_options(Vec::new(), opts).unwrap();
             enc.write_all(&data).unwrap();
             let compressed = enc.finish().unwrap();

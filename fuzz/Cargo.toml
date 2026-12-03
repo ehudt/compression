@@ -32,3 +32,17 @@ path = "fuzz_targets/fuzz_diff_zstd.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_stream"
+path = "fuzz_targets/fuzz_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dict"
+path = "fuzz_targets/fuzz_dict.rs"
+test = false
+doc = false
+bench = false
