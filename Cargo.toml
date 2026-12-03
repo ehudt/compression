@@ -27,8 +27,9 @@ exclude = [
 ]
 
 [features]
-default = []
-profiling = ["dep:pprof"]
+default = ["std"]
+std = ["thiserror/std"]
+profiling = ["std", "dep:pprof"]
 
 [[bench]]
 name = "compression"
@@ -45,10 +46,11 @@ harness = false
 [[bin]]
 name = "zstd_rs"
 path = "src/main.rs"
+required-features = ["std"]
 
 [dependencies]
 pprof = { version = "0.14", optional = true, features = ["criterion", "flamegraph"] }
-thiserror = "2"
+thiserror = { version = "2", default-features = false }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }

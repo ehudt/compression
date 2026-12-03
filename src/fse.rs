@@ -8,6 +8,8 @@
 //! - Jarek Duda's ANS paper: <https://arxiv.org/abs/1311.2540>
 
 use crate::error::{Result, ZstdError};
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// Maximum FSE table log (accuracy_log).
 pub const FSE_MAX_TABLELOG: u8 = 12;
@@ -950,7 +952,7 @@ fn load_bitreader_window(data: &[u8], ptr: usize) -> u64 {
         let mut bytes = [0u8; 8];
         // SAFETY: `avail < 8`, `ptr + avail == data.len()`, and `bytes` is a distinct stack buffer of size 8.
         unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr().add(ptr), bytes.as_mut_ptr(), avail);
+            core::ptr::copy_nonoverlapping(data.as_ptr().add(ptr), bytes.as_mut_ptr(), avail);
         }
         u64::from_le_bytes(bytes)
     }

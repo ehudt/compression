@@ -19,9 +19,12 @@ use crate::frame::{
 };
 use crate::huffman::{HuffmanDecodeTable, HuffmanTable};
 use crate::xxhash::XxHash64;
+use alloc::vec::Vec;
+#[cfg(feature = "std")]
 use std::io::{self, Read, Write};
 
-/// Default staging buffer size for [`Encoder`] and [`Decoder`] `std::io` adapters (64 KiB).
+/// Default staging buffer size for `Encoder` and `Decoder` `std::io` adapters (64 KiB).
+#[cfg(feature = "std")]
 const IO_BUF_SIZE: usize = 64 * 1024;
 
 /// Builder configuring Zstandard compression for [`StreamEncoder`], [`Encoder`],
@@ -1051,7 +1054,7 @@ impl StreamDecoder {
                             break;
                         }
                         // Temporarily take `block_buf` to satisfy borrow checker without cloning.
-                        let staged = std::mem::take(&mut self.block_buf);
+                        let staged = core::mem::take(&mut self.block_buf);
                         let res = self.decode_staged_block(
                             &staged[..payload_size],
                             last_block,
@@ -1347,284 +1350,294 @@ impl StreamDecoder {
 
 // ── std::io Adapters ─────────────────────────────────────────────────────────
 
-/// Streaming Zstandard encoder implementing [`std::io::Write`].
-///
-/// Call [`finish`](Self::finish) when done writing to emit the final zstd block and
-/// optional content checksum, or wrap with [`auto_finish`](Self::auto_finish) to
-/// finalize automatically on drop.
-///
-/// # Example
-///
-/// ```rust
-/// use std::io::Write;
-/// use zstd_rs::{Encoder, decompress};
-///
-/// let mut encoder = Encoder::new(Vec::new(), 3).unwrap();
-/// encoder.write_all(b"streaming ").unwrap();
-/// encoder.write_all(b"zstd compression!").unwrap();
-/// let compressed = encoder.finish().unwrap();
-///
-/// assert_eq!(decompress(&compressed).unwrap(), b"streaming zstd compression!");
-/// ```
-pub struct Encoder<W: Write> {
-    writer: W,
-    stream: StreamEncoder,
-    out_buf: Vec<u8>,
-}
+#[cfg(feature = "std")]
+mod io_adapters {
+    use super::*;
 
-impl<W: Write> Encoder<W> {
-    /// Create a new streaming encoder writing compressed data to `writer` at `level` (`1..=22`).
-    pub fn new(writer: W, level: i32) -> io::Result<Self> {
-        Self::with_options(writer, CompressOptions::new().level(level))
-    }
-
-    /// Create a new streaming encoder writing compressed data to `writer` with [`CompressOptions`].
-    pub fn with_options(writer: W, options: CompressOptions) -> io::Result<Self> {
-        let stream = StreamEncoder::with_options(options)?;
-        Ok(Self {
-            writer,
-            stream,
-            out_buf: vec![0u8; IO_BUF_SIZE],
-        })
-    }
-
-    /// Borrow the underlying writer.
-    pub fn get_ref(&self) -> &W {
-        &self.writer
-    }
-
-    /// Mutably borrow the underlying writer.
-    pub fn get_mut(&mut self) -> &mut W {
-        &mut self.writer
-    }
-
-    /// Finalize the zstd frame, flush the underlying writer, and return it.
-    pub fn finish(mut self) -> io::Result<W> {
-        while !self.stream.is_finished() {
-            let n = self.stream.finish(&mut self.out_buf)?;
-            if n > 0 {
-                self.writer.write_all(&self.out_buf[..n])?;
-            }
-        }
-        self.writer.flush()?;
-        Ok(self.writer)
-    }
-
-    /// Wrap this encoder so that the zstd frame is finalized automatically when dropped.
+    /// Streaming Zstandard encoder implementing [`std::io::Write`].
     ///
-    /// Note that errors encountered during drop are ignored; call
-    /// [`AutoFinishEncoder::finish`] explicitly if you need to inspect I/O errors.
-    pub fn auto_finish(self) -> AutoFinishEncoder<W> {
-        AutoFinishEncoder {
-            encoder: Some(self),
-        }
+    /// Call [`finish`](Self::finish) when done writing to emit the final zstd block and
+    /// optional content checksum, or wrap with [`auto_finish`](Self::auto_finish) to
+    /// finalize automatically on drop.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::io::Write;
+    /// use zstd_rs::{Encoder, decompress};
+    ///
+    /// let mut encoder = Encoder::new(Vec::new(), 3).unwrap();
+    /// encoder.write_all(b"streaming ").unwrap();
+    /// encoder.write_all(b"zstd compression!").unwrap();
+    /// let compressed = encoder.finish().unwrap();
+    ///
+    /// assert_eq!(decompress(&compressed).unwrap(), b"streaming zstd compression!");
+    /// ```
+    pub struct Encoder<W: Write> {
+        writer: W,
+        stream: StreamEncoder,
+        out_buf: Vec<u8>,
     }
 
-    fn drain_stream_output(&mut self) -> io::Result<()> {
-        while self.stream.pending_output_len() > 0 {
-            let prog = self.stream.compress_chunk(&[], &mut self.out_buf)?;
-            if prog.bytes_written > 0 {
-                self.writer.write_all(&self.out_buf[..prog.bytes_written])?;
-            } else {
-                break;
+    impl<W: Write> Encoder<W> {
+        /// Create a new streaming encoder writing compressed data to `writer` at `level` (`1..=22`).
+        pub fn new(writer: W, level: i32) -> io::Result<Self> {
+            Self::with_options(writer, CompressOptions::new().level(level))
+        }
+
+        /// Create a new streaming encoder writing compressed data to `writer` with [`CompressOptions`].
+        pub fn with_options(writer: W, options: CompressOptions) -> io::Result<Self> {
+            let stream = StreamEncoder::with_options(options)?;
+            Ok(Self {
+                writer,
+                stream,
+                out_buf: vec![0u8; IO_BUF_SIZE],
+            })
+        }
+
+        /// Borrow the underlying writer.
+        pub fn get_ref(&self) -> &W {
+            &self.writer
+        }
+
+        /// Mutably borrow the underlying writer.
+        pub fn get_mut(&mut self) -> &mut W {
+            &mut self.writer
+        }
+
+        /// Finalize the zstd frame, flush the underlying writer, and return it.
+        pub fn finish(mut self) -> io::Result<W> {
+            while !self.stream.is_finished() {
+                let n = self.stream.finish(&mut self.out_buf)?;
+                if n > 0 {
+                    self.writer.write_all(&self.out_buf[..n])?;
+                }
+            }
+            self.writer.flush()?;
+            Ok(self.writer)
+        }
+
+        /// Wrap this encoder so that the zstd frame is finalized automatically when dropped.
+        ///
+        /// Note that errors encountered during drop are ignored; call
+        /// [`AutoFinishEncoder::finish`] explicitly if you need to inspect I/O errors.
+        pub fn auto_finish(self) -> AutoFinishEncoder<W> {
+            AutoFinishEncoder {
+                encoder: Some(self),
             }
         }
-        Ok(())
-    }
-}
 
-impl<W: Write> Write for Encoder<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            let prog = self.stream.compress_chunk(buf, &mut self.out_buf)?;
-            if prog.bytes_written > 0 {
-                self.writer.write_all(&self.out_buf[..prog.bytes_written])?;
+        fn drain_stream_output(&mut self) -> io::Result<()> {
+            while self.stream.pending_output_len() > 0 {
+                let prog = self.stream.compress_chunk(&[], &mut self.out_buf)?;
+                if prog.bytes_written > 0 {
+                    self.writer.write_all(&self.out_buf[..prog.bytes_written])?;
+                } else {
+                    break;
+                }
             }
-            if prog.bytes_read > 0 {
-                self.drain_stream_output()?;
-                return Ok(prog.bytes_read);
+            Ok(())
+        }
+    }
+
+    impl<W: Write> Write for Encoder<W> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            loop {
+                let prog = self.stream.compress_chunk(buf, &mut self.out_buf)?;
+                if prog.bytes_written > 0 {
+                    self.writer.write_all(&self.out_buf[..prog.bytes_written])?;
+                }
+                if prog.bytes_read > 0 {
+                    self.drain_stream_output()?;
+                    return Ok(prog.bytes_read);
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            loop {
+                let n = self.stream.flush(&mut self.out_buf)?;
+                if n > 0 {
+                    self.writer.write_all(&self.out_buf[..n])?;
+                }
+                if self.stream.pending_output_len() == 0 {
+                    break;
+                }
+            }
+            self.writer.flush()
+        }
+    }
+
+    /// Wrapper around [`Encoder`] that automatically finishes the zstd frame on [`Drop`].
+    ///
+    /// Created via [`Encoder::auto_finish`].
+    pub struct AutoFinishEncoder<W: Write> {
+        encoder: Option<Encoder<W>>,
+    }
+
+    impl<W: Write> AutoFinishEncoder<W> {
+        /// Borrow the underlying writer.
+        pub fn get_ref(&self) -> &W {
+            self.encoder
+                .as_ref()
+                .expect("AutoFinishEncoder already finished")
+                .get_ref()
+        }
+
+        /// Mutably borrow the underlying writer.
+        pub fn get_mut(&mut self) -> &mut W {
+            self.encoder
+                .as_mut()
+                .expect("AutoFinishEncoder already finished")
+                .get_mut()
+        }
+
+        /// Explicitly finalize the frame and return the underlying writer (propagating any error).
+        pub fn finish(mut self) -> io::Result<W> {
+            self.encoder
+                .take()
+                .expect("AutoFinishEncoder already finished")
+                .finish()
+        }
+    }
+
+    impl<W: Write> Write for AutoFinishEncoder<W> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.encoder
+                .as_mut()
+                .expect("AutoFinishEncoder already finished")
+                .write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.encoder
+                .as_mut()
+                .expect("AutoFinishEncoder already finished")
+                .flush()
+        }
+    }
+
+    impl<W: Write> Drop for AutoFinishEncoder<W> {
+        fn drop(&mut self) {
+            if let Some(encoder) = self.encoder.take() {
+                let _ = encoder.finish();
             }
         }
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        loop {
-            let n = self.stream.flush(&mut self.out_buf)?;
-            if n > 0 {
-                self.writer.write_all(&self.out_buf[..n])?;
+    /// Streaming Zstandard decoder implementing [`std::io::Read`].
+    ///
+    /// Supports single frames, concatenated frames, skippable frames, dictionaries,
+    /// incremental checksum verification, and configurable window/output limits.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::io::Read;
+    /// use zstd_rs::{Decoder, compress};
+    ///
+    /// let compressed = compress(b"hello from Decoder<R>!", 3).unwrap();
+    /// let mut decoder = Decoder::new(&compressed[..]);
+    /// let mut out = String::new();
+    /// decoder.read_to_string(&mut out).unwrap();
+    /// assert_eq!(out, "hello from Decoder<R>!");
+    /// ```
+    pub struct Decoder<R: Read> {
+        reader: R,
+        stream: StreamDecoder,
+        in_buf: Vec<u8>,
+        in_pos: usize,
+        in_len: usize,
+        eof_reached: bool,
+    }
+
+    impl<R: Read> Decoder<R> {
+        /// Create a new streaming decoder reading compressed bytes from `reader` with default options.
+        pub fn new(reader: R) -> Self {
+            Self::with_options(reader, DecompressOptions::new())
+        }
+
+        /// Create a new streaming decoder reading compressed bytes from `reader` with [`DecompressOptions`].
+        pub fn with_options(reader: R, options: DecompressOptions) -> Self {
+            Self {
+                reader,
+                stream: StreamDecoder::with_options(options),
+                in_buf: vec![0u8; IO_BUF_SIZE],
+                in_pos: 0,
+                in_len: 0,
+                eof_reached: false,
             }
-            if self.stream.pending_output_len() == 0 {
-                break;
-            }
         }
-        self.writer.flush()
-    }
-}
 
-/// Wrapper around [`Encoder`] that automatically finishes the zstd frame on [`Drop`].
-///
-/// Created via [`Encoder::auto_finish`].
-pub struct AutoFinishEncoder<W: Write> {
-    encoder: Option<Encoder<W>>,
-}
-
-impl<W: Write> AutoFinishEncoder<W> {
-    /// Borrow the underlying writer.
-    pub fn get_ref(&self) -> &W {
-        self.encoder
-            .as_ref()
-            .expect("AutoFinishEncoder already finished")
-            .get_ref()
-    }
-
-    /// Mutably borrow the underlying writer.
-    pub fn get_mut(&mut self) -> &mut W {
-        self.encoder
-            .as_mut()
-            .expect("AutoFinishEncoder already finished")
-            .get_mut()
-    }
-
-    /// Explicitly finalize the frame and return the underlying writer (propagating any error).
-    pub fn finish(mut self) -> io::Result<W> {
-        self.encoder
-            .take()
-            .expect("AutoFinishEncoder already finished")
-            .finish()
-    }
-}
-
-impl<W: Write> Write for AutoFinishEncoder<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.encoder
-            .as_mut()
-            .expect("AutoFinishEncoder already finished")
-            .write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.encoder
-            .as_mut()
-            .expect("AutoFinishEncoder already finished")
-            .flush()
-    }
-}
-
-impl<W: Write> Drop for AutoFinishEncoder<W> {
-    fn drop(&mut self) {
-        if let Some(encoder) = self.encoder.take() {
-            let _ = encoder.finish();
+        /// Borrow the underlying reader.
+        pub fn get_ref(&self) -> &R {
+            &self.reader
         }
-    }
-}
 
-/// Streaming Zstandard decoder implementing [`std::io::Read`].
-///
-/// Supports single frames, concatenated frames, skippable frames, dictionaries,
-/// incremental checksum verification, and configurable window/output limits.
-///
-/// # Example
-///
-/// ```rust
-/// use std::io::Read;
-/// use zstd_rs::{Decoder, compress};
-///
-/// let compressed = compress(b"hello from Decoder<R>!", 3).unwrap();
-/// let mut decoder = Decoder::new(&compressed[..]);
-/// let mut out = String::new();
-/// decoder.read_to_string(&mut out).unwrap();
-/// assert_eq!(out, "hello from Decoder<R>!");
-/// ```
-pub struct Decoder<R: Read> {
-    reader: R,
-    stream: StreamDecoder,
-    in_buf: Vec<u8>,
-    in_pos: usize,
-    in_len: usize,
-    eof_reached: bool,
-}
+        /// Mutably borrow the underlying reader.
+        pub fn get_mut(&mut self) -> &mut R {
+            &mut self.reader
+        }
 
-impl<R: Read> Decoder<R> {
-    /// Create a new streaming decoder reading compressed bytes from `reader` with default options.
-    pub fn new(reader: R) -> Self {
-        Self::with_options(reader, DecompressOptions::new())
-    }
-
-    /// Create a new streaming decoder reading compressed bytes from `reader` with [`DecompressOptions`].
-    pub fn with_options(reader: R, options: DecompressOptions) -> Self {
-        Self {
-            reader,
-            stream: StreamDecoder::with_options(options),
-            in_buf: vec![0u8; IO_BUF_SIZE],
-            in_pos: 0,
-            in_len: 0,
-            eof_reached: false,
+        /// Consume this decoder and return the underlying reader.
+        pub fn into_inner(self) -> R {
+            self.reader
         }
     }
 
-    /// Borrow the underlying reader.
-    pub fn get_ref(&self) -> &R {
-        &self.reader
-    }
-
-    /// Mutably borrow the underlying reader.
-    pub fn get_mut(&mut self) -> &mut R {
-        &mut self.reader
-    }
-
-    /// Consume this decoder and return the underlying reader.
-    pub fn into_inner(self) -> R {
-        self.reader
-    }
-}
-
-impl<R: Read> Read for Decoder<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-
-        loop {
-            let prog = self
-                .stream
-                .decompress_chunk(&self.in_buf[self.in_pos..self.in_len], buf)?;
-            self.in_pos += prog.bytes_read;
-            if prog.bytes_written > 0 {
-                return Ok(prog.bytes_written);
-            }
-
-            if self.eof_reached {
+    impl<R: Read> Read for Decoder<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
                 return Ok(0);
             }
 
-            self.in_pos = 0;
-            self.in_len = 0;
             loop {
-                match self.reader.read(&mut self.in_buf) {
-                    Ok(0) => {
-                        self.stream.finish()?;
-                        self.eof_reached = true;
-                        return Ok(0);
+                let prog = self
+                    .stream
+                    .decompress_chunk(&self.in_buf[self.in_pos..self.in_len], buf)?;
+                self.in_pos += prog.bytes_read;
+                if prog.bytes_written > 0 {
+                    return Ok(prog.bytes_written);
+                }
+
+                if self.eof_reached {
+                    return Ok(0);
+                }
+
+                self.in_pos = 0;
+                self.in_len = 0;
+                loop {
+                    match self.reader.read(&mut self.in_buf) {
+                        Ok(0) => {
+                            self.stream.finish()?;
+                            self.eof_reached = true;
+                            return Ok(0);
+                        }
+                        Ok(n) => {
+                            self.in_len = n;
+                            break;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
                     }
-                    Ok(n) => {
-                        self.in_len = n;
-                        break;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
                 }
             }
         }
     }
 }
 
+#[cfg(feature = "std")]
+pub use io_adapters::{AutoFinishEncoder, Decoder, Encoder};
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "std")]
     use crate::frame::write_skippable_frame;
+    use alloc::format;
 
     #[test]
     fn test_stream_encoder_decoder_roundtrip_and_memory_bounds() {
@@ -1696,6 +1709,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn test_auto_finish_encoder_drops_valid_frame() {
         let mut compressed = Vec::new();
@@ -1709,6 +1723,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn test_stream_decoder_skippable_and_concatenated() {
         let f1 = crate::compress(b"part one ", 1).unwrap();
@@ -1725,6 +1740,7 @@ mod tests {
         assert_eq!(out, b"part one part two");
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn test_pledged_src_size_validation() {
         // Exact match succeeds
@@ -1746,6 +1762,7 @@ mod tests {
         assert!(enc.finish().is_err());
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn test_all_strategies_compact_cleanly() {
         // Exercise Fast (1), DFast (3), Greedy (5), Lazy (7), Lazy2 (10), BtLazy2 (13), BtOpt (16)

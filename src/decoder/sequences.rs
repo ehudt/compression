@@ -6,12 +6,15 @@
 use super::DecodeLimits;
 use crate::error::{Result, ZstdError};
 use crate::fse::{BitReader, FseDecodeTable, build_decode_table, read_distribution_table_into};
+use crate::once::OnceLock;
 use crate::tables::sequences::{
     LITERALS_LENGTH_DEFAULT_ACCURACY, LITERALS_LENGTH_DEFAULT_NORM, LITERALS_LENGTH_EXTRA,
     MATCH_LENGTH_DEFAULT_ACCURACY, MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_EXTRA,
     OFFSET_DEFAULT_ACCURACY, OFFSET_DEFAULT_NORM,
 };
-use std::sync::{Arc, OnceLock};
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// Pre-packed 8-byte sequence FSE decode entry (mirrors zstd's `ZSTD_seqSymbol`).
 ///
@@ -725,7 +728,7 @@ fn decode_and_execute_sequences_inner<const HAS_DICT_OR_OFFSET: bool>(
         } else if literal_length == 0 {
             match raw_offset {
                 1 => {
-                    std::mem::swap(&mut rep1, &mut rep0);
+                    core::mem::swap(&mut rep1, &mut rep0);
                     rep0
                 }
                 2 => {
@@ -747,7 +750,7 @@ fn decode_and_execute_sequences_inner<const HAS_DICT_OR_OFFSET: bool>(
             match raw_offset {
                 1 => rep0,
                 2 => {
-                    std::mem::swap(&mut rep1, &mut rep0);
+                    core::mem::swap(&mut rep1, &mut rep0);
                     rep0
                 }
                 _ => {
@@ -933,7 +936,7 @@ unsafe fn copy_literals_slow(src: *const u8, dst: *mut u8, len: usize) {
     if len > 0 {
         // SAFETY: Upheld by caller.
         unsafe {
-            std::ptr::copy_nonoverlapping(src, dst, len);
+            core::ptr::copy_nonoverlapping(src, dst, len);
         }
     }
 }
@@ -983,7 +986,7 @@ unsafe fn copy_match_from_dict_or_err(
     // SAFETY: `dict_start + from_dict <= dict_content.len()`, `[out_ptr + out_len, ... + from_dict)`
     // is within writable capacity, and `dict_content` (shared slice) cannot alias `out_ptr`.
     unsafe {
-        std::ptr::copy_nonoverlapping(
+        core::ptr::copy_nonoverlapping(
             dict_content.as_ptr().add(dict_start),
             out_ptr.add(out_len),
             from_dict,
@@ -1043,15 +1046,15 @@ unsafe fn copy_match_small_offset(
                 off += 8;
             }
         } else if seq_offset == 1 {
-            std::ptr::write_bytes(dst, *src, match_length);
+            core::ptr::write_bytes(dst, *src, match_length);
         } else {
             // Small overlapping offset (2..=7): `[src, src + seq_offset)` and `[dst, dst + seq_offset)`
             // are disjoint, and `seq_offset < 8 < match_length + 32`, then double-copy disjoint chunks.
-            std::ptr::copy_nonoverlapping(src, dst, seq_offset);
+            core::ptr::copy_nonoverlapping(src, dst, seq_offset);
             let mut copied = seq_offset;
             while copied < match_length {
                 let chunk = copied.min(match_length - copied);
-                std::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
+                core::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
                 copied += chunk;
             }
         }
@@ -1362,18 +1365,18 @@ fn copy_match_unchecked(output: &mut Vec<u8>, cur_len: usize, offset: usize, mat
         let dst = base.add(cur_len);
         if offset >= match_length {
             // Non-overlapping copy (vast majority of matches)
-            std::ptr::copy_nonoverlapping(base.add(src_start), dst, match_length);
+            core::ptr::copy_nonoverlapping(base.add(src_start), dst, match_length);
         } else if offset == 1 {
             // Single-byte RLE match
             let byte = *base.add(src_start);
-            std::ptr::write_bytes(dst, byte, match_length);
+            core::ptr::write_bytes(dst, byte, match_length);
         } else {
             // Overlapping match: copy initial `offset` bytes, then double-copy
-            std::ptr::copy_nonoverlapping(base.add(src_start), dst, offset);
+            core::ptr::copy_nonoverlapping(base.add(src_start), dst, offset);
             let mut copied = offset;
             while copied < match_length {
                 let chunk = copied.min(match_length - copied);
-                std::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
+                core::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
                 copied += chunk;
             }
         }

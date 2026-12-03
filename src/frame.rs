@@ -18,7 +18,9 @@ use crate::error::{Result, ZstdError};
 use crate::huffman::HuffmanDecodeTable;
 use crate::stream::{CompressOptions, DecompressOptions};
 use crate::xxhash::xxhash32;
-use std::cell::RefCell;
+use alloc::vec::Vec;
+#[cfg(feature = "std")]
+use core::cell::RefCell;
 
 /// Magic number identifying a zstd frame.
 pub const MAGIC: u32 = 0xFD2F_B528;
@@ -568,14 +570,53 @@ impl Decompressor {
     }
 }
 
+#[cfg(feature = "std")]
 thread_local! {
     static TLS_COMPRESSOR: RefCell<Compressor> = RefCell::new(Compressor::new());
     static TLS_DECOMPRESSOR: RefCell<Decompressor> = RefCell::new(Decompressor::new());
 }
 
+fn with_compressor<R>(f: impl FnOnce(&mut Compressor) -> R) -> R {
+    #[cfg(feature = "std")]
+    {
+        TLS_COMPRESSOR.with(|cell| {
+            if let Ok(mut comp) = cell.try_borrow_mut() {
+                f(&mut comp)
+            } else {
+                let mut comp = Compressor::new();
+                f(&mut comp)
+            }
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let mut comp = Compressor::new();
+        f(&mut comp)
+    }
+}
+
+fn with_decompressor<R>(f: impl FnOnce(&mut Decompressor) -> R) -> R {
+    #[cfg(feature = "std")]
+    {
+        TLS_DECOMPRESSOR.with(|cell| {
+            if let Ok(mut decomp) = cell.try_borrow_mut() {
+                f(&mut decomp)
+            } else {
+                let mut decomp = Decompressor::new();
+                f(&mut decomp)
+            }
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let mut decomp = Decompressor::new();
+        f(&mut decomp)
+    }
+}
+
 /// Compress `input` into a zstd frame using the given compression level (1-22).
 ///
-/// Reuses a thread-local [`Compressor`] context to avoid per-call hash/chain reallocation.
+/// Reuses a thread-local [`Compressor`] context when the `std` feature is enabled.
 pub fn compress(input: &[u8], level: i32) -> Result<Vec<u8>> {
     if !(1..=22).contains(&level) {
         return Err(ZstdError::InvalidLevel(level));
@@ -590,13 +631,7 @@ pub fn compress_with_dict(input: &[u8], level: i32, dict: &Dictionary) -> Result
         return Err(ZstdError::InvalidLevel(level));
     }
     let cfg = MatchConfig::for_level(level);
-    TLS_COMPRESSOR.with(|cell| {
-        if let Ok(mut comp) = cell.try_borrow_mut() {
-            comp.compress_with_config_and_dict(input, &cfg, true, dict)
-        } else {
-            Compressor::new().compress_with_config_and_dict(input, &cfg, true, dict)
-        }
-    })
+    with_compressor(|comp| comp.compress_with_config_and_dict(input, &cfg, true, dict))
 }
 
 /// Compress using an explicit `MatchConfig`, optionally including a content checksum.
@@ -605,13 +640,7 @@ pub fn compress_with_config(
     cfg: &MatchConfig,
     content_checksum: bool,
 ) -> Result<Vec<u8>> {
-    TLS_COMPRESSOR.with(|cell| {
-        if let Ok(mut comp) = cell.try_borrow_mut() {
-            comp.compress_with_config(input, cfg, content_checksum)
-        } else {
-            Compressor::new().compress_with_config(input, cfg, content_checksum)
-        }
-    })
+    with_compressor(|comp| comp.compress_with_config(input, cfg, content_checksum))
 }
 
 pub(crate) fn repeated_byte(data: &[u8]) -> Option<u8> {
@@ -633,44 +662,30 @@ pub(crate) fn repeated_byte(data: &[u8]) -> Option<u8> {
 
 /// Decompress a zstd stream from `input` using default RFC 8878 resource limits.
 pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
-    TLS_DECOMPRESSOR.with(|cell| {
-        if let Ok(mut decomp) = cell.try_borrow_mut() {
-            decomp.set_max_window_log(DEFAULT_MAX_WINDOW_LOG);
-            decomp.set_max_output_size(None);
-            decomp.decompress(input)
-        } else {
-            Decompressor::new().decompress(input)
-        }
+    with_decompressor(|decomp| {
+        decomp.set_max_window_log(DEFAULT_MAX_WINDOW_LOG);
+        decomp.set_max_output_size(None);
+        decomp.decompress(input)
     })
 }
 
 /// Decompress a zstd stream from `input`, rejecting outputs larger than `max_output_size`.
 pub fn decompress_with_limit(input: &[u8], max_output_size: usize) -> Result<Vec<u8>> {
-    TLS_DECOMPRESSOR.with(|cell| {
-        if let Ok(mut decomp) = cell.try_borrow_mut() {
-            decomp.set_max_window_log(DEFAULT_MAX_WINDOW_LOG);
-            decomp.set_max_output_size(Some(max_output_size));
-            let res = decomp.decompress(input);
-            decomp.set_max_output_size(None);
-            res
-        } else {
-            Decompressor::new()
-                .with_max_output_size(max_output_size)
-                .decompress(input)
-        }
+    with_decompressor(|decomp| {
+        decomp.set_max_window_log(DEFAULT_MAX_WINDOW_LOG);
+        decomp.set_max_output_size(Some(max_output_size));
+        let res = decomp.decompress(input);
+        decomp.set_max_output_size(None);
+        res
     })
 }
 
 /// Decompress a zstd stream from `input` using a pre-parsed [`Dictionary`].
 pub fn decompress_with_dict(input: &[u8], dict: &Dictionary) -> Result<Vec<u8>> {
-    TLS_DECOMPRESSOR.with(|cell| {
-        if let Ok(mut decomp) = cell.try_borrow_mut() {
-            decomp.set_max_window_log(DEFAULT_MAX_WINDOW_LOG);
-            decomp.set_max_output_size(None);
-            decomp.decompress_with_dict(input, dict)
-        } else {
-            Decompressor::new().decompress_with_dict(input, dict)
-        }
+    with_decompressor(|decomp| {
+        decomp.set_max_window_log(DEFAULT_MAX_WINDOW_LOG);
+        decomp.set_max_output_size(None);
+        decomp.decompress_with_dict(input, dict)
     })
 }
 
@@ -681,18 +696,12 @@ pub fn decompress_with_dict_and_limit(
     dict: &Dictionary,
     max_output_size: usize,
 ) -> Result<Vec<u8>> {
-    TLS_DECOMPRESSOR.with(|cell| {
-        if let Ok(mut decomp) = cell.try_borrow_mut() {
-            decomp.set_max_window_log(DEFAULT_MAX_WINDOW_LOG);
-            decomp.set_max_output_size(Some(max_output_size));
-            let res = decomp.decompress_with_dict(input, dict);
-            decomp.set_max_output_size(None);
-            res
-        } else {
-            Decompressor::new()
-                .with_max_output_size(max_output_size)
-                .decompress_with_dict(input, dict)
-        }
+    with_decompressor(|decomp| {
+        decomp.set_max_window_log(DEFAULT_MAX_WINDOW_LOG);
+        decomp.set_max_output_size(Some(max_output_size));
+        let res = decomp.decompress_with_dict(input, dict);
+        decomp.set_max_output_size(None);
+        res
     })
 }
 

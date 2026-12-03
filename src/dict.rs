@@ -16,7 +16,8 @@ use crate::encoder::block::{EncoderFseTables, SavedEncoderFseTable};
 use crate::error::{Result, ZstdError};
 use crate::fse::{FseCTable, read_distribution_table_into};
 use crate::huffman::{HuffmanDecodeTable, HuffmanTable, read_huffman_header};
-use std::sync::Arc;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 /// Magic number identifying an RFC 8878 §5 formatted dictionary (`0xEC30A437`).
 pub const DICT_MAGIC: u32 = 0xEC30_A437;
@@ -250,6 +251,7 @@ mod tests {
         MATCH_LENGTH_DEFAULT_ACCURACY, MATCH_LENGTH_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY,
         OFFSET_DEFAULT_NORM,
     };
+    use alloc::vec;
 
     fn make_valid_formatted_dict(dict_id: u32, rep: [u32; 3], content: &[u8]) -> Vec<u8> {
         let mut freqs = [0u32; 256];

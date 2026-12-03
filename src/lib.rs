@@ -36,6 +36,12 @@
 //! | [`xxhash`] | XXHash-64/32 content checksum |
 //! | [`error`] | Error types |
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+
 pub mod decoder;
 pub mod dict;
 pub mod encoder;
@@ -43,10 +49,74 @@ pub mod error;
 pub mod frame;
 pub mod fse;
 pub mod huffman;
+#[cfg(feature = "std")]
 pub mod profiling;
 pub mod stream;
 pub mod tables;
 pub mod xxhash;
+
+pub(crate) mod once {
+    #[cfg(feature = "std")]
+    pub(crate) use std::sync::OnceLock;
+
+    #[cfg(not(feature = "std"))]
+    pub(crate) struct OnceLock<T> {
+        ptr: core::sync::atomic::AtomicPtr<T>,
+    }
+
+    #[cfg(not(feature = "std"))]
+    impl<T> OnceLock<T> {
+        pub(crate) const fn new() -> Self {
+            Self {
+                ptr: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            }
+        }
+
+        pub(crate) fn get_or_init(&self, init: impl FnOnce() -> T) -> &T {
+            use alloc::boxed::Box;
+            use core::sync::atomic::Ordering;
+
+            let ptr = self.ptr.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                // SAFETY: non-null pointer was initialized via `Box::into_raw` and lives
+                // for at least `&self`.
+                return unsafe { &*ptr };
+            }
+            let boxed = Box::into_raw(Box::new(init()));
+            match self.ptr.compare_exchange(
+                core::ptr::null_mut(),
+                boxed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    // SAFETY: `boxed` was just published and remains valid while `&self` is alive.
+                    unsafe { &*boxed }
+                }
+                Err(existing) => {
+                    // SAFETY: `boxed` was never published; `existing` is validly initialized.
+                    unsafe {
+                        drop(Box::from_raw(boxed));
+                        &*existing
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(feature = "std"))]
+    impl<T> Drop for OnceLock<T> {
+        fn drop(&mut self) {
+            let ptr = *self.ptr.get_mut();
+            if !ptr.is_null() {
+                // SAFETY: `ptr` came from `Box::into_raw` and `&mut self` guarantees exclusivity.
+                unsafe {
+                    drop(alloc::boxed::Box::from_raw(ptr));
+                }
+            }
+        }
+    }
+}
 
 pub use crate::dict::{DICT_MAGIC, Dictionary};
 use crate::error::Result;
@@ -54,9 +124,10 @@ pub use crate::frame::{
     Compressor, DEFAULT_MAX_WINDOW_LOG, Decompressor, MAX_WINDOW_LOG, SKIPPABLE_MAGIC_END,
     SKIPPABLE_MAGIC_START, write_skippable_frame,
 };
+#[cfg(feature = "std")]
+pub use crate::stream::{AutoFinishEncoder, Decoder, Encoder};
 pub use crate::stream::{
-    AutoFinishEncoder, CompressOptions, Decoder, DecompressOptions, Encoder, StreamDecoder,
-    StreamEncoder, StreamProgress,
+    CompressOptions, DecompressOptions, StreamDecoder, StreamEncoder, StreamProgress,
 };
 
 /// Compress `data` at the given level (1–22).

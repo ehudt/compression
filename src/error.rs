@@ -48,8 +48,9 @@ pub enum ZstdError {
     InvalidDictionary(&'static str),
 }
 
-pub type Result<T> = std::result::Result<T, ZstdError>;
+pub type Result<T> = core::result::Result<T, ZstdError>;
 
+#[cfg(feature = "std")]
 impl From<ZstdError> for std::io::Error {
     fn from(err: ZstdError) -> Self {
         let kind = match err {

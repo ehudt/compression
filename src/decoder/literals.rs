@@ -2,7 +2,8 @@
 
 use crate::error::{Result, ZstdError};
 use crate::huffman::{HuffmanDecodeTable, read_huffman_header};
-use std::borrow::Cow;
+use alloc::borrow::Cow;
+use alloc::vec::Vec;
 
 /// The result of decoding a literals section.
 pub struct LiteralsSection<'a> {

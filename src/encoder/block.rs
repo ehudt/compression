@@ -18,12 +18,15 @@ use crate::fse::{
     FseCTable, build_decode_table, normalize_counts, optimal_table_log, write_distribution_table,
 };
 use crate::huffman::{HuffmanTable, MAX_SYMBOLS, write_huffman_header};
+use crate::once::OnceLock;
 use crate::tables::sequences::{
     LITERALS_LENGTH_DEFAULT_ACCURACY, LITERALS_LENGTH_DEFAULT_NORM, LITERALS_LENGTH_EXTRA,
     MATCH_LENGTH_DEFAULT_ACCURACY, MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_EXTRA,
     OFFSET_DEFAULT_ACCURACY, OFFSET_DEFAULT_NORM,
 };
-use std::sync::{Arc, OnceLock};
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// Reusable scratch buffers for zero-allocation-per-block compressed block encoding.
 #[derive(Default)]
@@ -157,7 +160,7 @@ impl ParseSink for SequenceCollector<'_> {
                         .cast::<u64>()
                         .write_unaligned(src.add(8).cast::<u64>().read_unaligned());
                 } else {
-                    std::ptr::copy_nonoverlapping(src, dst, len);
+                    core::ptr::copy_nonoverlapping(src, dst, len);
                 }
                 self.literals.set_len(dst_len + len);
             }
@@ -258,7 +261,7 @@ impl ParseSink for SequenceCollector<'_> {
                 } else if dst_len + lit_len <= cap {
                     // SAFETY: `lit_start + lit_len == lit_end <= data.len()` and `dst_len + lit_len <= cap`.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
+                        core::ptr::copy_nonoverlapping(
                             self.data.as_ptr().add(lit_start),
                             self.literals.as_mut_ptr().add(dst_len),
                             lit_len,
@@ -499,7 +502,7 @@ fn validate_sequences(
     initial_repeat_offsets: [usize; 3],
     prev_fse: &EncoderFseTables,
 ) -> bool {
-    std::panic::catch_unwind(|| {
+    let check = || {
         let mut rep = initial_repeat_offsets;
         let mut dec_fse = DecoderFseTables {
             ll: prev_fse
@@ -526,8 +529,15 @@ fn validate_sequences(
             return false;
         }
         reconstructed[prior_len..] == *original
-    })
-    .unwrap_or(false)
+    };
+    #[cfg(feature = "std")]
+    {
+        std::panic::catch_unwind(check).unwrap_or(false)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        check()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

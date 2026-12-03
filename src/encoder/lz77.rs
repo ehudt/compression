@@ -9,6 +9,7 @@ use crate::tables::sequences::{
     MATCH_LENGTH_DEFAULT_ACCURACY, MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_EXTRA,
     OFFSET_DEFAULT_ACCURACY, OFFSET_DEFAULT_NORM,
 };
+use alloc::vec::Vec;
 
 /// A parsed LZ77 match.
 #[derive(Debug, Clone, Copy)]
@@ -1984,7 +1985,7 @@ impl TagMatches16 {
 fn match_tags_16_nibble(tags: &[u8; 16], tag: u8) -> u64 {
     // SAFETY: `tags` is a valid `&[u8; 16]`, so NEON `vld1q_u8` reads 16 valid bytes.
     unsafe {
-        use std::arch::aarch64::*;
+        use core::arch::aarch64::*;
         let v = vld1q_u8(tags.as_ptr());
         let eq = vceqq_u8(v, vdupq_n_u8(tag));
         let nibbles = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
@@ -2026,7 +2027,7 @@ fn match_tags_16(tags: &[u8; 16], tag: u8) -> u16 {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     // SAFETY: `tags` and `BIT_MASK` are valid 16-byte arrays for NEON `vld1q_u8`.
     unsafe {
-        use std::arch::aarch64::*;
+        use core::arch::aarch64::*;
         const BIT_MASK: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
         let v = vld1q_u8(tags.as_ptr());
         let eq = vceqq_u8(v, vdupq_n_u8(tag));
@@ -2040,7 +2041,7 @@ fn match_tags_16(tags: &[u8; 16], tag: u8) -> u16 {
     // SAFETY: `tags` is a valid `&[u8; 16]` for unaligned 128-bit load `_mm_loadu_si128`,
     // and `target_feature = "sse2"` guarantees SSE2 intrinsics are available.
     unsafe {
-        use std::arch::x86_64::*;
+        use core::arch::x86_64::*;
         let v = _mm_loadu_si128(tags.as_ptr().cast::<__m128i>());
         let eq = _mm_cmpeq_epi8(v, _mm_set1_epi8(tag as i8));
         _mm_movemask_epi8(eq) as u16
@@ -3349,7 +3350,7 @@ fn parse_ranges_optimal(
     let prices = finder.opt_prices.clone();
     let ll0_price = prices.ll_price(0);
 
-    let mut scratch = std::mem::take(&mut finder.opt_scratch);
+    let mut scratch = core::mem::take(&mut finder.opt_scratch);
     scratch.cand_buf.clear();
     if scratch.dp.len() < OPT_NUM + 1 {
         scratch.dp.resize(OPT_NUM + 1, DpNode::default());
@@ -3726,6 +3727,7 @@ fn offset_code_bits(offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn test_no_match_on_random_data() {

@@ -16,6 +16,8 @@ use crate::fse::{
     BitReader, BitWriter, FseCTable, FseDecodeEntry, normalize_counts, optimal_table_log,
     read_distribution_table_into, write_distribution_table,
 };
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// Maximum number of symbols in a Huffman tree (all 256 byte values).
 pub const MAX_SYMBOLS: usize = 256;

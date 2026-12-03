@@ -27,6 +27,11 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
+      - name: Check no_std + alloc build
+        run: |
+          cargo check --no-default-features --lib
+          cargo clippy --no-default-features --lib -- -D warnings
+          cargo test --no-default-features --lib
       - name: Check rustdoc
         env:
           RUSTDOCFLAGS: -D warnings
@@ -72,8 +77,10 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - name: Check wasm32-unknown-unknown library build
-        run: cargo check --target wasm32-unknown-unknown --lib
+      - name: Check wasm32-unknown-unknown library build (std + no_std)
+        run: |
+          cargo check --target wasm32-unknown-unknown --lib
+          cargo check --no-default-features --target wasm32-unknown-unknown --lib
 
   profiling:
     name: Profiling Feature Check (Unix)

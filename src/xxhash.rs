@@ -243,6 +243,7 @@ fn read_u32_le(data: &[u8], offset: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     // Known test vectors derived from zstd's own checksum output.
     #[test]

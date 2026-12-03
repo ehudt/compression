@@ -7,6 +7,7 @@ use self::literals::decode_literals_into_with_limit;
 use self::sequences::{DecoderFseTables, decode_and_execute_sequences_with_dict};
 use crate::error::{Result, ZstdError};
 use crate::huffman::HuffmanDecodeTable;
+use alloc::vec::Vec;
 
 /// Maximum zstd block size per RFC 8878 §3.1.1.2.1 (128 KiB).
 pub const MAX_BLOCK_SIZE: usize = 128 * 1024;
@@ -172,7 +173,7 @@ pub fn decode_block_with_dict_and_limits(
             output
                 .try_reserve(block_size)
                 .map_err(|_| ZstdError::SizeLimit(new_len))?;
-            output.extend(std::iter::repeat_n(data[0], block_size));
+            output.extend(core::iter::repeat_n(data[0], block_size));
             Ok(())
         }
         2 => {
