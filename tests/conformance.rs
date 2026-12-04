@@ -154,10 +154,10 @@ fn zstd_cli_at_least(major: u32, minor: u32, patch: u32) -> bool {
     }
 }
 
-/// zstd before 1.6.0 accepts some frames that RFC 8878 forbids (checked against 1.5.5; 1.6.0
-/// rejects them). Cross-check those only with a CLI that is strict about them.
+/// zstd before 1.5.6 accepts some frames that RFC 8878 forbids (1.5.5 accepts them; 1.5.6, 1.5.7
+/// and 1.6.0 reject them). Cross-check those only with a CLI that is strict about them.
 fn zstd_cli_is_strict() -> bool {
-    zstd_cli_at_least(1, 6, 0)
+    zstd_cli_at_least(1, 5, 6)
 }
 
 fn zstd_cli_decompress(data: &[u8]) -> Option<Result<Vec<u8>, String>> {

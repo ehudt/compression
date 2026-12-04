@@ -75,7 +75,7 @@ failed against the unfixed code.
 | R-4 | Fixed. Caller mistakes (`window_log < 10`, skippable variant over 15, pledged-size mismatch, compressing after finish) were `CorruptData`, which maps to `io::ErrorKind::InvalidData`. They are now the new `InvalidParameter`, which maps to `InvalidInput`. |
 | R-5 | Fixed. `decoder/literals.rs`, `decoder/mod.rs`, `tables/sequences.rs`, `profiling.rs` and `error.rs` had no unit tests. The unused `OFFSET_EXTRA_BITS` table, which was all zeros, is removed. |
 | R-6 | Fixed. `--help` exited with status 1. |
-| Tests | With zstd 1.5.5, three conformance checks failed because that version accepts frames RFC 8878 forbids. Those checks now need zstd 1.6.0 or newer, as in CI. As root, a CLI test failed because root can write read-only files. That check is now skipped when the file is still writable. |
+| Tests | With zstd 1.5.5, three conformance checks failed because that version accepts frames RFC 8878 forbids. Those checks now need zstd 1.5.6 or newer (1.5.6, 1.5.7 and 1.6.0 all reject the frames). As root, a CLI test failed because root can write read-only files. That check is now skipped when the file is still writable. |
 
 **Also checked:** every `unsafe` site in `lz77.rs` was read, and no problems were found (this was "not covered"
 in section 4). An interop run compressed 29,160 frames and checked each one by decoding it with zstd 1.5.5. It
