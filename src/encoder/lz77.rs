@@ -651,6 +651,9 @@ pub struct MatchFinder {
     ldm: Option<LdmTable>,
     /// Whether LDM is enabled for the active frame.
     ldm_enabled: bool,
+    /// Bytes compared by binary-tree searches, so tests can check that they stay linear.
+    #[cfg(test)]
+    bt_bytes_compared: usize,
 }
 
 const BT_EMPTY: u32 = u32::MAX;
@@ -693,6 +696,8 @@ impl MatchFinder {
             opt_scratch: OptScratch::default(),
             ldm: None,
             ldm_enabled: false,
+            #[cfg(test)]
+            bt_bytes_compared: 0,
         };
         finder.reset_for_size(cfg, input_len);
         finder
@@ -1359,9 +1364,10 @@ impl MatchFinder {
             self.dubt_sort_bucket(full_data, pos, root, min_valid_pos);
         }
 
+        // Compare only up to the end of the block: more cannot lengthen the match, and on repetitive
+        // input it would make one-shot compression quadratic.
         let max_len = (block_end - pos).min(self.cfg.max_match);
         let nice_len = self.cfg.target_length.max(64).min(max_len);
-        let cmp_limit = full_data.len() - pos;
         let mut searches = self.cfg.search_depth();
         let ch = self.chain.as_mut_ptr();
         let data_ptr = full_data.as_ptr();
@@ -1384,17 +1390,20 @@ impl MatchFinder {
             }
 
             let cand_slot = (cand & mask) << 1;
-            let start_common = match_len_smaller.min(match_len_larger).min(cmp_limit);
-            let common = match_length_from(full_data, cand, pos, start_common, cmp_limit);
-            let block_common = common.min(max_len);
+            let start_common = match_len_smaller.min(match_len_larger);
+            let common = match_length_from(full_data, cand, pos, start_common, max_len);
+            #[cfg(test)]
+            {
+                self.bt_bytes_compared += common - start_common;
+            }
 
-            if block_common > best_len {
+            if common > best_len {
                 let off = pos - cand;
                 if best_len == 0
                     || prefer_match(
                         Match {
                             offset: off,
-                            length: block_common,
+                            length: common,
                         },
                         Match {
                             offset: best_off,
@@ -1402,7 +1411,7 @@ impl MatchFinder {
                         },
                     )
                 {
-                    best_len = block_common;
+                    best_len = common;
                     best_off = off;
                     if best_len >= nice_len {
                         // SAFETY: `smaller_write` and `larger_write` are `< chain.len()`.
@@ -1422,12 +1431,12 @@ impl MatchFinder {
                 }
             }
 
-            if common >= cmp_limit {
-                // Equal up to the end of the buffered input: the order is undecided, so drop the
+            if common >= max_len {
+                // Equal up to the limit: the order is undecided, so drop the
                 // subtree instead of guessing (see `dubt_insert_sorted`).
                 break;
             }
-            // SAFETY: `common < cmp_limit == full_data.len() - pos` and `cand < pos`,
+            // SAFETY: `common < max_len <= full_data.len() - pos` and `cand < pos`,
             // so `cand + common < pos + common < full_data.len()`.
             let go_left = unsafe { *data_ptr.add(cand + common) >= *data_ptr.add(pos + common) };
 
@@ -1517,13 +1526,13 @@ impl MatchFinder {
             self.dubt_sort_bucket(full_data, pos, root, min_valid_pos);
         }
 
+        // Compare only up to the end of the block, as in `bt_find_insert_bounded`.
         let max_len = (block_end - pos).min(self.cfg.max_match);
         let sufficient_len = if self.cfg.target_length > 0 {
             self.cfg.target_length.min(max_len)
         } else {
             max_len
         };
-        let cmp_limit = full_data.len() - pos;
         let min_match = self.cfg.min_match;
         let mut searches = self.cfg.search_depth();
         let ch = self.chain.as_mut_ptr();
@@ -1547,15 +1556,18 @@ impl MatchFinder {
             }
 
             let cand_slot = (cand & mask) << 1;
-            let start_common = match_len_smaller.min(match_len_larger).min(cmp_limit);
-            let common = match_length_from(full_data, cand, pos, start_common, cmp_limit);
-            let block_common = common.min(max_len);
+            let start_common = match_len_smaller.min(match_len_larger);
+            let common = match_length_from(full_data, cand, pos, start_common, max_len);
+            #[cfg(test)]
+            {
+                self.bt_bytes_compared += common - start_common;
+            }
 
-            if block_common > best_len {
-                best_len = block_common;
+            if common > best_len {
+                best_len = common;
                 out.push(Match {
                     offset: pos - cand,
-                    length: block_common,
+                    length: common,
                 });
                 if best_len >= sufficient_len {
                     // SAFETY: `smaller_write` and `larger_write` are `< chain.len()`.
@@ -1567,12 +1579,12 @@ impl MatchFinder {
                 }
             }
 
-            if common >= cmp_limit {
-                // Equal up to the end of the buffered input: the order is undecided, so drop the
+            if common >= max_len {
+                // Equal up to the limit: the order is undecided, so drop the
                 // subtree instead of guessing (see `dubt_insert_sorted`).
                 break;
             }
-            // SAFETY: `common < cmp_limit == full_data.len() - pos` and `cand < pos`,
+            // SAFETY: `common < max_len <= full_data.len() - pos` and `cand < pos`,
             // so `cand + common < pos + common < full_data.len()`.
             let go_left = unsafe { *data_ptr.add(cand + common) >= *data_ptr.add(pos + common) };
 
@@ -4380,6 +4392,49 @@ mod tests {
                 "level {level}"
             );
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "takes hours under Miri")]
+    fn test_binary_tree_search_stays_near_the_current_block() {
+        // On repetitive input every candidate matches to the end of the input. Comparing that far
+        // from each block makes one-shot compression quadratic.
+        const BLOCK: usize = 64 * 1024;
+        const BLOCKS: usize = 16;
+        struct Discard;
+        impl ParseSink for Discard {
+            fn literals(&mut self, _: usize, _: usize) {}
+            fn matched(&mut self, _: usize, _: usize, _: usize) {}
+        }
+        let data: Vec<u8> = b"abcdefg"
+            .iter()
+            .copied()
+            .cycle()
+            .take(BLOCK * BLOCKS)
+            .collect();
+
+        let mut finder = MatchFinder::new(&MatchConfig::for_level(13));
+        for start in (0..data.len()).step_by(BLOCK) {
+            parse_ranges(&data, start, start + BLOCK, &mut finder, Discard);
+        }
+        assert!(
+            finder.bt_bytes_compared <= 4 * data.len(),
+            "level 13 compared {} bytes for {} bytes of input",
+            finder.bt_bytes_compared,
+            data.len()
+        );
+
+        // The optimal parsers usually avoid this search on such input, so call it directly.
+        let mut finder = MatchFinder::new(&MatchConfig::for_level(16));
+        let mut matches = Vec::new();
+        for pos in 0..8 {
+            finder.bt_get_all_matches(&data, BLOCK, pos, 0, &mut matches);
+        }
+        assert!(
+            finder.bt_bytes_compared <= 2 * BLOCK,
+            "one level 16 search compared {} bytes with {BLOCK} bytes left in the block",
+            finder.bt_bytes_compared
+        );
     }
 
     #[test]

@@ -376,3 +376,60 @@ fn dictionary_is_reachable_up_to_and_including_window_size() {
         }
     }
 }
+
+/// A dictionary repeat offset must not be used once the frame has moved past the window.
+#[test]
+fn dictionary_repeat_offset_is_not_used_past_the_window() {
+    use zstd_rs::fse::write_distribution_table;
+    use zstd_rs::huffman::{HuffmanTable, write_huffman_header};
+    use zstd_rs::tables::sequences::*;
+
+    let content = random_bytes(2048);
+    let huffman = HuffmanTable::from_frequencies(&[1u32; 64]).unwrap();
+    let mut bytes = zstd_rs::dict::DICT_MAGIC.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&7u32.to_le_bytes());
+    bytes.extend_from_slice(&write_huffman_header(&huffman).unwrap());
+    for (norm, log) in [
+        (&OFFSET_DEFAULT_NORM[..], OFFSET_DEFAULT_ACCURACY),
+        (
+            &MATCH_LENGTH_DEFAULT_NORM[..],
+            MATCH_LENGTH_DEFAULT_ACCURACY,
+        ),
+        (
+            &LITERALS_LENGTH_DEFAULT_NORM[..],
+            LITERALS_LENGTH_DEFAULT_ACCURACY,
+        ),
+    ] {
+        bytes.extend_from_slice(&write_distribution_table(norm, log).unwrap());
+    }
+    for offset in [2048u32, 4, 8] {
+        bytes.extend_from_slice(&offset.to_le_bytes());
+    }
+    bytes.extend_from_slice(&content);
+    let dict = Dictionary::from_formatted(&bytes).unwrap();
+
+    let mut payload = vec![b'A'; 1024];
+    payload.push(!content[1024]);
+    payload.extend_from_slice(&content[1025..1300]);
+    for level in (1..=22).chain(-5..=-1) {
+        let options = CompressOptions::new()
+            .level(level)
+            .window_log(10)
+            .dictionary(dict.clone());
+        let frame = Compressor::new()
+            .compress_with_options(&payload, &options)
+            .unwrap();
+        let decoded = decompress_with_dict(&frame, &dict);
+        assert!(
+            decoded.as_deref() == Ok(&payload[..]),
+            "one-shot level {level}"
+        );
+        let mut encoder = Encoder::with_options(Vec::new(), options).unwrap();
+        encoder.write_all(&payload).unwrap();
+        let decoded = decompress_with_dict(&encoder.finish().unwrap(), &dict);
+        assert!(
+            decoded.as_deref() == Ok(&payload[..]),
+            "streaming level {level}"
+        );
+    }
+}

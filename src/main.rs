@@ -7,6 +7,7 @@
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter};
+use std::path::PathBuf;
 use std::process;
 use std::time::{Duration, Instant};
 
@@ -114,21 +115,85 @@ fn main() {
     }
 }
 
+/// Output that leaves an existing destination untouched until [`commit`](Self::commit).
+enum Output {
+    Stdout(io::StdoutLock<'static>),
+    /// Written in place: devices, pipes, or a directory where no temporary file can be created.
+    Direct(BufWriter<File>),
+    Staged {
+        file: BufWriter<File>,
+        temp: PathBuf,
+        dest: PathBuf,
+    },
+}
+
+impl Output {
+    fn create(path: &str) -> io::Result<Self> {
+        if path == "-" {
+            return Ok(Self::Stdout(io::stdout().lock()));
+        }
+        // Resolve links, so that the file they point to is replaced and not the link.
+        let dest = fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        let existing = fs::metadata(&dest).ok();
+        if existing.as_ref().is_none_or(fs::Metadata::is_file) {
+            if existing.is_some() {
+                // Renaming would also replace a write-protected file, so check for that first.
+                File::options().write(true).open(&dest)?;
+            }
+            let mut name = dest.file_name().unwrap_or_default().to_os_string();
+            name.push(format!(".tmp{}", process::id()));
+            let temp = dest.with_file_name(name);
+            if let Ok(file) = File::create_new(&temp) {
+                let output = Self::Staged {
+                    file: BufWriter::new(file),
+                    temp,
+                    dest,
+                };
+                if let (Some(meta), Self::Staged { temp, .. }) = (existing, &output) {
+                    fs::set_permissions(temp, meta.permissions())?;
+                }
+                return Ok(output);
+            }
+        }
+        Ok(Self::Direct(BufWriter::new(File::create(path)?)))
+    }
+
+    fn writer(&mut self) -> &mut dyn io::Write {
+        match self {
+            Self::Stdout(stdout) => stdout,
+            Self::Direct(file) | Self::Staged { file, .. } => file,
+        }
+    }
+
+    fn commit(mut self) -> io::Result<()> {
+        self.writer().flush()?;
+        if let Self::Staged { temp, dest, .. } = &self {
+            fs::rename(temp, dest)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        // After a successful commit the temporary file no longer exists.
+        if let Self::Staged { temp, .. } = self {
+            let _ = fs::remove_file(temp);
+        }
+    }
+}
+
 fn stream_compress(level: i32, in_path: &str, out_path: &str) -> io::Result<()> {
     let mut reader: Box<dyn io::Read> = if in_path == "-" {
         Box::new(io::stdin().lock())
     } else {
         Box::new(BufReader::new(File::open(in_path)?))
     };
-    let writer: Box<dyn io::Write> = if out_path == "-" {
-        Box::new(io::stdout().lock())
-    } else {
-        Box::new(BufWriter::new(File::create(out_path)?))
-    };
-    let mut encoder = zstd_rs::Encoder::new(writer, level)?;
+    let mut output = Output::create(out_path)?;
+    let mut encoder = zstd_rs::Encoder::new(output.writer(), level)?;
     io::copy(&mut reader, &mut encoder)?;
     encoder.finish()?;
-    Ok(())
+    output.commit()
 }
 
 fn stream_decompress(in_path: &str, out_path: &str) -> io::Result<()> {
@@ -137,15 +202,10 @@ fn stream_decompress(in_path: &str, out_path: &str) -> io::Result<()> {
     } else {
         Box::new(BufReader::new(File::open(in_path)?))
     };
-    let mut writer: Box<dyn io::Write> = if out_path == "-" {
-        Box::new(io::stdout().lock())
-    } else {
-        Box::new(BufWriter::new(File::create(out_path)?))
-    };
+    let mut output = Output::create(out_path)?;
     let mut decoder = zstd_rs::Decoder::new(reader);
-    io::copy(&mut decoder, &mut writer)?;
-    writer.flush()?;
-    Ok(())
+    io::copy(&mut decoder, output.writer())?;
+    output.commit()
 }
 
 #[derive(Debug)]

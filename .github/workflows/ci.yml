@@ -84,7 +84,7 @@ jobs:
         run: |
           cargo test
           cargo test --release
-          cargo test --release --features cli --bins
+          cargo test --release --features cli --bins --test cli
 
   wasm:
     name: WASM Portability Check

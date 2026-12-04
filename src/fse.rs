@@ -82,6 +82,9 @@ pub struct FseCTable {
     pub(crate) rle_symbol: Option<u8>,
 }
 
+/// Symbols are stored as `u8`.
+const MAX_SYMBOLS: usize = 256;
+
 impl FseCTable {
     /// Build a fast FSE compression table from normalized counts (`sum(|norm|) == 1 << accuracy_log`).
     pub fn from_norm(norm: &[i16], accuracy_log: u8) -> Result<Self> {
@@ -89,6 +92,9 @@ impl FseCTable {
             return Err(ZstdError::FseError(
                 "accuracy_log out of range for FseCTable",
             ));
+        }
+        if norm.len() > MAX_SYMBOLS {
+            return Err(ZstdError::FseError("too many symbols for FseCTable"));
         }
         let table_size = 1usize << accuracy_log;
         let high_threshold = table_size - 1;
@@ -400,6 +406,9 @@ pub fn normalize_counts(counts: &[u32], total: u32, accuracy_log: u8) -> Result<
 pub fn build_decode_table(norm: &[i16], accuracy_log: u8) -> Result<FseDecodeTable> {
     if !(FSE_MIN_TABLELOG..=FSE_MAX_TABLELOG).contains(&accuracy_log) {
         return Err(ZstdError::FseError("accuracy_log out of range"));
+    }
+    if norm.len() > MAX_SYMBOLS {
+        return Err(ZstdError::FseError("too many symbols"));
     }
     let table_size = 1usize << accuracy_log;
     let high_threshold = table_size - 1;
@@ -1124,5 +1133,14 @@ mod tests {
             }
         }
         assert_eq!(decoded, symbols);
+    }
+
+    #[test]
+    fn table_builders_reject_alphabets_over_256_symbols() {
+        // Symbol 256 would be truncated to 0, whose count is zero.
+        let mut norm = vec![0i16; 257];
+        norm[256] = 32;
+        assert!(build_decode_table(&norm, 5).is_err());
+        assert!(FseCTable::from_norm(&norm, 5).is_err());
     }
 }

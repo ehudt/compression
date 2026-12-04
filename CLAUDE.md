@@ -84,6 +84,7 @@ tests/
   acceptance.rs          Interop with the system `zstd`
   conformance.rs         RFC 8878 golden and malformed frames
   proptest_fuzz.rs       Property-based tests
+  cli.rs                 CLI binary (`cargo test --features cli --test cli`)
   *_regressions.rs       Tests for bugs found in the pre-release audit
 fuzz/                    cargo-fuzz targets (see fuzz/README.md)
 benches/

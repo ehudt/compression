@@ -49,6 +49,9 @@ impl Dictionary {
     /// If the input starts with [`DICT_MAGIC`] (`0xEC30A437`), it is strictly validated as
     /// a formatted dictionary and returns [`ZstdError::InvalidDictionary`] if malformed.
     /// Otherwise, it is treated as a raw content dictionary with `id() == 0`.
+    ///
+    /// Like C `libzstd`, this accepts two things RFC 8878 does not: raw dictionaries shorter than
+    /// 8 bytes, and formatted dictionaries with ID 0.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() >= 4 && u32::from_le_bytes(bytes[0..4].try_into().unwrap()) == DICT_MAGIC {
             Self::from_formatted(bytes)
@@ -174,7 +177,7 @@ impl Dictionary {
         pos += 12;
 
         // 6. Content (remaining bytes)
-        let content = bytes[pos..].to_vec();
+        let content = &bytes[pos..];
 
         // RFC 8878 §5: each repeat offset must be > 0 and <= content.len()
         for rep in [rep0, rep1, rep2] {
@@ -198,7 +201,7 @@ impl Dictionary {
 
         Ok(Self {
             id: dict_id,
-            content,
+            content: content.to_vec(),
             entropy: Some(DictEntropy {
                 huff_encode,
                 huff_decode,

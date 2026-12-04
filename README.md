@@ -5,7 +5,7 @@ compression algorithm, written from scratch with zero C/FFI dependencies.
 
 ## Features
 
-- **Pure Rust, `no_std` + `alloc` capable** — no C compiler, `libzstd`, or FFI bindings required (default build depends only on `thiserror`); disable default `std` feature (`default-features = false`) for `no_std` + `alloc` targets (`wasm32-unknown-unknown`, kernels, embedded). Compiles cleanly on `x86_64`, `aarch64`, Windows, macOS, Linux, and WASM.
+- **Pure Rust, `no_std` + `alloc` capable** — no C compiler, `libzstd`, or FFI bindings required (default build depends only on `thiserror`); disable default `std` feature (`default-features = false`) for `no_std` + `alloc` targets with pointer-width atomics (`wasm32-unknown-unknown`, kernels, embedded). Compiles cleanly on `x86_64`, `aarch64`, Windows, macOS, Linux, and WASM.
 - **RFC 8878 compliant** — full frame and block format (raw, RLE, and compressed blocks), 1-stream and 4-stream canonical Huffman literals (including treeless reuse), FSE sequences (predefined, RLE, custom compressed, and repeat modes), repeat offsets, and XXHash-64/32 content checksums.
 - **Multi-frame & skippable frames** — seamlessly decodes concatenated zstd frames and skips RFC 8878 §3.1.2 skippable frames (`0x184D2A50..=0x184D2A5F`), with `write_skippable_frame` for emitting custom metadata.
 - **Raw & formatted dictionaries** — supports both raw content prefix dictionaries and RFC 8878 §5 formatted dictionaries (`Dictionary::parse`, pre-populated Huffman/FSE tables, initial repeat offsets, and `Dictionary_ID` validation).
@@ -152,7 +152,8 @@ fn main() -> zstd_rs::Result<()> {
 
 Apples-to-apples **in-process** benchmark comparing `zstd_rs` against C **`libzstd 1.6.0`**
 (via `zstd-safe 7.4.2`) on the 12-file **Silesia corpus** (202.1 MiB) on **Apple M1 Max**
-(`aarch64-apple-darwin`, 10 cores, Rust `1.100.1`):
+(`aarch64-apple-darwin`, 10 cores, Rust `1.100.1`). Ratios are reproducible. Speeds come from a single run,
+and other runs on the same machine have varied widely.
 
 ### Single-Threaded
 
@@ -195,7 +196,7 @@ Both codecs run strictly **in-process on pre-loaded memory buffers** using reusa
 both sides, zero CLI subprocess or disk I/O overhead, sequential level-by-level execution
 (`--min-ms 500` after warmup + byte-for-byte verification), and decimal `MB/s` (`10^6 bytes/s`).
 In multi-threaded mode, `zstd_rs` splits inputs into adaptive independent RFC 8878 frames
-(`256 KiB..=2 MiB` jobs), which scales across all 10 cores even on 5–10 MiB Silesia files
+(`256 KiB..=2 MiB` jobs), so even 5–10 MiB Silesia files are split across threads
 (trading ~3–4% ratio relative to C `libzstd`'s default `4 × window_size` overlapped jobs).
 
 To reproduce using the standalone benchmark crate (kept outside `zstd_rs`'s published dependencies):
@@ -207,11 +208,11 @@ cargo run --release --manifest-path benches/c_zstd_compare/Cargo.toml -- \
 
 ## Safety & Testing
 
-- **Miri-verified `unsafe` boundaries:** Hot-path `unsafe` blocks (unaligned LE loads/stores, wildcopy loops, NEON/SSE2 tag comparisons, and pre-validated table lookups) carry explicit `// SAFETY:` invariants and pass `cargo +nightly miri test --lib` (both `std` and `no_std`) with zero UB.
+- **Miri-tested `unsafe` code:** Hot-path `unsafe` blocks (unaligned LE loads/stores, wildcopy loops, NEON/SSE2 tag comparisons, and pre-validated table lookups) carry explicit `// SAFETY:` invariants and pass `cargo +nightly miri test --lib` (both `std` and `no_std`). That covers the unit tests, on small inputs.
 - **RFC 8878 conformance suite:** `tests/conformance.rs` covers golden & malformed decode edge cases (0-byte/RLE blocks, max `window_log=31`, FHD reserved/unused bits, direct & FSE Huffman headers, 1-stream & 4-stream limits, sequence mode & offset edge cases, all 16 skippable magics, and dictionary edge cases) cross-checked against `zstd 1.5.7`.
 - **Resource & OOM hardening:** Decoder paths reject invalid magic, reserved bits, corrupt Huffman/FSE headers, out-of-window offsets, truncated streams, and bad checksums cleanly with `ZstdError` — never panicking on untrusted input.
 - **Property-based & coverage-guided fuzzing:**
-  - `tests/proptest_fuzz.rs` runs deterministic `proptest` suites covering arbitrary malformed inputs, round-trips across levels, and differential checks.
+  - `tests/proptest_fuzz.rs` runs randomized `proptest` suites covering arbitrary malformed inputs, round-trips across levels, and differential checks.
   - `fuzz/` provides five `cargo-fuzz` / libFuzzer targets (`fuzz_decompress`, `fuzz_roundtrip`, `fuzz_diff_zstd`, `fuzz_stream`, `fuzz_dict`). See `fuzz/README.md` for how to run them, with and without debug assertions.
 - **Two-way `zstd 1.5.7` interoperability:** `tests/acceptance.rs` tests both `zstd_rs -> zstd -d` and `zstd -> zstd_rs` across edge cases, level sweeps (`-5..=-1`, `1..=19`), multi-block streams, concatenated frames, skippable frames, LDM, multi-threaded frames, streaming codecs, and raw/formatted dictionaries.
 - **Cross-platform CI:** Automated on Linux (`x86_64`), macOS (`aarch64`), Windows (`x86_64`), `no_std` + `alloc`, and `wasm32-unknown-unknown`.
@@ -225,7 +226,7 @@ cargo run --release --features cli --bin zstd_rs -- decompress output.zst result
 
 # Run the full test suite (unit, integration, acceptance, conformance, proptest, doctests)
 cargo test --release
-cargo test --release --features cli --bins
+cargo test --release --features cli --bins --test cli
 
 # Run Criterion microbenchmarks
 cargo bench

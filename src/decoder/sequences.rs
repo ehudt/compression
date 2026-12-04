@@ -334,11 +334,19 @@ impl SavedFseTable {
 }
 
 /// Frame-scoped previous sequence FSE decode tables (for Repeat mode = 3).
+///
+/// The slots are private because the decoder's `unsafe` code relies on each table having the right
+/// role: an offset table in a length slot could make it read out of bounds.
+///
+/// ```compile_fail,E0616
+/// let mut tables = zstd_rs::decoder::sequences::DecoderFseTables::default();
+/// tables.ll = None;
+/// ```
 #[derive(Debug, Default, Clone)]
 pub struct DecoderFseTables {
-    pub ll: Option<SavedFseTable>,
-    pub of: Option<SavedFseTable>,
-    pub ml: Option<SavedFseTable>,
+    pub(crate) ll: Option<SavedFseTable>,
+    pub(crate) of: Option<SavedFseTable>,
+    pub(crate) ml: Option<SavedFseTable>,
 }
 
 fn predefined_ll_table() -> &'static SeqFseTable {

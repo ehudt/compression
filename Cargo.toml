@@ -8,7 +8,6 @@ license = "MIT OR Apache-2.0"
 authors = ["zstd_rs contributors"]
 readme = "README.md"
 repository = "https://github.com/ehudt/compression"
-documentation = "https://docs.rs/zstd_rs"
 keywords = ["zstd", "zstandard", "compression", "pure-rust", "lz77"]
 categories = ["compression", "no-std"]
 exclude = [
@@ -60,6 +59,10 @@ required-features = ["std"]
 [[test]]
 name = "conformance"
 required-features = ["std"]
+
+[[test]]
+name = "cli"
+required-features = ["cli"]
 
 [[test]]
 name = "proptest_fuzz"

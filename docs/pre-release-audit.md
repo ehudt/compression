@@ -10,7 +10,7 @@ delegated reviewer and not re-run by the lead auditor.
 
 Every finding is fixed except those under "Open items". Regression tests were written first and run
 against the unfixed code, where they failed. They pass now. They are in `tests/encoder_regressions.rs`,
-`tests/stream_regressions.rs` and the unit tests in `src/`.
+`tests/stream_regressions.rs`, `tests/cli.rs` and the unit tests in `src/`.
 
 ### What was done
 
@@ -42,6 +42,26 @@ against the unfixed code, where they failed. They pass now. They are in `tests/e
 - Six fuzzing runs of 60 s each, three of them with `-O`, found nothing.
 - Compression ratios are unchanged. Speeds are within noise on a machine with background load.
 
+### Second review
+
+A separate review of the same commit (Sol 6.2) was also checked. Its finding IDs are marked "S-" here.
+
+| ID | Outcome |
+|---|---|
+| S-C1, S-H1, S-H2, S-H3, S-M1, S-M2 | Already fixed above, as H2, M4, M3, L3, M6 and L1. S-H1's own example is now a regression test. |
+| S-C2 | **Real, and missed by this audit.** Safe code could put a decoder table in the wrong slot and read out of bounds (reproduced as a heap overflow). The slots are now private, so such code no longer compiles. |
+| S-H4 | The README now uses a Git dependency, and the link to another crate's docs.rs page is gone. The name is still an open item. |
+| S-M3 | Fixed. Binary-tree searches stop at the end of the block. 64 MiB of repeated text at level 13 takes 0.06 s instead of 1.4 s. Silesia output grows by at most 0.012%. |
+| S-M4 | Fixed. A failed `compress` or `decompress` that reads stdin leaves an existing output file untouched. |
+| S-M5 | Fixed. The differential fuzzer fails when `zstd` is missing or rejects our output. |
+| S-L1 | Partly changed. Dictionaries are validated before their content is copied. ID 0 and raw dictionaries under 8 bytes are still accepted, because C `zstd` accepts them. |
+| S-L2 | Fixed. Alphabets over 256 symbols are rejected. |
+| S-L3 | Fixed. A hand-built frame now tests reuse of dictionary tables in the first block, and C `zstd` decodes it too. |
+| README wording | Corrected for Miri, benchmark variance, threading, property tests and embedded targets. |
+
+Each code fix has a regression test that failed first, except S-M5 (checked with a fake `zstd` that rejects
+everything) and the S-L1 copy order.
+
 ### Open items
 
 - **Crate name:** `zstd_rs` can't be published on crates.io. The owner needs to choose a name.
@@ -52,6 +72,8 @@ against the unfixed code, where they failed. They pass now. They are in `tests/e
 - **Levels 20–22 (L5)** still use the level 19 settings.
 - **Windows CI (L6):** the new step that installs `zstd` has not been run.
 - **Internal modules (H2)** are still `#[doc(hidden)] pub`, so outside code can call them.
+- **Benchmark harness:** it always runs Rust first, reports no spread between runs, and does not check which
+  files are in the corpus.
 - **Not audited:** see "Not covered" in section 4.
 
 ## 1. Verdict

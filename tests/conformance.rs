@@ -15,7 +15,7 @@
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use zstd_rs::error::ZstdError;
-use zstd_rs::fse::write_distribution_table;
+use zstd_rs::fse::{build_decode_table, write_distribution_table};
 use zstd_rs::huffman::{HuffmanTable, write_huffman_header};
 use zstd_rs::tables::sequences::{
     LITERALS_LENGTH_DEFAULT_ACCURACY, LITERALS_LENGTH_DEFAULT_NORM, MATCH_LENGTH_DEFAULT_ACCURACY,
@@ -204,6 +204,11 @@ fn assert_malformed(label: &str, frame: &[u8], verify_with_cli: bool) {
 }
 
 fn make_formatted_dict(dict_id: u32, rep: [u32; 3], content: &[u8]) -> Dictionary {
+    Dictionary::from_formatted(&formatted_dict_bytes(dict_id, rep, content).0).unwrap()
+}
+
+/// Also returns the Huffman table stored in the dictionary. Its FSE tables are the default ones.
+fn formatted_dict_bytes(dict_id: u32, rep: [u32; 3], content: &[u8]) -> (Vec<u8>, HuffmanTable) {
     let mut freqs = [0u32; 256];
     for &b in content {
         freqs[b as usize] += 1;
@@ -235,7 +240,7 @@ fn make_formatted_dict(dict_id: u32, rep: [u32; 3], content: &[u8]) -> Dictionar
         raw.extend_from_slice(&r.to_le_bytes());
     }
     raw.extend_from_slice(content);
-    Dictionary::from_formatted(&raw).unwrap()
+    (raw, huff)
 }
 
 // ── 1. Golden Conformance Tests ──────────────────────────────────────────────
@@ -506,7 +511,7 @@ fn conformance_golden_dictionary_edge_cases() {
     let raw_dict = Dictionary::from_raw(&dict_content);
     let fmt_dict = make_formatted_dict(0x1234_5678, [1, 4, 8], &dict_content);
 
-    // 1. Formatted dictionary with block 1 immediately using Repeat FSE mode (3) + Treeless Huffman (3)
+    // 1. Round trip of a short payload with both kinds of dictionary
     let payload = b"0123456789abcdefghijklmnopqrstuvwxyz0123456789";
     for dict in [&raw_dict, &fmt_dict] {
         let compressed = compress_with_dict(payload, 5, dict).unwrap();
@@ -545,6 +550,68 @@ fn conformance_golden_dictionary_edge_cases() {
 }
 
 // ── 2. Malformed Conformance Tests ───────────────────────────────────────────
+
+/// The first block of a frame may reuse every entropy table and repeat offset from the dictionary.
+#[test]
+fn conformance_golden_first_block_reuses_dictionary_tables() {
+    let content = b"0123456789abcdefghijklmnopqrstuvwxyz".repeat(8);
+    let (dict_bytes, huff) = formatted_dict_bytes(0x1234_5678, [20, 4, 8], &content);
+    let dict = Dictionary::from_formatted(&dict_bytes).unwrap();
+
+    // One sequence: 4 literals, then 3 bytes at the dictionary's first repeat offset.
+    let state = |norm: &[i16], log: u8, symbol: u8| {
+        let table = build_decode_table(norm, log).unwrap().table;
+        table.iter().position(|e| e.symbol == symbol).unwrap() as u32
+    };
+    let ll = state(
+        &LITERALS_LENGTH_DEFAULT_NORM,
+        LITERALS_LENGTH_DEFAULT_ACCURACY,
+        4,
+    );
+    let of = state(&OFFSET_DEFAULT_NORM, OFFSET_DEFAULT_ACCURACY, 0);
+    let ml = state(&MATCH_LENGTH_DEFAULT_NORM, MATCH_LENGTH_DEFAULT_ACCURACY, 0);
+    // Initial LL (6 bits), OF (5) and ML (6) states below the end marker; no extra bits.
+    let bits = (1 << 17) | (ll << 11) | (of << 6) | ml;
+    let mut sequences = vec![1, 0b11_11_11_00]; // one sequence, Repeat mode for all three tables
+    sequences.extend_from_slice(&bits.to_le_bytes()[..3]);
+
+    let mut literals = Vec::new();
+    huff.encode_stream_into(b"wxyz", &mut literals).unwrap();
+    let block = make_huff_lit_block(3, 0, 4, &literals, &sequences); // 3 = Treeless
+
+    let mut frame = frame_header(0b11, Some(0), &0x1234_5678u32.to_le_bytes(), &[]);
+    push_block_header(&mut frame, true, 2, block.len());
+    frame.extend_from_slice(&block);
+
+    // After 4 literals, offset 20 starts 16 bytes before the end of the dictionary.
+    let mut expected = b"wxyz".to_vec();
+    expected.extend_from_slice(&content[content.len() - 16..][..3]);
+    assert_eq!(decompress_with_dict(&frame, &dict).unwrap(), expected);
+    for chunk in [1, 7] {
+        let options = DecompressOptions::new().dictionary(dict.clone());
+        assert_eq!(
+            stream_decompress_with_opts(&frame, options, chunk).unwrap(),
+            expected
+        );
+    }
+    assert!(decompress(&frame).is_err(), "needs the dictionary");
+
+    if zstd_cli_available() {
+        let base = std::env::temp_dir().join(format!("zstd_rs_dict_tables_{}", std::process::id()));
+        let (dict_path, frame_path) = (base.with_extension("dict"), base.with_extension("zst"));
+        std::fs::write(&dict_path, &dict_bytes).unwrap();
+        std::fs::write(&frame_path, &frame).unwrap();
+        let output = Command::new("zstd")
+            .args(["-d", "-c", "-D"])
+            .args([&dict_path, &frame_path])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&dict_path).unwrap();
+        std::fs::remove_file(&frame_path).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected);
+    }
+}
 
 #[test]
 fn conformance_malformed_frame_and_block_headers() {
