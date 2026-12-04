@@ -262,6 +262,10 @@ impl Compressor {
         ldm: bool,
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        #[cfg(test)]
+        if input.starts_with(tests::PANIC_MARKER) {
+            panic!("injected encoder panic");
+        }
         out.reserve(input.len() / 2 + 64);
 
         let dict_id = dict.map_or(0, Dictionary::id);
@@ -795,7 +799,12 @@ pub(crate) fn compress_chunks_parallel(
             let mut results = Vec::with_capacity(handles.len() + 1);
             results.push(run_worker());
             for h in handles {
-                results.push(h.join().expect("compression worker thread panicked"));
+                // An encoder panic is a bug. Re-raise it unchanged, as single-threaded
+                // compression would, instead of replacing its message.
+                results.push(
+                    h.join()
+                        .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+                );
             }
             results
         });
@@ -1264,6 +1273,57 @@ fn decode_single_frame_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Input starting with this makes the encoder panic in test builds, standing in for a bug.
+    pub(super) const PANIC_MARKER: &[u8] = b"\0zstd_rs test: panic here\0";
+
+    fn panic_message(payload: &(dyn std::any::Any + Send)) -> Option<&str> {
+        payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+    }
+
+    /// A panic in any worker reaches the caller with its own message, whichever job it is in.
+    #[test]
+    fn worker_panics_propagate_unchanged() {
+        const JOB: usize = 64 * 1024;
+        let data: Vec<u8> = (0..8 * JOB as u32).map(|i| (i % 251) as u8).collect();
+        let cfg = MatchConfig::for_level(3);
+        for job in [0, 1, 4, 7] {
+            let mut input = data.clone();
+            input[job * JOB..job * JOB + PANIC_MARKER.len()].copy_from_slice(PANIC_MARKER);
+            let result = std::panic::catch_unwind(|| {
+                let mut out = Vec::new();
+                compress_chunks_parallel(&input, JOB, 4, &cfg, true, None, false, false, &mut out)
+            });
+            let payload = result.expect_err("the injected panic must reach the caller");
+            assert_eq!(
+                panic_message(&*payload),
+                Some("injected encoder panic"),
+                "job {job}"
+            );
+        }
+        // Without the marker the same call succeeds.
+        let mut out = Vec::new();
+        compress_chunks_parallel(&data, JOB, 4, &cfg, true, None, false, false, &mut out).unwrap();
+        assert_eq!(decompress(&out).unwrap(), data);
+    }
+
+    /// The thread-local context stays usable after a panic, and gives the same bytes as a new one.
+    #[test]
+    fn thread_local_compressor_survives_a_panic() {
+        let data: Vec<u8> = (0..100_000u32)
+            .map(|i| (i % 13) as u8 ^ (i >> 9) as u8)
+            .collect();
+        let mut marked = PANIC_MARKER.to_vec();
+        marked.extend_from_slice(&data);
+        for level in [1, 3, 7, 13, 19] {
+            assert!(std::panic::catch_unwind(|| compress(&marked, level)).is_err());
+            let expected = Compressor::new().compress(&data, level).unwrap();
+            assert!(compress(&data, level).unwrap() == expected, "level {level}");
+        }
+    }
 
     #[test]
     fn test_compress_decompress_empty() {
