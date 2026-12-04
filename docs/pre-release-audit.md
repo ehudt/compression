@@ -44,7 +44,7 @@ against the unfixed code, where they failed. They pass now. They are in `tests/e
 
 ### Second review
 
-A separate review of the same commit (Sol 6.2) was also checked. Its finding IDs are marked "S-" here.
+A separate review of the same commit ([Sol 6.2](pre-release-audit-sol.md)) was also checked. Its finding IDs are marked "S-" here.
 
 | ID | Outcome |
 |---|---|
@@ -70,7 +70,7 @@ everything) and the S-L1 copy order.
 - **Long-distance matching with workers (M2):** inputs up to the window size (128 MiB by default) now use one
   thread. Larger inputs still miss matches that cross a job boundary. Streaming ignores `workers`.
 - **Levels 20–22 (L5)** still use the level 19 settings.
-- **Windows CI (L6):** the new step that installs `zstd` has not been run.
+- **Windows CI (L6):** the new step that installs `zstd` had not run before these fixes were pushed.
 - **Internal modules (H2)** are still `#[doc(hidden)] pub`, so outside code can call them.
 - **Benchmark harness:** it always runs Rust first, reports no spread between runs, and does not check which
   files are in the corpus.
