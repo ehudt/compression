@@ -99,9 +99,6 @@ impl CompressOptions {
     /// Declare the exact uncompressed input size in the frame header (`Frame_Content_Size`).
     ///
     /// When set, the encoder verifies that the total compressed input equals `size` bytes.
-    /// Note that when multi-threaded compression (`workers > 1`) splits input into multiple
-    /// concatenated RFC 8878 frames, `pledged_src_size` validates cumulative input length
-    /// across the stream while each emitted sub-frame records its own chunk size.
     pub fn pledged_src_size(mut self, size: u64) -> Self {
         self.pledged_src_size = Some(size);
         self
@@ -140,23 +137,21 @@ impl CompressOptions {
     /// - `1` runs single-threaded (default).
     /// - `0` auto-detects available CPU parallelism via `std::thread::available_parallelism`.
     /// - `n >= 2` uses up to `min(n, 64)` worker threads via `std::thread::scope` with bounded
-    ///   memory, emitting standard RFC 8878 concatenated zstd frames.
+    ///   memory.
     ///
-    /// # Compatibility
-    ///
-    /// Output from more than one worker is usually several frames, and each frame header records
-    /// only that frame's size. C code that calls `ZSTD_getFrameContentSize`, allocates that many
-    /// bytes, and then calls `ZSTD_decompress` fails with "Destination buffer is too small".
-    /// Such consumers need `ZSTD_findDecompressedSize` or streaming decompression instead.
-    /// Use `workers(1)` when you don't control the consumer.
+    /// The output is one frame, as with one thread, but its bytes depend on the worker count.
+    /// Input is split into jobs whose blocks are encoded in parallel. Each job loads part of the
+    /// window before it as match history (from 1/8 of the window for the fastest levels to all
+    /// of it for levels 19–22, as the C library does), so matches cross job boundaries, but each
+    /// job starts with fresh entropy tables and without repeat offsets. Inputs no longer than
+    /// one job (256 KiB to 2 MiB, or four times the history it loads if longer) use one thread.
     ///
     /// # Long-distance matching
     ///
-    /// Frames cannot refer to each other, so with
-    /// [`long_distance_matching`](Self::long_distance_matching) each one-shot job covers at least
-    /// a full window (128 MiB by default), and smaller inputs are compressed on one thread.
-    /// Streaming encoders would have to buffer that much per worker, so they ignore `workers`
-    /// when long-distance matching is enabled.
+    /// With [`long_distance_matching`](Self::long_distance_matching), every job loads a whole
+    /// window (128 MiB by default) into the long-distance table, so jobs are at least a window
+    /// long and smaller one-shot inputs use one thread. Streaming encoders would have to buffer
+    /// that much per worker, so they ignore `workers` when long-distance matching is enabled.
     #[cfg(feature = "std")]
     pub fn workers(mut self, workers: usize) -> Self {
         self.workers = workers;
@@ -330,11 +325,9 @@ pub struct StreamProgress {
 #[cfg(feature = "std")]
 struct ParallelStreamState {
     workers: usize,
-    job_size: usize,
+    plan: crate::frame::JobPlan,
+    /// Input buffered before a batch of jobs runs.
     batch_limit: usize,
-    explicit_window_log: bool,
-    dict: Option<Dictionary>,
-    emitted_any: bool,
 }
 
 /// Low-level buffer-to-buffer Zstandard streaming encoder with bounded sliding-window memory.
@@ -397,16 +390,15 @@ impl StreamEncoder {
         #[cfg(feature = "std")]
         let parallel = {
             let workers = options.resolve_workers();
+            // Long-distance matching needs jobs of a whole window (128 MiB by default) to pay for
+            // loading a window of history, and buffering several of those costs too much memory.
             if workers > 1 && !ldm_enabled {
-                let job_size = (1usize << cfg.window_log.min(20)).clamp(512 * 1024, 1024 * 1024);
-                let batch_limit = workers.min(16).saturating_mul(job_size);
+                let plan = crate::frame::JobPlan::new(&cfg, false, None, workers);
+                let batch_limit = workers.min(16).saturating_mul(plan.job_size);
                 Some(ParallelStreamState {
                     workers,
-                    job_size,
+                    plan,
                     batch_limit,
-                    explicit_window_log: options.window_log.is_some(),
-                    dict: options.dictionary.clone(),
-                    emitted_any: false,
                 })
             } else {
                 None
@@ -427,12 +419,7 @@ impl StreamEncoder {
             };
 
         let mut history = Vec::new();
-        #[cfg(feature = "std")]
-        let seed_history = parallel.is_none();
-        #[cfg(not(feature = "std"))]
-        let seed_history = true;
-        if seed_history
-            && let Some(dict_content) = dict.map(Dictionary::content)
+        if let Some(dict_content) = dict.map(Dictionary::content)
             && !dict_content.is_empty()
         {
             let tail_start = dict_content.len().saturating_sub(window_size);
@@ -513,7 +500,7 @@ impl StreamEncoder {
         if self.parallel.is_some() {
             while bytes_read < input.len() && self.pending_output_len() == 0 {
                 let batch_limit = self.parallel.as_ref().unwrap().batch_limit;
-                let room = batch_limit - self.history.len();
+                let room = batch_limit - (self.history.len() - self.block_start);
                 let take = room.min(input.len() - bytes_read);
                 let slice = &input[bytes_read..bytes_read + take];
 
@@ -534,10 +521,11 @@ impl StreamEncoder {
                 }
 
                 self.history.extend_from_slice(slice);
+                self.hasher.update(slice);
                 self.total_input_bytes = new_total;
                 bytes_read += take;
 
-                if self.history.len() >= batch_limit {
+                if self.history.len() - self.block_start >= batch_limit {
                     if let Err(err) = self.flush_parallel_batch(false) {
                         self.failed = true;
                         return Err(err);
@@ -601,8 +589,7 @@ impl StreamEncoder {
         })
     }
 
-    /// Flush any buffered uncompressed input as a complete non-final zstd block (or as complete
-    /// concatenated zstd frame(s) when multi-threaded `workers > 1` is enabled) and drain
+    /// Flush any buffered uncompressed input as complete non-final zstd blocks and drain
     /// compressed bytes into `output`.
     ///
     /// Call repeatedly while [`pending_output_len`](Self::pending_output_len) `> 0` if `output`
@@ -620,7 +607,7 @@ impl StreamEncoder {
         let mut written = self.drain_pending(output);
         #[cfg(feature = "std")]
         if self.parallel.is_some() {
-            if self.pending_output_len() == 0 && !self.history.is_empty() {
+            if self.pending_output_len() == 0 && self.history.len() > self.block_start {
                 if let Err(err) = self.flush_parallel_batch(false) {
                     self.failed = true;
                     return Err(err);
@@ -680,45 +667,51 @@ impl StreamEncoder {
         Ok(written)
     }
 
+    /// Encode the buffered input as blocks of the frame, in parallel jobs, then keep the last
+    /// window of it as history for the next batch.
     #[cfg(feature = "std")]
     fn flush_parallel_batch(&mut self, is_final: bool) -> Result<()> {
-        let Some(p) = &mut self.parallel else {
+        let Some(p) = &self.parallel else {
             return Ok(());
         };
-        if self.history.is_empty() {
-            if is_final && !p.emitted_any {
-                p.emitted_any = true;
-                crate::frame::compress_chunks_parallel(
-                    &[],
-                    p.job_size,
-                    p.workers,
-                    &self.cfg,
-                    self.content_checksum,
-                    p.dict.as_ref(),
-                    p.explicit_window_log,
-                    self.ldm_enabled,
-                    &mut self.pending_out,
-                )?;
+        if self.history.len() == self.block_start && !is_final {
+            return Ok(());
+        }
+        let (workers, plan) = (p.workers, p.plan);
+        self.emit_frame_header();
+        let mut state = crate::frame::BlockState {
+            repeat_offsets: self.repeat_offsets,
+            fse: core::mem::take(&mut self.prev_fse),
+            huff: self.prev_huff.take(),
+        };
+        let result = crate::frame::encode_blocks_parallel(
+            &[],
+            &self.history,
+            self.block_start,
+            plan,
+            workers,
+            &self.cfg,
+            self.ldm_enabled,
+            &mut state,
+            is_final,
+            &mut self.pending_out,
+        );
+        self.repeat_offsets = state.repeat_offsets;
+        self.prev_fse = state.fse;
+        self.prev_huff = state.huff;
+        result?;
+        if is_final {
+            if self.content_checksum {
+                let checksum = self.hasher.digest32();
+                self.pending_out.extend_from_slice(&checksum.to_le_bytes());
             }
             return Ok(());
         }
-        p.emitted_any = true;
-        let workers = p.workers;
-        let job_size = p.job_size;
-        let explicit_window_log = p.explicit_window_log;
-        let dict = p.dict.as_ref();
-        crate::frame::compress_chunks_parallel(
-            &self.history,
-            job_size,
-            workers,
-            &self.cfg,
-            self.content_checksum,
-            dict,
-            explicit_window_log,
-            self.ldm_enabled,
-            &mut self.pending_out,
-        )?;
-        self.history.clear();
+        let keep = self.window_size.min(self.history.len());
+        let shift = self.history.len() - keep;
+        self.history.copy_within(shift.., 0);
+        self.history.truncate(keep);
+        self.block_start = keep;
         Ok(())
     }
 

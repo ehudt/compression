@@ -20,8 +20,8 @@ against the unfixed code, where they failed. They pass now. They are in `tests/e
 | H1 | Fixed. The debug check now panics. The planted bug fails 20 debug tests, up from 1. | Yes |
 | H2 | Fixed. Positions, ranges and configurations are checked. All the listed triggers are clean under AddressSanitizer. | Yes |
 | H3 | Fixed. The file is now byte-identical to the official text. | Not needed |
-| M1 | Documented. The `workers()` docs warn about the C pattern; the format is unchanged. | Not needed |
-| M2 | Fixed for matches within one job. See open items. | Yes |
+| M1 | Fixed in the third review. Workers write one frame, so its header gives the whole size. | Yes |
+| M2 | Fixed. Since the third review, each job loads the window before it, so matches cross jobs. | Yes |
 | M3 | Fixed. Unsent output is kept. The new `Encoder::try_finish` can be retried. | Yes |
 | M4 | Fixed. libzstd decodes every case that failed. | Yes |
 | M5 | Fixed. The trigger takes 1.1 s instead of 12.4 s, and peak memory rises from 141 MB to 206 MB. | Yes |
@@ -75,6 +75,8 @@ failed against the unfixed code.
 | R-4 | Fixed. Caller mistakes (`window_log < 10`, skippable variant over 15, pledged-size mismatch, compressing after finish) were `CorruptData`, which maps to `io::ErrorKind::InvalidData`. They are now the new `InvalidParameter`, which maps to `InvalidInput`. |
 | R-5 | Fixed. `decoder/literals.rs`, `decoder/mod.rs`, `tables/sequences.rs`, `profiling.rs` and `error.rs` had no unit tests. The unused `OFFSET_EXTRA_BITS` table, which was all zeros, is removed. |
 | R-6 | Fixed. `--help` exited with status 1. |
+| Workers | Fixes M1 and M2 fully. Jobs are now encoded as blocks of one frame. Each job loads part of the window before it as match history, in the same shares as the C library (1/8 of the window at the fastest levels, all of it at levels 19–22), and the whole window for long-distance matching. Jobs after the first start with fresh entropy tables and with every repeat offset marked unknown, so they never use one the decoder may not hold. Streaming with workers also writes one frame and keeps a window of history between batches. Jobs are at least four times as long as the history they load. |
+| Worker panics | Fixed. A panic in a worker thread reached the caller as "compression worker thread panicked: Any { .. }". It is now re-raised with its own payload. A test-only marker makes the encoder panic in any job, and the thread-local `Compressor` stays usable afterwards. |
 | Tests | With zstd 1.5.5, three conformance checks failed because that version accepts frames RFC 8878 forbids. Those checks now need zstd 1.5.6 or newer (1.5.6, 1.5.7 and 1.6.0 all reject the frames). As root, a CLI test failed because root can write read-only files. That check is now skipped when the file is still writable. |
 
 **Also checked:** every `unsafe` site in `lz77.rs` was read, and no problems were found (this was "not covered"
@@ -83,13 +85,28 @@ covered levels −5 to 22, window logs 10, 11, 12 and 17, repeats at the window 
 raw dictionaries, and streaming in random chunks. There were no failures. A reused `Compressor` gives the same
 bytes as a fresh one after errors and dictionary frames.
 
+After the worker change, the same interop run with 4 workers compressed another 29,160 frames, checked with zstd
+1.5.5 and 1.6.0, with no failures. A randomized unit test splits input into jobs of 1 byte to 20 KB with random
+history lengths, worker counts, dictionaries, long-distance matching and stream batches. It passed 20,000 cases,
+and fails if later jobs reuse the first job's repeat offsets. A new acceptance test decodes worker output with
+`zstd -d`, and passes with zstd 1.5.5, 1.5.6 and 1.6.0. Fuzzing ran all seven targets for two minutes each
+(about 9 million runs, including `-O` builds) with no findings. No fuzz target reaches the worker path, since
+jobs are at least 256 KiB. Miri passes the library tests with and without default features.
+
+On a 100 MB local corpus (Silesia was not reachable), 4 workers now lose 0–6% of the one-thread ratio, against
+up to 51% before. Level 19 on a 24 MB source tarball went from 12.7 to 25.95, against 25.97 single-threaded.
+Parallel speed-ups at levels 9 and above are smaller than before, because each job loads history and the
+strongest levels need longer jobs. Inputs under four windows (32 MiB at level 19) use one thread, as with
+C `zstd -T`.
+
 ### Open items
 
 - **Crate name:** `zstd_rs` can't be published on crates.io. The owner needs to choose a name.
 - **Personal email address (L10):** it is still in the history of five commits.
 - **Research logs (L10):** `results.tsv`, `campaigns.tsv` and `docs/autoresearch-prompts.md` stay, because scripts use them.
-- **Long-distance matching with workers (M2):** inputs up to the window size (128 MiB by default) now use one
-  thread. Larger inputs still miss matches that cross a job boundary. Streaming ignores `workers`.
+- **Long-distance matching with workers:** one-shot jobs are at least a window long (128 MiB by default), so
+  smaller inputs use one thread. Streaming ignores `workers` when long-distance matching is on, because it would
+  buffer a window per worker.
 - **Levels 20–22 (L5)** still use the level 19 settings.
 - **Internal modules (H2)** are still `#[doc(hidden)] pub`, so outside code can call them.
 - **Benchmark harness:** it always runs Rust first, reports no spread between runs, and does not check which
@@ -375,7 +392,7 @@ C still compresses better with 1 MiB jobs: 3.178 against 3.081 at level 3.
 
 **Not covered:** the roughly 100 `unsafe` sites in `lz77.rs` were stress-tested but not read one by one.
 Worker-thread panics and reusing a `Compressor` after an error were not tested. (The third review, above,
-has since read the `lz77.rs` sites and tested `Compressor` reuse. Worker-thread panics are still untested.)
+has since read the `lz77.rs` sites and tested both.)
 
 ## Appendix: reproductions
 

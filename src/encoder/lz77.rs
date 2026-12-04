@@ -841,8 +841,26 @@ impl MatchFinder {
     /// Must be called after [`Self::reset_for_size`] and before parsing blocks starting at
     /// `pos = dict_len` in `full_data`.
     pub fn load_dict_prefix(&mut self, full_data: &[u8], dict_len: usize) {
+        self.load_prefix(full_data, dict_len, self.window_size);
+    }
+
+    /// Like [`Self::load_dict_prefix`], but load only the last `match_history` bytes of the
+    /// prefix into the regular match tables. Long-distance matching still gets the whole window.
+    ///
+    /// Matches can then only reach back `match_history` bytes into the prefix, except
+    /// long-distance and repeat-offset matches.
+    pub fn load_prefix(&mut self, full_data: &[u8], dict_len: usize, match_history: usize) {
         let dict_len = dict_len.min(full_data.len());
-        let start_p = dict_len.saturating_sub(self.window_size);
+        if self.ldm_enabled
+            && let Some(ldm) = &mut self.ldm
+        {
+            ldm.load_prefix(
+                full_data,
+                dict_len.saturating_sub(self.window_size),
+                dict_len,
+            );
+        }
+        let start_p = dict_len.saturating_sub(self.window_size.min(match_history));
         if dict_len < 4 || start_p >= dict_len {
             self.next_to_update = dict_len;
             return;
@@ -890,11 +908,6 @@ impl MatchFinder {
                 self.next_to_update = start_p;
                 self.dubt_update(full_data, dict_len);
             }
-        }
-        if self.ldm_enabled
-            && let Some(ldm) = &mut self.ldm
-        {
-            ldm.load_prefix(full_data, start_p, dict_len);
         }
     }
 
