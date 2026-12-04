@@ -29,7 +29,7 @@ against the unfixed code, where they failed. They pass now. They are in `tests/e
 | L1–L3 | Fixed. | Yes |
 | L4 | Fixed. The trigger takes 0.04 s instead of 3.0 s. | Yes |
 | L5 | Documented in the README. | Not needed |
-| L6 | Fixed. CI sets `ZSTD_RS_REQUIRE_ZSTD`, which makes the tests fail without `zstd`. | Checked by hand |
+| L6 | Fixed. CI sets `ZSTD_RS_REQUIRE_ZSTD`, which makes the tests fail without `zstd`. They pass on Linux, macOS and Windows. | Checked by hand |
 | L7 | Fixed. The timing assertion is gone. | Not needed |
 | L8, L9 | Fixed, along with the README claims in section 3. | Not needed |
 | L10 | Partly done. `lzw.py` is removed. See open items. | Not needed |
@@ -70,7 +70,6 @@ everything) and the S-L1 copy order.
 - **Long-distance matching with workers (M2):** inputs up to the window size (128 MiB by default) now use one
   thread. Larger inputs still miss matches that cross a job boundary. Streaming ignores `workers`.
 - **Levels 20–22 (L5)** still use the level 19 settings.
-- **Windows CI (L6):** the new step that installs `zstd` had not run before these fixes were pushed.
 - **Internal modules (H2)** are still `#[doc(hidden)] pub`, so outside code can call them.
 - **Benchmark harness:** it always runs Rust first, reports no spread between runs, and does not check which
   files are in the corpus.
