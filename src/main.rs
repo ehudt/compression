@@ -16,7 +16,7 @@ fn main() {
     let program = args.first().map(String::as_str).unwrap_or("zstd_rs");
     let parsed = parse_args(&args).unwrap_or_else(|message| {
         eprintln!("{message}");
-        print_usage_and_exit(program);
+        print_usage_and_exit(program, 1);
     });
 
     match parsed.command.as_str() {
@@ -30,7 +30,7 @@ fn main() {
             } else if parsed.positionals.len() == 2 {
                 (3, &parsed.positionals[0], &parsed.positionals[1])
             } else {
-                print_usage_and_exit(program);
+                print_usage_and_exit(program, 1);
             };
 
             if (in_path == "-" || out_path == "-") && parsed.profile_output.is_none() {
@@ -41,10 +41,7 @@ fn main() {
                 return;
             }
 
-            let input = fs::read(in_path).unwrap_or_else(|e| {
-                eprintln!("Cannot read {in_path}: {e}");
-                process::exit(1);
-            });
+            let input = read_input(in_path);
 
             let compressed = run_command(&parsed, || {
                 zstd_rs::compress(&input, level).map_err(|e| e.to_string())
@@ -54,22 +51,22 @@ fn main() {
                 process::exit(1);
             });
 
-            fs::write(out_path, &compressed).unwrap_or_else(|e| {
-                eprintln!("Cannot write {out_path}: {e}");
-                process::exit(1);
-            });
+            write_output(out_path, &compressed);
 
-            println!(
-                "Compressed {} → {} bytes ({:.1}%)",
-                input.len(),
-                compressed.len(),
-                100.0 * compressed.len() as f64 / input.len().max(1) as f64
+            report(
+                out_path,
+                format_args!(
+                    "Compressed {} → {} bytes ({:.1}%)",
+                    input.len(),
+                    compressed.len(),
+                    100.0 * compressed.len() as f64 / input.len().max(1) as f64
+                ),
             );
         }
 
         "decompress" | "d" => {
             if parsed.positionals.len() != 2 {
-                print_usage_and_exit(program);
+                print_usage_and_exit(program, 1);
             }
 
             let in_path = &parsed.positionals[0];
@@ -83,10 +80,7 @@ fn main() {
                 return;
             }
 
-            let input = fs::read(in_path).unwrap_or_else(|e| {
-                eprintln!("Cannot read {in_path}: {e}");
-                process::exit(1);
-            });
+            let input = read_input(in_path);
 
             let decompressed = run_command(&parsed, || {
                 zstd_rs::decompress(&input).map_err(|e| e.to_string())
@@ -96,15 +90,15 @@ fn main() {
                 process::exit(1);
             });
 
-            fs::write(out_path, &decompressed).unwrap_or_else(|e| {
-                eprintln!("Cannot write {out_path}: {e}");
-                process::exit(1);
-            });
+            write_output(out_path, &decompressed);
 
-            println!(
-                "Decompressed {} → {} bytes",
-                input.len(),
-                decompressed.len()
+            report(
+                out_path,
+                format_args!(
+                    "Decompressed {} → {} bytes",
+                    input.len(),
+                    decompressed.len()
+                ),
             );
         }
 
@@ -112,6 +106,42 @@ fn main() {
             eprintln!("Unknown command: {cmd}. Use 'compress' or 'decompress'.");
             process::exit(1);
         }
+    }
+}
+
+/// Read all of `path` (`-` is stdin), or exit with an error.
+fn read_input(path: &str) -> Vec<u8> {
+    let result = if path == "-" {
+        let mut buf = Vec::new();
+        io::Read::read_to_end(&mut io::stdin().lock(), &mut buf).map(|_| buf)
+    } else {
+        fs::read(path)
+    };
+    result.unwrap_or_else(|e| {
+        eprintln!("Cannot read {path}: {e}");
+        process::exit(1);
+    })
+}
+
+/// Write `data` to `path` (`-` is stdout) without disturbing an existing file on failure, or
+/// exit with an error.
+fn write_output(path: &str, data: &[u8]) {
+    let result = Output::create(path).and_then(|mut output| {
+        output.writer().write_all(data)?;
+        output.commit()
+    });
+    if let Err(e) = result {
+        eprintln!("Cannot write {path}: {e}");
+        process::exit(1);
+    }
+}
+
+/// Print a summary line, on stderr when stdout carries the output.
+fn report(out_path: &str, message: std::fmt::Arguments<'_>) {
+    if out_path == "-" {
+        eprintln!("{message}");
+    } else {
+        println!("{message}");
     }
 }
 
@@ -290,7 +320,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                 index += 2;
             }
             "--help" | "-h" => {
-                print_usage_and_exit(args.first().map(String::as_str).unwrap_or("zstd_rs"));
+                print_usage_and_exit(args.first().map(String::as_str).unwrap_or("zstd_rs"), 0);
             }
             flag if flag.starts_with('-') => {
                 return Err(format!("Unknown flag: {flag}"));
@@ -401,11 +431,17 @@ impl ParsedArgs {
     }
 }
 
-fn print_usage_and_exit(program: &str) -> ! {
-    eprintln!(
-        "Usage:\n  {program} [--profile-cpu <output.svg>] [--profile-repeat <count>] [--profile-min-ms <ms>] [--profile-hz <hz>] compress [level] <input> <output>\n  {program} [--profile-cpu <output.svg>] [--profile-repeat <count>] [--profile-min-ms <ms>] [--profile-hz <hz>] decompress <input> <output>"
+/// Print usage and exit with `code`: on stdout for an explicit help request (`0`), else stderr.
+fn print_usage_and_exit(program: &str, code: i32) -> ! {
+    let usage = format!(
+        "Usage:\n  {program} [--profile-cpu <output.svg>] [--profile-repeat <count>] [--profile-min-ms <ms>] [--profile-hz <hz>] compress [level] <input> <output>\n  {program} [--profile-cpu <output.svg>] [--profile-repeat <count>] [--profile-min-ms <ms>] [--profile-hz <hz>] decompress <input> <output>\n\n<input> and <output> may be `-` for stdin and stdout."
     );
-    process::exit(1);
+    if code == 0 {
+        println!("{usage}");
+    } else {
+        eprintln!("{usage}");
+    }
+    process::exit(code);
 }
 
 #[cfg(test)]
