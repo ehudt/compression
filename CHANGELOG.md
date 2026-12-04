@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Reusable contexts (`Compressor`, `Decompressor`) with zero-reallocation `*_into` helpers.
   - Low-level bounded-memory streaming codecs (`StreamEncoder`, `StreamDecoder`) with sliding-window compaction (available in `no_std` + `alloc`).
   - `std::io` adapters (`Encoder`, `AutoFinishEncoder`, `Decoder`, gated on `std`; `Encoder::try_finish` can be retried after a writer error), optional CLI binary (`--features cli`), and builder options (`CompressOptions`, `DecompressOptions`).
+  - `ZstdError::InvalidParameter` for mistakes in the caller's own arguments (out-of-range options, a pledged size that does not match the input, `finish` while decoded output is pending), mapped to `io::ErrorKind::InvalidInput`.
   - Dual-licensed under `MIT OR Apache-2.0`.
 - **Untrusted-input hardening, Miri & fuzzing:**
   - Configurable `max_window_log` (default 27 / 128 MiB, up to 31 / 2 GiB) and `max_output_size` / `decompress_with_limit` OOM and zip-bomb protections.

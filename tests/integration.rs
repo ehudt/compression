@@ -216,6 +216,49 @@ fn invalid_level_too_high() {
     ));
 }
 
+/// Mistakes in the caller's own arguments are not reported as corrupt data.
+#[test]
+fn invalid_parameters_are_reported_as_invalid_input() {
+    let _profile = profile_test("invalid_parameters_are_reported_as_invalid_input");
+    fn is_invalid_parameter<T>(r: Result<T, ZstdError>) -> bool {
+        matches!(r, Err(ZstdError::InvalidParameter(_)))
+    }
+
+    assert!(is_invalid_parameter(write_skippable_frame(
+        b"x",
+        16,
+        &mut Vec::new()
+    )));
+    assert!(is_invalid_parameter(StreamEncoder::with_options(
+        CompressOptions::new().window_log(9)
+    )));
+    let pledged = CompressOptions::new().pledged_src_size(5);
+    assert!(is_invalid_parameter(
+        Compressor::new().compress_with_options(b"1234", &pledged)
+    ));
+
+    let mut enc = StreamEncoder::with_options(pledged).unwrap();
+    let mut out = vec![0u8; 256];
+    assert!(is_invalid_parameter(
+        enc.compress_chunk(b"123456", &mut out)
+    ));
+
+    let mut enc = StreamEncoder::with_options(CompressOptions::new().pledged_src_size(5)).unwrap();
+    enc.compress_chunk(b"1234", &mut out).unwrap();
+    assert!(is_invalid_parameter(enc.finish(&mut out)));
+
+    let mut enc = StreamEncoder::new(3).unwrap();
+    while !enc.is_finished() {
+        enc.finish(&mut out).unwrap();
+    }
+    assert!(is_invalid_parameter(enc.compress_chunk(b"more", &mut out)));
+
+    let err = Encoder::with_options(Vec::new(), CompressOptions::new().window_log(9))
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+}
+
 #[test]
 fn decompress_wrong_magic() {
     let _profile = profile_test("decompress_wrong_magic");

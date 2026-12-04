@@ -288,6 +288,66 @@ fn finish_reports_an_error_deferred_by_delivered_output() {
     assert!(stream.decompress_chunk(&[], &mut buf).is_err());
 }
 
+/// Calling `finish` while decoded output is still buffered must not discard it.
+#[test]
+fn finish_with_pending_output_keeps_the_output() {
+    let data: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
+    let wire = compress(&data, 3).unwrap();
+    let mut stream = StreamDecoder::new();
+    let mut buf = [0u8; 100];
+    let progress = stream.decompress_chunk(&wire, &mut buf).unwrap();
+    assert_eq!(progress.bytes_written, 100);
+    assert_eq!(stream.pending_output_len(), 1900);
+
+    let err = stream.finish().unwrap_err();
+    assert!(matches!(err, ZstdError::InvalidParameter(_)), "{err:?}");
+    assert_eq!(io::Error::from(err).kind(), ErrorKind::InvalidInput);
+
+    let mut out = buf.to_vec();
+    let mut in_pos = progress.bytes_read;
+    loop {
+        let progress = stream.decompress_chunk(&wire[in_pos..], &mut buf).unwrap();
+        in_pos += progress.bytes_read;
+        out.extend_from_slice(&buf[..progress.bytes_written]);
+        if progress.bytes_written == 0 {
+            break;
+        }
+    }
+    assert_eq!(in_pos, wire.len());
+    assert_eq!(out, data);
+    assert_eq!(stream.finish(), Ok(()));
+}
+
+/// The same holds when the input was truncated: draining first, then `finish` reports the EOF.
+#[test]
+fn finish_with_pending_output_of_a_truncated_frame_reports_eof_after_drain() {
+    let data = random_bytes(300_000);
+    let mut wire = compress(&data, 1).unwrap();
+    wire.truncate(wire.len() - 10);
+    let mut stream = StreamDecoder::new();
+    let mut buf = [0u8; 100];
+    let progress = stream.decompress_chunk(&wire, &mut buf).unwrap();
+    assert!(stream.pending_output_len() > 0);
+    assert!(matches!(
+        stream.finish(),
+        Err(ZstdError::InvalidParameter(_))
+    ));
+    let mut out = buf[..progress.bytes_written].to_vec();
+    let mut in_pos = progress.bytes_read;
+    loop {
+        let progress = stream.decompress_chunk(&wire[in_pos..], &mut buf).unwrap();
+        in_pos += progress.bytes_read;
+        out.extend_from_slice(&buf[..progress.bytes_written]);
+        if progress.bytes_written == 0 {
+            break;
+        }
+    }
+    assert_eq!(in_pos, wire.len());
+    assert!(!out.is_empty() && out.len() < data.len());
+    assert_eq!(out[..], data[..out.len()]);
+    assert_eq!(stream.finish(), Err(ZstdError::UnexpectedEof));
+}
+
 // ── L2: use from a thread-local destructor ──────────────────────────────────
 
 /// Runs in a child process, because the failure mode is an abort.

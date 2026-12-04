@@ -37,7 +37,7 @@ pub const SKIPPABLE_MAGIC_END: u32 = 0x184D_2A5F;
 /// to emit.
 pub fn write_skippable_frame(user_data: &[u8], variant: u8, out: &mut Vec<u8>) -> Result<()> {
     if variant > 15 {
-        return Err(ZstdError::CorruptData(
+        return Err(ZstdError::InvalidParameter(
             "skippable frame variant must be in 0..=15",
         ));
     }
@@ -179,7 +179,7 @@ impl Compressor {
         if let Some(pledged) = options.get_pledged_src_size()
             && pledged != input.len() as u64
         {
-            return Err(ZstdError::CorruptData(
+            return Err(ZstdError::InvalidParameter(
                 "input size does not match pledged source size",
             ));
         }

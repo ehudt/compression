@@ -215,7 +215,9 @@ impl CompressOptions {
         let mut cfg = MatchConfig::for_level(self.level);
         if let Some(wl) = self.window_log {
             if wl < 10 {
-                return Err(ZstdError::CorruptData("window_log must be at least 10"));
+                return Err(ZstdError::InvalidParameter(
+                    "window_log must be at least 10",
+                ));
             }
             if wl > MAX_WINDOW_LOG {
                 return Err(ZstdError::WindowTooLarge(1u64 << (wl.min(63) as u32)));
@@ -499,7 +501,7 @@ impl StreamEncoder {
             ));
         }
         if self.finalized {
-            return Err(ZstdError::CorruptData(
+            return Err(ZstdError::InvalidParameter(
                 "cannot compress input after stream finish",
             ));
         }
@@ -526,7 +528,7 @@ impl StreamEncoder {
                     && new_total > pledged
                 {
                     self.failed = true;
-                    return Err(ZstdError::CorruptData(
+                    return Err(ZstdError::InvalidParameter(
                         "input size exceeds pledged source size",
                     ));
                 }
@@ -569,7 +571,7 @@ impl StreamEncoder {
                 && new_total > pledged
             {
                 self.failed = true;
-                return Err(ZstdError::CorruptData(
+                return Err(ZstdError::InvalidParameter(
                     "input size exceeds pledged source size",
                 ));
             }
@@ -654,7 +656,7 @@ impl StreamEncoder {
                 && self.total_input_bytes != pledged
             {
                 self.failed = true;
-                return Err(ZstdError::CorruptData(
+                return Err(ZstdError::InvalidParameter(
                     "input size does not match pledged source size",
                 ));
             }
@@ -1447,6 +1449,11 @@ impl StreamDecoder {
 
     /// Signal end-of-input and verify that the stream ended cleanly on a frame boundary
     /// with no unread output remaining.
+    ///
+    /// If decoded output is still buffered ([`pending_output_len`](Self::pending_output_len)
+    /// is non-zero), this returns [`ZstdError::InvalidParameter`] and leaves the decoder usable:
+    /// drain the output with [`decompress_chunk`](Self::decompress_chunk), then call `finish`
+    /// again.
     pub fn finish(&mut self) -> Result<()> {
         if let Some(err) = self.deferred_error.take() {
             return Err(err);
@@ -1454,6 +1461,11 @@ impl StreamDecoder {
         if matches!(self.state, DecodeState::Failed) {
             return Err(ZstdError::CorruptData(
                 "stream decoder is in a failed state",
+            ));
+        }
+        if self.pending_output_len() > 0 {
+            return Err(ZstdError::InvalidParameter(
+                "decoded output is still pending; drain it before finishing",
             ));
         }
         if self.is_at_frame_boundary() {
