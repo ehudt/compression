@@ -130,10 +130,36 @@ impl MatchConfig {
             min_match,
             target_length,
             strategy,
-            max_match: 131_074,
+            max_match: MAX_MATCH,
+        }
+    }
+
+    /// Force every field into the range the match finder's `unsafe` code relies on (the fields are
+    /// public), and cap the tables at twice the window, like zstd's `ZSTD_adjustCParams`.
+    ///
+    /// Larger tables cannot hold more useful positions, and streaming rewrites them in full each
+    /// time the window slides. The parameters from [`Self::for_level`] are never changed.
+    fn sanitized(&self) -> Self {
+        let window_log = self.window_log.min(31);
+        let max_table_log = (window_log + 1).clamp(MIN_TABLE_LOG, MAX_TABLE_LOG);
+        Self {
+            window_log,
+            chain_log: self.chain_log.clamp(MIN_TABLE_LOG, max_table_log),
+            hash_log: self.hash_log.clamp(MIN_TABLE_LOG, max_table_log),
+            search_log: self.search_log.min(MAX_TABLE_LOG),
+            min_match: self.min_match.clamp(3, 8),
+            target_length: self.target_length.min(MAX_MATCH),
+            strategy: self.strategy,
+            max_match: self.max_match.clamp(8, MAX_MATCH),
         }
     }
 }
+
+/// Smallest and largest log2 table sizes, matching zstd's `ZSTD_HASHLOG_MIN` / `ZSTD_HASHLOG_MAX`.
+const MIN_TABLE_LOG: usize = 6;
+const MAX_TABLE_LOG: usize = 30;
+/// Longest match a zstd sequence can encode.
+const MAX_MATCH: usize = 131_074;
 
 /// An LZ77 match finder with a hash table and a secondary table.
 ///
@@ -716,7 +742,7 @@ impl MatchFinder {
     /// Reset and reconfigure this `MatchFinder`, optionally clamping hash/chain sizes for
     /// small inputs (`< 256 KiB`) to avoid zero-filling multi-megabyte tables for tiny files.
     pub fn reset_for_size(&mut self, cfg: &MatchConfig, input_len: usize) {
-        let mut effective = cfg.clone();
+        let mut effective = cfg.sanitized();
         if input_len < (1 << 18) {
             let size_log = if input_len <= 1 {
                 12
@@ -728,7 +754,7 @@ impl MatchFinder {
         }
 
         self.cfg = effective.clone();
-        self.window_size = 1usize << cfg.window_log;
+        self.window_size = 1usize << effective.window_log;
         self.next_to_update = 0;
         self.ldm_enabled = false;
         if matches!(
@@ -1189,21 +1215,10 @@ impl MatchFinder {
             let start_common = match_len_smaller.min(match_len_larger);
             let common = match_length_from(full_data, cand, u, start_common, cmp_limit);
             if common >= cmp_limit {
-                if u + common >= full_data.len() {
-                    // SAFETY: `smaller_write`, `larger_write`, `cand_slot`, and `cand_slot + 1`
-                    // are all `< 2 * (chain_mask + 1) == chain.len()`.
-                    unsafe {
-                        *ch.add(smaller_write) = *ch.add(cand_slot);
-                        *ch.add(larger_write) = *ch.add(cand_slot + 1);
-                    }
-                } else {
-                    // SAFETY: `smaller_write` and `larger_write` are `< chain.len()`.
-                    unsafe {
-                        *ch.add(smaller_write) = BT_EMPTY;
-                        *ch.add(larger_write) = BT_EMPTY;
-                    }
-                }
-                return;
+                // No differing byte is known yet, so the order of `cand` and `u` is undecided.
+                // Guessing it would leave the tree unsorted once a streaming encoder buffers more
+                // input, and later searches would then skip bytes that differ. Drop the subtree.
+                break;
             }
             // SAFETY: `common < cmp_limit <= full_data.len() - u` and `cand < u`,
             // so both `cand + common` and `u + common` are `< full_data.len()`.
@@ -1407,10 +1422,14 @@ impl MatchFinder {
                 }
             }
 
-            // SAFETY: Short-circuit `common < cmp_limit == full_data.len() - pos` and `cand < pos`,
+            if common >= cmp_limit {
+                // Equal up to the end of the buffered input: the order is undecided, so drop the
+                // subtree instead of guessing (see `dubt_insert_sorted`).
+                break;
+            }
+            // SAFETY: `common < cmp_limit == full_data.len() - pos` and `cand < pos`,
             // so `cand + common < pos + common < full_data.len()`.
-            let go_left = common >= cmp_limit
-                || unsafe { *data_ptr.add(cand + common) >= *data_ptr.add(pos + common) };
+            let go_left = unsafe { *data_ptr.add(cand + common) >= *data_ptr.add(pos + common) };
 
             if go_left {
                 // SAFETY: `larger_write` and `cand_slot` are `< chain.len()`.
@@ -1548,10 +1567,14 @@ impl MatchFinder {
                 }
             }
 
-            // SAFETY: Short-circuit `common < cmp_limit == full_data.len() - pos` and `cand < pos`,
+            if common >= cmp_limit {
+                // Equal up to the end of the buffered input: the order is undecided, so drop the
+                // subtree instead of guessing (see `dubt_insert_sorted`).
+                break;
+            }
+            // SAFETY: `common < cmp_limit == full_data.len() - pos` and `cand < pos`,
             // so `cand + common < pos + common < full_data.len()`.
-            let go_left = common >= cmp_limit
-                || unsafe { *data_ptr.add(cand + common) >= *data_ptr.add(pos + common) };
+            let go_left = unsafe { *data_ptr.add(cand + common) >= *data_ptr.add(pos + common) };
 
             if go_left {
                 // SAFETY: `larger_write` and `cand_slot` are `< chain.len()`.
@@ -2046,7 +2069,8 @@ impl MatchFinder {
 
     /// Find the best match starting at absolute position `pos` in `data`.
     pub fn find_match(&mut self, data: &[u8], pos: usize) -> Option<Match> {
-        if pos + 4 > data.len() {
+        // `pos` is caller-controlled, so `pos + 4` could overflow.
+        if data.len() < 4 || pos > data.len() - 4 {
             return None;
         }
         match self.cfg.strategy {
@@ -2132,10 +2156,13 @@ impl MatchFinder {
 
     /// Register positions in a matched run so the row-based hash table stays up-to-date.
     pub fn skip(&mut self, data: &[u8], pos: usize, length: usize) {
-        if !matches!(
-            self.cfg.strategy,
-            Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2
-        ) {
+        // `pos` is caller-controlled: rejecting `pos >= data.len()` keeps `pos + 8` from overflowing.
+        if pos >= data.len()
+            || !matches!(
+                self.cfg.strategy,
+                Strategy::Greedy | Strategy::Lazy | Strategy::Lazy2
+            )
+        {
             return;
         }
         if self.cfg.min_match == 5 {
@@ -2357,14 +2384,15 @@ fn match_tags_16(tags: &[u8; 16], tag: u8) -> u16 {
 #[inline]
 fn load_u32(data: &[u8], pos: usize) -> u32 {
     debug_assert!(pos + 4 <= data.len());
-    // SAFETY: All internal callers verify `pos + 4 <= data.len()` before calling `load_u32`.
+    // SAFETY: Callers verify `pos + 4 <= data.len()`. The public entry points (`find_match`, `skip`,
+    // `parse_ranges_with_rep`) check their arguments, so `pos + 4` cannot overflow.
     unsafe { u32::from_le(data.as_ptr().add(pos).cast::<u32>().read_unaligned()) }
 }
 
 #[inline]
 fn load_u64(data: &[u8], pos: usize) -> u64 {
     debug_assert!(pos + 8 <= data.len());
-    // SAFETY: All internal callers verify `pos + 8 <= data.len()` before calling `load_u64`.
+    // SAFETY: Callers verify `pos + 8 <= data.len()`; see `load_u32`.
     unsafe { u64::from_le(data.as_ptr().add(pos).cast::<u64>().read_unaligned()) }
 }
 
@@ -2512,7 +2540,7 @@ pub fn parse_with_sink(data: &[u8], cfg: &MatchConfig, sink: impl ParseSink) {
 ///
 /// Positions in emitted events are absolute (offset from the start of `full_data`).
 /// `finder` is updated in-place so it can be reused across consecutive blocks to
-/// enable cross-block match history.
+/// enable cross-block match history. Panics unless `start <= end <= full_data.len()`.
 ///
 /// The parsing strategy is selected from `finder.cfg.strategy`:
 /// - `Greedy | Fast | DFast` → greedy (take the first sufficient match)
@@ -2591,6 +2619,10 @@ fn dispatch_strategy(
 }
 
 /// Run LZ77 on `[start, end)` of `full_data` seeded with the frame's current repeat offsets.
+///
+/// # Panics
+///
+/// Panics unless `start <= end <= full_data.len()`.
 pub fn parse_ranges_with_rep(
     full_data: &[u8],
     start: usize,
@@ -2599,8 +2631,24 @@ pub fn parse_ranges_with_rep(
     initial_rep: [usize; 3],
     mut sink: impl ParseSink,
 ) {
+    // The parsers' `unsafe` code relies on this.
+    assert!(
+        start <= end && end <= full_data.len(),
+        "invalid block range {start}..{end} for {} bytes",
+        full_data.len()
+    );
+    // A dictionary can supply repeat offsets larger than the window, which decoders reject. Hide
+    // them from the parser only: the encoder's own history still has to match the decoder's.
+    // Offsets found later are always within the window, so this is the only place to check.
+    let window_size = finder.window_size;
+    let initial_rep = initial_rep.map(|offset| {
+        if (1..=window_size).contains(&offset) {
+            offset
+        } else {
+            usize::MAX
+        }
+    });
     if finder.ldm_enabled && end >= start + LDM_MIN_MATCH {
-        let window_size = finder.window_size;
         let max_match = finder.cfg.max_match;
         if let Some(mut ldm) = finder.ldm.take() {
             ldm.find_block_matches(full_data, start, end, window_size, max_match);
@@ -4318,6 +4366,35 @@ mod tests {
             let level = (i + 1) as i32;
             let cfg = MatchConfig::for_level(level);
             assert_eq!(cfg.strategy, expected, "strategy mismatch at level {level}");
+        }
+    }
+
+    #[test]
+    fn test_sanitized_keeps_level_params() {
+        for level in (-5..=22).filter(|&l| l != 0) {
+            let cfg = MatchConfig::for_level(level);
+            let same = cfg.sanitized();
+            assert_eq!(
+                alloc::format!("{cfg:?}"),
+                alloc::format!("{same:?}"),
+                "level {level}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tables_shrink_with_small_windows() {
+        // Streaming rewrites the tables each time the window slides, so a 1 KiB window must not
+        // come with multi-megabyte tables.
+        for level in (-5..=22).filter(|&l| l != 0) {
+            let mut cfg = MatchConfig::for_level(level);
+            cfg.window_log = 10;
+            let finder = MatchFinder::new(&cfg);
+            let bytes = size_of_val(&finder.hash_table[..])
+                + size_of_val(&finder.chain[..])
+                + size_of_val(&finder.rows16[..])
+                + size_of_val(&finder.rows32[..]);
+            assert!(bytes <= 64 * 1024, "level {level}: {bytes} bytes of tables");
         }
     }
 

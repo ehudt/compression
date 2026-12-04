@@ -400,7 +400,7 @@ pub fn encode_block_with_scratch(
     }
 
     let block_data = &full_data[start..end];
-    let (mut next_repeat_offsets, seq_counts) = collect_sequences_into(
+    let (next_repeat_offsets, seq_counts) = collect_sequences_into(
         full_data,
         start,
         end,
@@ -419,36 +419,27 @@ pub fn encode_block_with_scratch(
             scratch.sequences.len(),
         );
     }
-    let mut next_fse = encode_sequences_into(
+    let next_fse = encode_sequences_into(
         &scratch.sequences,
         &seq_counts,
         prev_fse,
         &mut scratch.seq_section,
     );
-    if should_validate_sequences() && !scratch.sequences.is_empty() {
+    // Debug builds (tests, Miri, fuzzing) decode every block again. This must fail loudly: hiding a
+    // bad block here would let encoder bugs through to release builds, which skip the check.
+    if cfg!(debug_assertions) && !scratch.sequences.is_empty() {
         let prior_start = start.saturating_sub(finder.window_size());
-        let prior = &full_data[prior_start..start];
-        if !validate_sequences(
-            block_data,
-            prior,
-            &scratch.literals,
-            &scratch.seq_section,
-            repeat_offsets,
-            prev_fse,
-        ) {
-            scratch.literals.clear();
-            scratch.literals.extend_from_slice(block_data);
-            scratch.sequences.clear();
-            let empty_counts = SequenceCounts::new();
-            encode_sequences_into(
-                &scratch.sequences,
-                &empty_counts,
+        assert!(
+            validate_sequences(
+                block_data,
+                &full_data[prior_start..start],
+                &scratch.literals,
+                &scratch.seq_section,
+                repeat_offsets,
                 prev_fse,
-                &mut scratch.seq_section,
-            );
-            next_repeat_offsets = repeat_offsets;
-            next_fse = None;
-        }
+            ),
+            "encoder produced sequences that do not reconstruct the input"
+        );
     }
 
     let new_huff = encode_literals_into(
@@ -463,11 +454,6 @@ pub fn encode_block_with_scratch(
         fse_tables: next_fse,
         huff_table: new_huff,
     })
-}
-
-#[inline]
-fn should_validate_sequences() -> bool {
-    cfg!(debug_assertions)
 }
 
 fn saved_encoder_to_decoder(t: &SavedEncoderFseTable, kind: u8) -> Option<SavedFseTable> {
