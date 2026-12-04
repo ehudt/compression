@@ -271,3 +271,219 @@ fn decode_four_streams_into(
 
     table.decode_four_streams_with_mode(s1, s2, s3, s4, total_regen, use_x2, out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decoder::MAX_BLOCK_SIZE;
+    use crate::huffman::{HuffmanTable, write_huffman_header};
+    use alloc::vec;
+
+    /// Raw (type 0) or RLE (type 1) header in the smallest size format that fits `size`.
+    fn raw_header(literals_type: u8, size: usize) -> Vec<u8> {
+        match size {
+            0..=31 => vec![literals_type | ((size as u8) << 3)],
+            32..=4095 => vec![
+                literals_type | (1 << 2) | (((size & 0xF) as u8) << 4),
+                (size >> 4) as u8,
+            ],
+            _ => vec![
+                literals_type | (3 << 2) | (((size & 0xF) as u8) << 4),
+                (size >> 4) as u8,
+                (size >> 12) as u8,
+            ],
+        }
+    }
+
+    /// Compressed (type 2) or treeless (type 3) header with an explicit size format.
+    fn compressed_header(literals_type: u8, size_format: u8, regen: usize, comp: usize) -> Vec<u8> {
+        let base = (literals_type | (size_format << 2)) as u64 | ((regen as u64) << 4);
+        let (value, len) = match size_format {
+            0 | 1 => (base | ((comp as u64) << 14), 3),
+            2 => (base | ((comp as u64) << 18), 4),
+            _ => (base | ((comp as u64) << 22), 5),
+        };
+        value.to_le_bytes()[..len].to_vec()
+    }
+
+    fn decode(data: &[u8], prev: &mut Option<HuffmanDecodeTable>) -> Result<(Vec<u8>, usize)> {
+        let mut scratch = Vec::new();
+        decode_literals_into(data, prev, &mut scratch).map(|(lits, used)| (lits.to_vec(), used))
+    }
+
+    fn sample(len: usize) -> Vec<u8> {
+        (0..len).map(|i| b"aaaabbbcccdde"[i % 13]).collect()
+    }
+
+    #[test]
+    fn raw_literals_in_every_size_format() {
+        for (size, header_len) in [(0, 1), (31, 1), (32, 2), (4095, 2), (4096, 3), (100_000, 3)] {
+            let lits = sample(size);
+            let mut data = raw_header(0, size);
+            assert_eq!(data.len(), header_len);
+            data.extend_from_slice(&lits);
+            data.push(0xEE); // the sequences section follows
+            assert_eq!(
+                decode(&data, &mut None).unwrap(),
+                (lits, header_len + size),
+                "size {size}"
+            );
+        }
+        // Size format 2 is the 1-byte form too (bit 2 is part of the size format, bit 3 of size).
+        let data = [vec![0b1000_1000], sample(17)].concat();
+        assert_eq!(decode(&data, &mut None).unwrap(), (sample(17), 18));
+    }
+
+    #[test]
+    fn raw_literals_borrow_from_the_block() {
+        let data = [raw_header(0, 3), b"xyz".to_vec()].concat();
+        let section = decode_literals(&data).unwrap();
+        assert!(matches!(section.literals, Cow::Borrowed(b"xyz")));
+        assert_eq!(section.bytes_used, 4);
+    }
+
+    #[test]
+    fn rle_literals_in_every_size_format() {
+        for size in [1, 31, 32, 4095, 4096, MAX_BLOCK_SIZE] {
+            let mut data = raw_header(1, size);
+            let header_len = data.len();
+            data.push(b'q');
+            let (lits, used) = decode(&data, &mut None).unwrap();
+            assert_eq!(lits, vec![b'q'; size]);
+            assert_eq!(used, header_len + 1);
+        }
+    }
+
+    #[test]
+    fn compressed_then_treeless_literals_in_every_size_format() {
+        for (size_format, regen) in [(0, 200), (1, 1000), (2, 16_000), (3, MAX_BLOCK_SIZE)] {
+            let lits = sample(regen);
+            let mut freqs = [0u32; 256];
+            for &b in &lits {
+                freqs[b as usize] += 1;
+            }
+            let table = HuffmanTable::from_frequencies(&freqs).unwrap();
+            let stream = if size_format == 0 {
+                table.encode(&lits).unwrap()
+            } else {
+                table.encode_four_streams(&lits).unwrap()
+            };
+            let tree = write_huffman_header(&table).unwrap();
+
+            let mut prev = None;
+            let mut data = compressed_header(2, size_format, regen, tree.len() + stream.len());
+            let header_len = data.len();
+            data.extend_from_slice(&tree);
+            data.extend_from_slice(&stream);
+            assert_eq!(
+                decode(&data, &mut prev).unwrap(),
+                (lits.clone(), data.len()),
+                "compressed, size format {size_format}"
+            );
+
+            // A treeless section reuses the table from the previous one.
+            let mut data = compressed_header(3, size_format, regen, stream.len());
+            data.extend_from_slice(&stream);
+            assert_eq!(
+                decode(&data, &mut prev).unwrap(),
+                (lits, header_len + stream.len()),
+                "treeless, size format {size_format}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_sections_are_rejected() {
+        let mut none = None;
+        assert_eq!(decode(&[], &mut none).err(), Some(ZstdError::UnexpectedEof));
+        // Truncated headers in each multi-byte size format.
+        assert_eq!(
+            decode(&[0b0100], &mut none).err(),
+            Some(ZstdError::UnexpectedEof)
+        );
+        assert_eq!(
+            decode(&[0b1100, 0], &mut none).err(),
+            Some(ZstdError::UnexpectedEof)
+        );
+        assert_eq!(
+            decode(&[0b0010, 0], &mut none).err(),
+            Some(ZstdError::UnexpectedEof)
+        );
+        assert_eq!(
+            decode(&[0b1010, 0, 0], &mut none).err(),
+            Some(ZstdError::UnexpectedEof)
+        );
+        assert_eq!(
+            decode(&[0b1110, 0, 0, 0], &mut none).err(),
+            Some(ZstdError::UnexpectedEof)
+        );
+        // Raw literals longer than the block, and RLE without its byte.
+        assert_eq!(
+            decode(&[raw_header(0, 5), b"abc".to_vec()].concat(), &mut none).err(),
+            Some(ZstdError::UnexpectedEof)
+        );
+        assert_eq!(
+            decode(&raw_header(1, 5), &mut none).err(),
+            Some(ZstdError::UnexpectedEof)
+        );
+        // Compressed payload shorter than its declared size.
+        assert_eq!(
+            decode(&compressed_header(2, 0, 10, 20), &mut none).err(),
+            Some(ZstdError::UnexpectedEof)
+        );
+        // Treeless literals with no earlier table.
+        let data = [compressed_header(3, 0, 10, 1), vec![0x80]].concat();
+        assert!(matches!(
+            decode(&data, &mut none),
+            Err(ZstdError::HuffmanError(_))
+        ));
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn literal_sizes_above_the_limit_are_rejected() {
+        let mut scratch = Vec::new();
+        let mut prev = None;
+        let limit = 1000;
+        let raw = [raw_header(0, limit + 1), sample(limit + 1)].concat();
+        let rle = [raw_header(1, limit + 1), vec![b'r']].concat();
+        let comp = [compressed_header(2, 1, limit + 1, 4), vec![0; 4]].concat();
+        for data in [raw, rle, comp] {
+            let result = decode_literals_into_with_limit(&data, &mut prev, &mut scratch, limit);
+            assert!(matches!(result, Err(ZstdError::CorruptData(_))));
+        }
+        let ok = [raw_header(0, limit), sample(limit)].concat();
+        assert!(decode_literals_into_with_limit(&ok, &mut prev, &mut scratch, limit).is_ok());
+    }
+
+    #[test]
+    fn four_streams_need_six_literals_and_a_valid_jump_table() {
+        let lits = sample(100);
+        let mut freqs = [0u32; 256];
+        for &b in &lits {
+            freqs[b as usize] += 1;
+        }
+        let table = HuffmanTable::from_frequencies(&freqs).unwrap();
+        let mut prev = Some(HuffmanDecodeTable::from_huffman_table(&table));
+
+        let data = [compressed_header(3, 1, 5, 8), vec![0; 8]].concat();
+        assert!(matches!(
+            decode(&data, &mut prev),
+            Err(ZstdError::HuffmanError(_))
+        ));
+
+        let data = [compressed_header(3, 1, 100, 4), vec![0; 4]].concat();
+        assert_eq!(
+            decode(&data, &mut prev).err(),
+            Some(ZstdError::UnexpectedEof)
+        );
+
+        // Stream sizes in the jump table add up to more than the payload.
+        let jump = [0xFF, 0x00, 0x01, 0x00, 0x01, 0x00, 0, 0];
+        let data = [compressed_header(3, 1, 100, jump.len()), jump.to_vec()].concat();
+        assert!(matches!(
+            decode(&data, &mut prev),
+            Err(ZstdError::CorruptData(_))
+        ));
+    }
+}

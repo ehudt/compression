@@ -90,3 +90,39 @@ impl From<ZstdError> for std::io::Error {
         std::io::Error::new(kind, err)
     }
 }
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::ZstdError;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn io_error_kinds_separate_caller_mistakes_from_bad_data() {
+        let kind = |e: ZstdError| std::io::Error::from(e).kind();
+        assert_eq!(kind(ZstdError::UnexpectedEof), ErrorKind::UnexpectedEof);
+        assert_eq!(kind(ZstdError::InvalidLevel(0)), ErrorKind::InvalidInput);
+        assert_eq!(
+            kind(ZstdError::InvalidParameter("x")),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(kind(ZstdError::CorruptData("x")), ErrorKind::InvalidData);
+        assert_eq!(kind(ZstdError::InvalidMagic(0)), ErrorKind::InvalidData);
+        assert_eq!(kind(ZstdError::SizeLimit(1)), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn io_errors_keep_the_original_error() {
+        let io = std::io::Error::from(ZstdError::InvalidParameter(
+            "window_log must be at least 10",
+        ));
+        let inner = io.get_ref().unwrap().downcast_ref::<ZstdError>().unwrap();
+        assert_eq!(
+            inner,
+            &ZstdError::InvalidParameter("window_log must be at least 10")
+        );
+        assert_eq!(
+            io.to_string(),
+            "Invalid parameter: window_log must be at least 10"
+        );
+    }
+}
