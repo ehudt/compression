@@ -1277,6 +1277,7 @@ mod tests {
     /// Input starting with this makes the encoder panic in test builds, standing in for a bug.
     pub(super) const PANIC_MARKER: &[u8] = b"\0zstd_rs test: panic here\0";
 
+    #[cfg(feature = "std")]
     fn panic_message(payload: &(dyn std::any::Any + Send)) -> Option<&str> {
         payload
             .downcast_ref::<&str>()
@@ -1285,6 +1286,7 @@ mod tests {
     }
 
     /// A panic in any worker reaches the caller with its own message, whichever job it is in.
+    #[cfg(feature = "std")]
     #[test]
     fn worker_panics_propagate_unchanged() {
         const JOB: usize = 64 * 1024;
@@ -1311,6 +1313,7 @@ mod tests {
     }
 
     /// The thread-local context stays usable after a panic, and gives the same bytes as a new one.
+    #[cfg(feature = "std")]
     #[test]
     fn thread_local_compressor_survives_a_panic() {
         let data: Vec<u8> = (0..100_000u32)
