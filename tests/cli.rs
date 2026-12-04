@@ -78,8 +78,11 @@ fn successful_commands_replace_the_destination() {
         );
         assert!(run(&["compress", "3"], &data, Path::new("/dev/null")));
         fs::set_permissions(&out, fs::Permissions::from_mode(0o400)).unwrap();
-        assert!(!run(&["compress", "3"], b"new data", &out));
-        assert_eq!(fs::read(&out).unwrap(), frame);
+        // Permission bits do not stop a privileged user (such as root in a container).
+        if fs::OpenOptions::new().write(true).open(&out).is_err() {
+            assert!(!run(&["compress", "3"], b"new data", &out));
+            assert_eq!(fs::read(&out).unwrap(), frame);
+        }
     }
     fs::remove_dir_all(&dir).unwrap();
 }

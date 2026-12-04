@@ -75,13 +75,13 @@ impl ProfileSession {
 impl Drop for ProfileSession {
     fn drop(&mut self) {
         #[cfg(feature = "profiling")]
-        if let Inner::Active(active) = &self.inner {
-            if let Err(err) = write_profile_outputs(active) {
-                eprintln!(
-                    "failed to write profile to {}: {err}",
-                    active.output_path.display()
-                );
-            }
+        if let Inner::Active(active) = &self.inner
+            && let Err(err) = write_profile_outputs(active)
+        {
+            eprintln!(
+                "failed to write profile to {}: {err}",
+                active.output_path.display()
+            );
         }
     }
 }
