@@ -191,7 +191,13 @@ impl Compressor {
         {
             let workers = options.resolve_workers();
             if workers > 1 {
-                let min_job = if ldm { 8 * 1024 * 1024 } else { 256 * 1024 };
+                // Each job is an independent frame, so long-distance matches cannot cross jobs:
+                // give every job at least a full window of input.
+                let min_job = if ldm {
+                    (1usize << cfg.window_log).max(8 * 1024 * 1024)
+                } else {
+                    256 * 1024
+                };
                 let max_job = (1usize << cfg.window_log.min(22))
                     .clamp(512 * 1024, 2 * 1024 * 1024)
                     .max(min_job);
@@ -485,7 +491,8 @@ pub struct Decompressor {
     fse_tables: DecoderFseTables,
     prev_huff: Option<HuffmanDecodeTable>,
     lit_scratch: Vec<u8>,
-    max_window_log: u8,
+    /// `None` until a limit is set explicitly, which means `DEFAULT_MAX_WINDOW_LOG`.
+    max_window_log: Option<u8>,
     max_output_size: Option<u64>,
 }
 
@@ -498,7 +505,7 @@ impl Default for Decompressor {
 impl core::fmt::Debug for Decompressor {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Decompressor")
-            .field("max_window_log", &self.max_window_log)
+            .field("max_window_log", &self.max_window_log())
             .field("max_output_size", &self.max_output_size)
             .finish_non_exhaustive()
     }
@@ -512,7 +519,7 @@ impl Decompressor {
             fse_tables: DecoderFseTables::default(),
             prev_huff: None,
             lit_scratch: Vec::new(),
-            max_window_log: DEFAULT_MAX_WINDOW_LOG,
+            max_window_log: None,
             max_output_size: None,
         }
     }
@@ -525,12 +532,12 @@ impl Decompressor {
 
     /// Update the maximum permitted window log (clamped to `10..=31`).
     pub fn set_max_window_log(&mut self, max_window_log: u8) {
-        self.max_window_log = max_window_log.clamp(10, MAX_WINDOW_LOG);
+        self.max_window_log = Some(max_window_log.clamp(10, MAX_WINDOW_LOG));
     }
 
     /// Return the configured maximum permitted window log.
     pub fn max_window_log(&self) -> u8 {
-        self.max_window_log
+        self.max_window_log.unwrap_or(DEFAULT_MAX_WINDOW_LOG)
     }
 
     /// Configure a maximum permitted decompressed output size in bytes.
@@ -561,13 +568,14 @@ impl Decompressor {
     /// Decompress a zstd stream into `output` (cleared first, preserving its heap allocation).
     pub fn decompress_into(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<()> {
         output.clear();
+        let max_window_log = self.max_window_log();
         decompress_stream_into(
             input,
             None,
             &mut self.fse_tables,
             &mut self.prev_huff,
             &mut self.lit_scratch,
-            self.max_window_log,
+            max_window_log,
             self.max_output_size,
             output,
         )
@@ -588,19 +596,23 @@ impl Decompressor {
         output: &mut Vec<u8>,
     ) -> Result<()> {
         output.clear();
+        let max_window_log = self.max_window_log();
         decompress_stream_into(
             input,
             Some(dict),
             &mut self.fse_tables,
             &mut self.prev_huff,
             &mut self.lit_scratch,
-            self.max_window_log,
+            max_window_log,
             self.max_output_size,
             output,
         )
     }
 
     /// Decompress a zstd stream using [`DecompressOptions`] into a newly allocated `Vec<u8>`.
+    ///
+    /// Limits set on this decompressor still apply: when a limit is set in both places, the
+    /// stricter one wins.
     pub fn decompress_with_options(
         &mut self,
         input: &[u8],
@@ -612,6 +624,9 @@ impl Decompressor {
     }
 
     /// Decompress a zstd stream using [`DecompressOptions`] into `output` (cleared first).
+    ///
+    /// Limits set on this decompressor still apply: when a limit is set in both places, the
+    /// stricter one wins.
     pub fn decompress_with_options_into(
         &mut self,
         input: &[u8],
@@ -619,14 +634,23 @@ impl Decompressor {
         output: &mut Vec<u8>,
     ) -> Result<()> {
         output.clear();
+        let max_window_log = self
+            .max_window_log
+            .unwrap_or(MAX_WINDOW_LOG)
+            .min(options.get_max_window_log());
+        let option_limit = options.get_max_output_size().map(|n| n as u64);
+        let max_output_size = match (self.max_output_size, option_limit) {
+            (Some(own), Some(option)) => Some(own.min(option)),
+            (own, option) => own.or(option),
+        };
         decompress_stream_into(
             input,
             options.get_dictionary(),
             &mut self.fse_tables,
             &mut self.prev_huff,
             &mut self.lit_scratch,
-            options.get_max_window_log(),
-            options.get_max_output_size().map(|n| n as u64),
+            max_window_log,
+            max_output_size,
             output,
         )
     }
@@ -638,41 +662,46 @@ thread_local! {
     static TLS_DECOMPRESSOR: RefCell<Decompressor> = RefCell::new(Decompressor::new());
 }
 
+/// Run `f` on the thread-local context, or on a fresh one when the thread-local is already in use
+/// or has been destroyed (when called from another thread-local's destructor).
+#[cfg(feature = "std")]
+fn with_tls_or_new<T: Default, R>(
+    key: &'static std::thread::LocalKey<RefCell<T>>,
+    f: impl FnOnce(&mut T) -> R,
+) -> R {
+    let mut f = Some(f);
+    let reused = key.try_with(|cell| {
+        let mut context = cell.try_borrow_mut().ok()?;
+        f.take().map(|f| f(&mut context))
+    });
+    match reused {
+        Ok(Some(result)) => result,
+        _ => {
+            let f = f.take().expect("`f` runs at most once");
+            f(&mut T::default())
+        }
+    }
+}
+
 fn with_compressor<R>(f: impl FnOnce(&mut Compressor) -> R) -> R {
     #[cfg(feature = "std")]
     {
-        TLS_COMPRESSOR.with(|cell| {
-            if let Ok(mut comp) = cell.try_borrow_mut() {
-                f(&mut comp)
-            } else {
-                let mut comp = Compressor::new();
-                f(&mut comp)
-            }
-        })
+        with_tls_or_new(&TLS_COMPRESSOR, f)
     }
     #[cfg(not(feature = "std"))]
     {
-        let mut comp = Compressor::new();
-        f(&mut comp)
+        f(&mut Compressor::new())
     }
 }
 
 fn with_decompressor<R>(f: impl FnOnce(&mut Decompressor) -> R) -> R {
     #[cfg(feature = "std")]
     {
-        TLS_DECOMPRESSOR.with(|cell| {
-            if let Ok(mut decomp) = cell.try_borrow_mut() {
-                f(&mut decomp)
-            } else {
-                let mut decomp = Decompressor::new();
-                f(&mut decomp)
-            }
-        })
+        with_tls_or_new(&TLS_DECOMPRESSOR, f)
     }
     #[cfg(not(feature = "std"))]
     {
-        let mut decomp = Decompressor::new();
-        f(&mut decomp)
+        f(&mut Decompressor::new())
     }
 }
 

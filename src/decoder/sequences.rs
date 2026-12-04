@@ -995,7 +995,9 @@ unsafe fn copy_match_from_dict_or_err(
     if dict_content.is_empty() {
         return Err(ZstdError::CorruptData("offset exceeds available history"));
     }
-    if !single_segment && frame_pos >= window_size {
+    // RFC 8878 §5: the dictionary stays reachable while the frame's output so far is
+    // less than or equal to `Window_Size`.
+    if !single_segment && frame_pos > window_size {
         return Err(ZstdError::CorruptData("offset exceeds window size"));
     }
     let dict_dist = seq_offset - frame_pos;

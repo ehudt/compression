@@ -61,13 +61,18 @@ impl Drop for TempFile {
 
 /// Check whether the `zstd` CLI is available.
 ///
-/// Returns `None` when available, or `Some(skip_message)` when not found.
+/// Returns `None` when available, or `Some(skip_message)` when not found. When
+/// `ZSTD_RS_REQUIRE_ZSTD` is set (as in CI), a missing binary is a failure, not a skip.
 fn require_zstd() -> Option<&'static str> {
     let ok = Command::new("zstd")
         .arg("--version")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
+    assert!(
+        ok || std::env::var_os("ZSTD_RS_REQUIRE_ZSTD").is_none(),
+        "ZSTD_RS_REQUIRE_ZSTD is set but no working `zstd` binary was found in PATH"
+    );
     if ok {
         None
     } else {
@@ -715,7 +720,7 @@ fn interop_streaming_encoder_to_zstd_and_zstd_stdin_to_decoder() {
         .collect();
 
     // 1. Our Encoder<W> (including mid-stream flush, custom small window_log, no-FCS & pledged-FCS) -> zstd -d
-    for &level in &[1, 3, 5, 9, 13, 16] {
+    for &level in &[1, 3, 5, 9, 13, 16, 19, 22] {
         for (label, data) in [
             ("empty", &empty),
             ("tiny", &tiny),

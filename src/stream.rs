@@ -128,6 +128,8 @@ impl CompressOptions {
     /// When enabled, a sparse rolling-hash table searches for long (`>= 64`-byte) matches
     /// across a wide window (automatically raising default `window_log` to `27` / 128 MiB
     /// unless overridden via [`window_log`](Self::window_log)).
+    ///
+    /// This limits parallelism: see `workers`.
     pub fn long_distance_matching(mut self, enabled: bool) -> Self {
         self.long_distance_matching = enabled;
         self
@@ -139,6 +141,22 @@ impl CompressOptions {
     /// - `0` auto-detects available CPU parallelism via `std::thread::available_parallelism`.
     /// - `n >= 2` uses up to `min(n, 64)` worker threads via `std::thread::scope` with bounded
     ///   memory, emitting standard RFC 8878 concatenated zstd frames.
+    ///
+    /// # Compatibility
+    ///
+    /// Output from more than one worker is usually several frames, and each frame header records
+    /// only that frame's size. C code that calls `ZSTD_getFrameContentSize`, allocates that many
+    /// bytes, and then calls `ZSTD_decompress` fails with "Destination buffer is too small".
+    /// Such consumers need `ZSTD_findDecompressedSize` or streaming decompression instead.
+    /// Use `workers(1)` when you don't control the consumer.
+    ///
+    /// # Long-distance matching
+    ///
+    /// Frames cannot refer to each other, so with
+    /// [`long_distance_matching`](Self::long_distance_matching) each one-shot job covers at least
+    /// a full window (128 MiB by default), and smaller inputs are compressed on one thread.
+    /// Streaming encoders would have to buffer that much per worker, so they ignore `workers`
+    /// when long-distance matching is enabled.
     #[cfg(feature = "std")]
     pub fn workers(mut self, workers: usize) -> Self {
         self.workers = workers;
@@ -365,19 +383,20 @@ impl StreamEncoder {
         let cfg = options.resolve_config()?;
         let window_size = 1usize << cfg.window_log;
         let block_max_size = window_size.min(MAX_BLOCK_SIZE);
-        let compact_slack = window_size.clamp(block_max_size, 1024 * 1024);
+        // Compaction copies the whole window, so let large windows (such as the 128 MiB default for
+        // long-distance matching) accumulate proportionally more input between compactions.
+        // The 256 MiB cap keeps positions well inside `u32` for a 2 GiB window.
+        let compact_slack = window_size
+            .clamp(block_max_size, 1024 * 1024)
+            .max((window_size / 2).min(256 * 1024 * 1024));
         let compact_threshold = window_size.saturating_add(compact_slack);
         let ldm_enabled = options.long_distance_matching;
 
         #[cfg(feature = "std")]
         let parallel = {
             let workers = options.resolve_workers();
-            if workers > 1 {
-                let job_size = if ldm_enabled {
-                    8 * 1024 * 1024
-                } else {
-                    (1usize << cfg.window_log.min(20)).clamp(512 * 1024, 1024 * 1024)
-                };
+            if workers > 1 && !ldm_enabled {
+                let job_size = (1usize << cfg.window_log.min(20)).clamp(512 * 1024, 1024 * 1024);
                 let batch_limit = workers.min(16).saturating_mul(job_size);
                 Some(ParallelStreamState {
                     workers,
@@ -890,6 +909,15 @@ impl StreamEncoder {
 
 // ── Low-level Streaming Decoder ──────────────────────────────────────────────
 
+/// Output kept beyond the window before the oldest part is dropped.
+///
+/// Dropping moves `window_size` bytes, so slack proportional to the window keeps the total cost
+/// linear: at most two bytes moved per byte of output.
+fn window_slack(window_size: usize) -> usize {
+    let minimum = window_size.clamp(MAX_BLOCK_SIZE, 2 * 1024 * 1024);
+    minimum.max(window_size / 2)
+}
+
 struct ActiveFrame {
     window_size: usize,
     block_max_size: usize,
@@ -943,6 +971,12 @@ enum DecodeState {
 /// the entire output stream in memory. Supports concatenated frames, skippable frames,
 /// dictionaries, incremental XXHash-64/32 content checksum verification, and
 /// `max_window_log` / `max_output_size` limits.
+///
+/// # Memory
+///
+/// The history buffer grows with the output, up to 1.5 times the frame's window size plus one
+/// 128 KiB block for windows over 4 MiB, or the window size plus about 2 MiB for smaller ones.
+/// That is about 192 MiB for the default `max_window_log` limit of 27.
 pub struct StreamDecoder {
     max_window_log: u8,
     max_output_size: Option<u64>,
@@ -958,8 +992,13 @@ pub struct StreamDecoder {
     /// newly decoded unread bytes `[unread_start..window_buf.len()]`.
     window_buf: Vec<u8>,
     unread_start: usize,
+    /// Error found after output was already written in the same call; reported by the next call.
+    deferred_error: Option<ZstdError>,
     /// Cumulative decompressed bytes produced across all frames in this stream.
     total_output_bytes: u64,
+    /// Bytes copied by window compaction, so tests can check that it stays linear.
+    #[cfg(test)]
+    compaction_bytes_moved: u64,
 }
 
 impl core::fmt::Debug for StreamEncoder {
@@ -1015,7 +1054,10 @@ impl StreamDecoder {
             block_buf: Vec::new(),
             window_buf: Vec::new(),
             unread_start: 0,
+            deferred_error: None,
             total_output_bytes: 0,
+            #[cfg(test)]
+            compaction_bytes_moved: 0,
         }
     }
 
@@ -1047,29 +1089,64 @@ impl StreamDecoder {
     /// Drains any buffered decoded bytes first, then parses frame/block boundaries and decodes
     /// blocks incrementally. Call [`finish`](Self::finish) after reaching input EOF to verify
     /// that the stream was not truncated.
+    ///
+    /// If an error follows output already written by the same call, this returns `Ok` with that
+    /// progress, and the next call to this method or to [`finish`](Self::finish) returns the error.
     pub fn decompress_chunk(&mut self, input: &[u8], output: &mut [u8]) -> Result<StreamProgress> {
+        if let Some(err) = self.deferred_error.take() {
+            return Err(err);
+        }
         if matches!(self.state, DecodeState::Failed) {
             return Err(ZstdError::CorruptData(
                 "stream decoder is in a failed state",
             ));
         }
 
-        let mut in_pos = 0usize;
-        let mut out_pos = 0usize;
+        let mut progress = StreamProgress {
+            bytes_read: 0,
+            bytes_written: 0,
+        };
+        match self.advance(
+            input,
+            output,
+            &mut progress.bytes_read,
+            &mut progress.bytes_written,
+        ) {
+            Ok(()) => Ok(progress),
+            Err(err) => {
+                // Discard anything left by a partially decoded block.
+                self.window_buf.truncate(self.unread_start);
+                if progress.bytes_written == 0 {
+                    return Err(err);
+                }
+                self.deferred_error = Some(err);
+                Ok(progress)
+            }
+        }
+    }
 
+    /// Run the decoder until it needs more input or output room. Every error leaves `self.state`
+    /// as [`DecodeState::Failed`]; the positions are valid on both success and failure.
+    fn advance(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        in_pos: &mut usize,
+        out_pos: &mut usize,
+    ) -> Result<()> {
         loop {
             // 1. Always drain unread decoded bytes before advancing to the next block.
             if self.unread_start < self.window_buf.len() {
                 let avail = self.window_buf.len() - self.unread_start;
-                let room = output.len() - out_pos;
+                let room = output.len() - *out_pos;
                 if room == 0 {
                     break;
                 }
                 let n = avail.min(room);
-                output[out_pos..out_pos + n]
+                output[*out_pos..*out_pos + n]
                     .copy_from_slice(&self.window_buf[self.unread_start..self.unread_start + n]);
                 self.unread_start += n;
-                out_pos += n;
+                *out_pos += n;
                 if self.unread_start < self.window_buf.len() {
                     break;
                 }
@@ -1081,13 +1158,13 @@ impl StreamDecoder {
             // 3. Advance the frame/block state machine.
             match &mut self.state {
                 DecodeState::FrameMagic { buf, filled, .. } => {
-                    if in_pos == input.len() {
+                    if *in_pos == input.len() {
                         break;
                     }
-                    let take = (4 - *filled).min(input.len() - in_pos);
-                    buf[*filled..*filled + take].copy_from_slice(&input[in_pos..in_pos + take]);
+                    let take = (4 - *filled).min(input.len() - *in_pos);
+                    buf[*filled..*filled + take].copy_from_slice(&input[*in_pos..*in_pos + take]);
                     *filled += take;
-                    in_pos += take;
+                    *in_pos += take;
                     if *filled < 4 {
                         break;
                     }
@@ -1110,13 +1187,13 @@ impl StreamDecoder {
                 }
 
                 DecodeState::SkippableSize { buf, filled } => {
-                    if in_pos == input.len() {
+                    if *in_pos == input.len() {
                         break;
                     }
-                    let take = (4 - *filled).min(input.len() - in_pos);
-                    buf[*filled..*filled + take].copy_from_slice(&input[in_pos..in_pos + take]);
+                    let take = (4 - *filled).min(input.len() - *in_pos);
+                    buf[*filled..*filled + take].copy_from_slice(&input[*in_pos..*in_pos + take]);
                     *filled += take;
-                    in_pos += take;
+                    *in_pos += take;
                     if *filled < 4 {
                         break;
                     }
@@ -1135,12 +1212,12 @@ impl StreamDecoder {
                 }
 
                 DecodeState::SkippablePayload { remaining } => {
-                    if in_pos == input.len() {
+                    if *in_pos == input.len() {
                         break;
                     }
-                    let avail = input.len() - in_pos;
+                    let avail = input.len() - *in_pos;
                     let skip = (*remaining).min(avail as u64) as usize;
-                    in_pos += skip;
+                    *in_pos += skip;
                     *remaining -= skip as u64;
                     if *remaining == 0 {
                         self.state = DecodeState::FrameMagic {
@@ -1156,12 +1233,12 @@ impl StreamDecoder {
                     filled,
                     needed,
                 } => {
-                    if in_pos == input.len() {
+                    if *in_pos == input.len() {
                         break;
                     }
                     if *filled == 0 {
-                        let fhd = input[in_pos];
-                        in_pos += 1;
+                        let fhd = input[*in_pos];
+                        *in_pos += 1;
                         buf[0] = fhd;
                         *filled = 1;
 
@@ -1194,10 +1271,11 @@ impl StreamDecoder {
                     }
 
                     if *filled < *needed {
-                        let take = (*needed - *filled).min(input.len() - in_pos);
-                        buf[*filled..*filled + take].copy_from_slice(&input[in_pos..in_pos + take]);
+                        let take = (*needed - *filled).min(input.len() - *in_pos);
+                        buf[*filled..*filled + take]
+                            .copy_from_slice(&input[*in_pos..*in_pos + take]);
                         *filled += take;
-                        in_pos += take;
+                        *in_pos += take;
                     }
                     if *filled < *needed {
                         break;
@@ -1216,13 +1294,13 @@ impl StreamDecoder {
                 }
 
                 DecodeState::BlockHeader { buf, filled } => {
-                    if in_pos == input.len() {
+                    if *in_pos == input.len() {
                         break;
                     }
-                    let take = (3 - *filled).min(input.len() - in_pos);
-                    buf[*filled..*filled + take].copy_from_slice(&input[in_pos..in_pos + take]);
+                    let take = (3 - *filled).min(input.len() - *in_pos);
+                    buf[*filled..*filled + take].copy_from_slice(&input[*in_pos..*in_pos + take]);
                     *filled += take;
-                    in_pos += take;
+                    *in_pos += take;
                     if *filled < 3 {
                         break;
                     }
@@ -1267,14 +1345,14 @@ impl StreamDecoder {
 
                     // If caller gave no output room and this block can produce bytes, pause
                     // before decoding so we don't buffer an extra block unnecessarily.
-                    if out_pos == output.len() && block_size > 0 {
+                    if *out_pos == output.len() && block_size > 0 {
                         break;
                     }
 
-                    // Fast zero-copy path when the entire block payload is in `input[in_pos..]`.
-                    if self.block_buf.is_empty() && input.len() - in_pos >= payload_size {
-                        let block_data = &input[in_pos..in_pos + payload_size];
-                        in_pos += payload_size;
+                    // Fast zero-copy path when the entire block payload is in `input[*in_pos..]`.
+                    if self.block_buf.is_empty() && input.len() - *in_pos >= payload_size {
+                        let block_data = &input[*in_pos..*in_pos + payload_size];
+                        *in_pos += payload_size;
                         if let Err(err) =
                             self.decode_staged_block(block_data, last_block, block_type, block_size)
                         {
@@ -1282,13 +1360,13 @@ impl StreamDecoder {
                             return Err(err);
                         }
                     } else {
-                        if in_pos == input.len() {
+                        if *in_pos == input.len() {
                             break;
                         }
-                        let take = (payload_size - self.block_buf.len()).min(input.len() - in_pos);
+                        let take = (payload_size - self.block_buf.len()).min(input.len() - *in_pos);
                         self.block_buf
-                            .extend_from_slice(&input[in_pos..in_pos + take]);
-                        in_pos += take;
+                            .extend_from_slice(&input[*in_pos..*in_pos + take]);
+                        *in_pos += take;
                         if self.block_buf.len() < payload_size {
                             break;
                         }
@@ -1329,13 +1407,13 @@ impl StreamDecoder {
                 }
 
                 DecodeState::Checksum { buf, filled } => {
-                    if in_pos == input.len() {
+                    if *in_pos == input.len() {
                         break;
                     }
-                    let take = (4 - *filled).min(input.len() - in_pos);
-                    buf[*filled..*filled + take].copy_from_slice(&input[in_pos..in_pos + take]);
+                    let take = (4 - *filled).min(input.len() - *in_pos);
+                    buf[*filled..*filled + take].copy_from_slice(&input[*in_pos..*in_pos + take]);
                     *filled += take;
-                    in_pos += take;
+                    *in_pos += take;
                     if *filled < 4 {
                         break;
                     }
@@ -1364,15 +1442,15 @@ impl StreamDecoder {
             }
         }
 
-        Ok(StreamProgress {
-            bytes_read: in_pos,
-            bytes_written: out_pos,
-        })
+        Ok(())
     }
 
     /// Signal end-of-input and verify that the stream ended cleanly on a frame boundary
     /// with no unread output remaining.
     pub fn finish(&mut self) -> Result<()> {
+        if let Some(err) = self.deferred_error.take() {
+            return Err(err);
+        }
         if matches!(self.state, DecodeState::Failed) {
             return Err(ZstdError::CorruptData(
                 "stream decoder is in a failed state",
@@ -1397,14 +1475,42 @@ impl StreamDecoder {
             return;
         }
         let w = frame.window_size;
-        let slack = w.clamp(MAX_BLOCK_SIZE, 2 * 1024 * 1024);
-        if self.window_buf.len() > w.saturating_add(slack) {
+        if self.window_buf.len() > w.saturating_add(window_slack(w)) {
             let drop = self.window_buf.len() - w;
             self.window_buf.copy_within(drop.., 0);
+            #[cfg(test)]
+            {
+                self.compaction_bytes_moved += w as u64;
+            }
             self.window_buf.truncate(w);
             self.unread_start = w;
             frame.compacted = true;
         }
+    }
+
+    /// Make room for one more block without letting `Vec` doubling overshoot the most this frame
+    /// can ever need.
+    fn reserve_block(&mut self) -> Result<()> {
+        // Slack for the sequence decoder's over-long copies.
+        const WILDCOPY_SLOP: usize = 32;
+        let frame = self.active_frame.as_ref().unwrap();
+        let history = if frame.single_segment {
+            frame.window_size
+        } else {
+            frame
+                .window_size
+                .saturating_add(window_slack(frame.window_size))
+        };
+        let block = frame.block_max_size + WILDCOPY_SLOP;
+        let max_capacity = history.saturating_add(block);
+        let (len, capacity) = (self.window_buf.len(), self.window_buf.capacity());
+        if capacity - len < block && capacity.saturating_mul(2) > max_capacity {
+            let additional = max_capacity.saturating_sub(len).max(block);
+            self.window_buf
+                .try_reserve_exact(additional)
+                .map_err(|_| ZstdError::SizeLimit(max_capacity as u64))?;
+        }
+        Ok(())
     }
 
     fn start_frame(&mut self, hdr: &[u8]) -> Result<()> {
@@ -1526,6 +1632,7 @@ impl StreamDecoder {
         block_type: u8,
         block_size: usize,
     ) -> Result<()> {
+        self.reserve_block()?;
         let frame = self.active_frame.as_mut().unwrap();
         let block_out_start = self.window_buf.len();
 
@@ -1599,6 +1706,14 @@ mod io_adapters {
     /// optional content checksum, or wrap with [`auto_finish`](Self::auto_finish) to
     /// finalize automatically on drop.
     ///
+    /// # Writer errors
+    ///
+    /// Compressed output that the writer has not accepted yet is kept, so after an error such as
+    /// [`WouldBlock`](io::ErrorKind::WouldBlock) you can repeat the same call without losing or
+    /// duplicating data. Output may stay buffered here until the next call, so a writer error can
+    /// surface in a later `write`, `flush` or `finish`. `finish` consumes the encoder: if it may
+    /// need to be retried, call [`try_finish`](Self::try_finish) first.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -1616,6 +1731,9 @@ mod io_adapters {
         writer: W,
         stream: StreamEncoder,
         out_buf: Vec<u8>,
+        /// Compressed bytes the writer has not accepted yet: `out_buf[out_pos..out_len]`.
+        out_pos: usize,
+        out_len: usize,
     }
 
     impl<W: core::fmt::Debug> core::fmt::Debug for Encoder<W> {
@@ -1652,19 +1770,28 @@ mod io_adapters {
                 writer,
                 stream,
                 out_buf: vec![0u8; IO_BUF_SIZE],
+                out_pos: 0,
+                out_len: 0,
             })
         }
 
         /// Finalize the zstd frame, flush the underlying writer, and return it.
         pub fn finish(mut self) -> io::Result<W> {
-            while !self.stream.is_finished() {
-                let n = self.stream.finish(&mut self.out_buf)?;
-                if n > 0 {
-                    self.writer.write_all(&self.out_buf[..n])?;
-                }
-            }
-            self.writer.flush()?;
+            self.try_finish()?;
             Ok(self.writer)
+        }
+
+        /// Finalize the zstd frame and flush the underlying writer, without consuming the encoder.
+        ///
+        /// After a writer error, call this again to continue where it stopped. Once it succeeds,
+        /// use [`finish`](Self::finish) to get the writer back; further writes are rejected.
+        pub fn try_finish(&mut self) -> io::Result<()> {
+            self.drain_to_writer()?;
+            while !self.stream.is_finished() {
+                self.out_len = self.stream.finish(&mut self.out_buf)?;
+                self.drain_to_writer()?;
+            }
+            self.writer.flush()
         }
 
         /// Wrap this encoder so that the zstd frame is finalized automatically when dropped.
@@ -1677,16 +1804,23 @@ mod io_adapters {
             }
         }
 
-        fn drain_stream_output(&mut self) -> io::Result<()> {
-            while self.stream.pending_output_len() > 0 {
-                let prog = self.stream.compress_chunk(&[], &mut self.out_buf)?;
-                if prog.bytes_written > 0 {
-                    self.writer.write_all(&self.out_buf[..prog.bytes_written])?;
-                } else {
-                    break;
+        /// Write all compressed output produced so far. On error, unaccepted bytes are kept.
+        fn drain_to_writer(&mut self) -> io::Result<()> {
+            loop {
+                while self.out_pos < self.out_len {
+                    match self.writer.write(&self.out_buf[self.out_pos..self.out_len]) {
+                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                        Ok(n) => self.out_pos += n,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                self.out_pos = 0;
+                self.out_len = self.stream.drain_pending(&mut self.out_buf);
+                if self.out_len == 0 {
+                    return Ok(());
                 }
             }
-            Ok(())
         }
     }
 
@@ -1695,28 +1829,18 @@ mod io_adapters {
             if buf.is_empty() {
                 return Ok(0);
             }
-            loop {
-                let prog = self.stream.compress_chunk(buf, &mut self.out_buf)?;
-                if prog.bytes_written > 0 {
-                    self.writer.write_all(&self.out_buf[..prog.bytes_written])?;
-                }
-                if prog.bytes_read > 0 {
-                    self.drain_stream_output()?;
-                    return Ok(prog.bytes_read);
-                }
-            }
+            // Write earlier output before accepting input, so that an error means none of `buf`
+            // was consumed.
+            self.drain_to_writer()?;
+            let prog = self.stream.compress_chunk(buf, &mut self.out_buf)?;
+            self.out_len = prog.bytes_written;
+            Ok(prog.bytes_read)
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            loop {
-                let n = self.stream.flush(&mut self.out_buf)?;
-                if n > 0 {
-                    self.writer.write_all(&self.out_buf[..n])?;
-                }
-                if self.stream.pending_output_len() == 0 {
-                    break;
-                }
-            }
+            self.drain_to_writer()?;
+            self.out_len = self.stream.flush(&mut self.out_buf)?;
+            self.drain_to_writer()?;
             self.writer.flush()
         }
     }
@@ -1990,6 +2114,45 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg_attr(miri, ignore = "decodes 64 MiB")]
+    fn test_large_window_compaction_is_linear_and_bounded() {
+        const WINDOW: usize = 16 * 1024 * 1024;
+        const BLOCKS: usize = 512;
+        const TOTAL: usize = BLOCKS * MAX_BLOCK_SIZE;
+        // 16 MiB window, then 64 MiB of output as RLE blocks.
+        let mut frame = MAGIC.to_le_bytes().to_vec();
+        frame.extend_from_slice(&[0, 14 << 3]);
+        for i in 0..BLOCKS {
+            let last = u32::from(i == BLOCKS - 1);
+            let header = last | (1 << 1) | ((MAX_BLOCK_SIZE as u32) << 3);
+            frame.extend_from_slice(&header.to_le_bytes()[..3]);
+            frame.push(i as u8);
+        }
+
+        let mut dec = StreamDecoder::new();
+        let mut out = alloc::vec![0u8; MAX_BLOCK_SIZE];
+        let (mut pos, mut total, mut peak) = (0, 0, 0);
+        while total < TOTAL {
+            let p = dec.decompress_chunk(&frame[pos..], &mut out).unwrap();
+            assert_eq!(p.bytes_written, MAX_BLOCK_SIZE);
+            assert_eq!(out[0], (total / MAX_BLOCK_SIZE) as u8);
+            pos += p.bytes_read;
+            total += p.bytes_written;
+            peak = peak.max(dec.window_buf.capacity());
+        }
+        dec.finish().unwrap();
+        assert!(
+            dec.compaction_bytes_moved <= 2 * TOTAL as u64,
+            "moved {} bytes for {TOTAL} bytes of output",
+            dec.compaction_bytes_moved
+        );
+        assert!(
+            peak <= WINDOW / 2 * 3 + 2 * MAX_BLOCK_SIZE + 1024,
+            "window buffer grew to {peak} bytes for a {WINDOW}-byte window"
+        );
+    }
+
     #[cfg(feature = "std")]
     #[test]
     fn test_auto_finish_encoder_drops_valid_frame() {
@@ -2046,8 +2209,8 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn test_all_strategies_compact_cleanly() {
-        // Exercise Fast (1), DFast (3), Greedy (5), Lazy (7), Lazy2 (10), BtLazy2 (13), BtOpt (16)
-        // with small window_log so compaction triggers across every strategy.
+        // Exercise Fast (1), DFast (3), Greedy (5), Lazy (7), Lazy2 (10), BtLazy2 (13), BtOpt (16),
+        // BtUltra2 (19, 22) with small window_log so compaction triggers across every strategy.
         let (total_len, wlog) = if cfg!(miri) {
             (6 * 1024, 11)
         } else {
@@ -2060,7 +2223,7 @@ mod tests {
             .take(total_len)
             .collect();
 
-        for level in [1, 3, 5, 7, 10, 13, 16] {
+        for level in [1, 3, 5, 7, 10, 13, 16, 19, 22] {
             let mut opts = CompressOptions::new().level(level).window_log(wlog);
             if cfg!(miri) {
                 opts = opts.pledged_src_size(data.len() as u64);
