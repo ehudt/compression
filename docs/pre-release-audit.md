@@ -62,6 +62,27 @@ A separate review of the same commit ([Sol 6.2](pre-release-audit-sol.md)) was a
 Each code fix has a regression test that failed first, except S-M5 (checked with a fake `zstd` that rejects
 everything) and the S-L1 copy order.
 
+### Third review (2026-12-04)
+
+A whole-repo review of `ffdccef`. Its finding IDs are marked "R-" here. Each fix has a regression test that
+failed against the unfixed code.
+
+| ID | Outcome |
+|---|---|
+| R-1 | Fixed. `StreamDecoder::finish()` called while decoded output was still buffered put the decoder in the failed state, so that output was lost. It now returns `InvalidParameter` and the decoder stays usable. |
+| R-2 | Fixed. With `--profile-cpu`, the CLI treated `-` as a file name. |
+| R-3 | Fixed. File-to-file CLI runs wrote the destination in place, so a failed write left it truncated. They now use the staged output. |
+| R-4 | Fixed. Caller mistakes (`window_log < 10`, skippable variant over 15, pledged-size mismatch, compressing after finish) were `CorruptData`, which maps to `io::ErrorKind::InvalidData`. They are now the new `InvalidParameter`, which maps to `InvalidInput`. |
+| R-5 | Fixed. `decoder/literals.rs`, `decoder/mod.rs`, `tables/sequences.rs`, `profiling.rs` and `error.rs` had no unit tests. The unused `OFFSET_EXTRA_BITS` table, which was all zeros, is removed. |
+| R-6 | Fixed. `--help` exited with status 1. |
+| Tests | With zstd 1.5.5, three conformance checks failed because that version accepts frames RFC 8878 forbids. Those checks now need zstd 1.6.0 or newer, as in CI. As root, a CLI test failed because root can write read-only files. That check is now skipped when the file is still writable. |
+
+**Also checked:** every `unsafe` site in `lz77.rs` was read, and no problems were found (this was "not covered"
+in section 4). An interop run compressed 29,160 frames and checked each one by decoding it with zstd 1.5.5. It
+covered levels −5 to 22, window logs 10, 11, 12 and 17, repeats at the window size ±2, long-distance matching,
+raw dictionaries, and streaming in random chunks. There were no failures. A reused `Compressor` gives the same
+bytes as a fresh one after errors and dictionary frames.
+
 ### Open items
 
 - **Crate name:** `zstd_rs` can't be published on crates.io. The owner needs to choose a name.
@@ -353,7 +374,8 @@ C still compresses better with 1 MiB jobs: 3.178 against 3.081 at level 3.
 - **Build:** 174 of 174 tests pass in debug and release, Clippy is clean, and `cargo package` verifies *(subagent)*.
 
 **Not covered:** the roughly 100 `unsafe` sites in `lz77.rs` were stress-tested but not read one by one.
-Worker-thread panics and reusing a `Compressor` after an error were not tested.
+Worker-thread panics and reusing a `Compressor` after an error were not tested. (The third review, above,
+has since read the `lz77.rs` sites and tested `Compressor` reuse. Worker-thread panics are still untested.)
 
 ## Appendix: reproductions
 

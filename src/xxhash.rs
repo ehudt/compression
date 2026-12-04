@@ -258,6 +258,16 @@ mod tests {
         assert_eq!(xxhash32(b"Z", 0), 0x5F35570B);
     }
 
+    /// Inputs of 32 bytes and more take the 4-lane path. Each expected value is the frame
+    /// checksum from `head -c N <bytes 0,1,..,255,0,..> | zstd --check | tail -c4` (zstd 1.5.5).
+    #[test]
+    fn test_long_inputs_match_zstd() {
+        let data: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
+        assert_eq!(xxhash32(&data[..32], 0), 0x16FF_32B4);
+        assert_eq!(xxhash32(&data[..100], 0), 0x3216_6597);
+        assert_eq!(xxhash32(&data, 0), 0x8FE4_DF57);
+    }
+
     #[test]
     fn test_self_consistency() {
         let data = b"hello world, this is a consistency check";

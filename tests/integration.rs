@@ -216,6 +216,35 @@ fn invalid_level_too_high() {
     ));
 }
 
+/// A `Compressor` that returned an error, or last used other settings, produces the same bytes
+/// as a fresh one.
+#[test]
+fn compressor_reuse_after_errors_matches_a_fresh_compressor() {
+    let _profile = profile_test("compressor_reuse_after_errors_matches_a_fresh_compressor");
+    let data: Vec<u8> = (0..60_000u32)
+        .map(|i| (i % 97) as u8 ^ (i / 3000) as u8)
+        .collect();
+    let dict = Dictionary::from_raw(&data[..4096]);
+    let mut reused = Compressor::new();
+    for level in [-5, 1, 3, 5, 8, 12, 15, 19, 22] {
+        let options = CompressOptions::new().level(level);
+        // Leave state behind: a dictionary frame, then failed calls.
+        reused
+            .compress_with_dict(&data[1000..], level, &dict)
+            .unwrap();
+        assert!(reused.compress(&data, 0).is_err());
+        let bad_pledge = options.clone().pledged_src_size(1);
+        assert!(reused.compress_with_options(&data, &bad_pledge).is_err());
+
+        let expected = Compressor::new()
+            .compress_with_options(&data, &options)
+            .unwrap();
+        let got = reused.compress_with_options(&data, &options).unwrap();
+        assert!(got == expected, "level {level}");
+        assert!(decompress(&got).unwrap() == data);
+    }
+}
+
 /// Mistakes in the caller's own arguments are not reported as corrupt data.
 #[test]
 fn invalid_parameters_are_reported_as_invalid_input() {
