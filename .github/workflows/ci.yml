@@ -67,10 +67,22 @@ jobs:
             brew install zstd
           fi
           zstd --version
+      - name: Install zstd CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
+            choco install zstandard -y --no-progress
+          }
+          zstd --version
       - name: Run Clippy (target architecture)
         run: cargo clippy --all-targets -- -D warnings
-      - name: Run release test suite
+      - name: Run test suite (debug and release)
+        env:
+          # Fail instead of silently skipping the interop tests when `zstd` is missing.
+          ZSTD_RS_REQUIRE_ZSTD: "1"
         run: |
+          cargo test
           cargo test --release
           cargo test --release --features cli --bins
 

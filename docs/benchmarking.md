@@ -78,7 +78,7 @@ lives in `docs/benchmarks/silesia-comparison.md`.
 Profiling is opt-in; it must not change behavior or add overhead when disabled.
 
 - Build with `--features profiling`.
-- Run: `cargo run --profile profiling --features profiling -- --profile-cpu out.svg --profile-repeat 200 --profile-min-ms 500 compress 3 input out.zst`
+- Run: `cargo run --profile profiling --features cli,profiling -- --profile-cpu out.svg --profile-repeat 200 --profile-min-ms 500 compress 3 input out.zst`
   (same flags work with `decompress`).
 - CLI profiling does one unprofiled warmup iteration, then samples the
   steady-state in-memory loop until repeat count and duration target are met.

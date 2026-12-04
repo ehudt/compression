@@ -1,10 +1,58 @@
 # Pre-release audit
 
 Independent audit of commit `f2dc985` (`main` and `pre-release-complete`), 2026-12-03.
-Line numbers refer to that commit. None of the findings below are fixed in it.
+Line numbers and descriptions below refer to that commit. Most findings have since been fixed: see Status.
 
 Findings were reproduced by running code, except where marked *(subagent)*: those were reported by a
 delegated reviewer and not re-run by the lead auditor.
+
+## Status (2026-12-04)
+
+Every finding is fixed except those under "Open items". Regression tests were written first and run
+against the unfixed code, where they failed. They pass now. They are in `tests/encoder_regressions.rs`,
+`tests/stream_regressions.rs` and the unit tests in `src/`.
+
+### What was done
+
+| ID | Outcome | Regression test |
+|---|---|---|
+| C1 | Fixed. The match finder drops a subtree instead of guessing its order. | Yes |
+| H1 | Fixed. The debug check now panics. The planted bug fails 20 debug tests, up from 1. | Yes |
+| H2 | Fixed. Positions, ranges and configurations are checked. All the listed triggers are clean under AddressSanitizer. | Yes |
+| H3 | Fixed. The file is now byte-identical to the official text. | Not needed |
+| M1 | Documented. The `workers()` docs warn about the C pattern; the format is unchanged. | Not needed |
+| M2 | Fixed for matches within one job. See open items. | Yes |
+| M3 | Fixed. Unsent output is kept. The new `Encoder::try_finish` can be retried. | Yes |
+| M4 | Fixed. libzstd decodes every case that failed. | Yes |
+| M5 | Fixed. The trigger takes 1.1 s instead of 12.4 s, and peak memory rises from 141 MB to 206 MB. | Yes |
+| M6 | Fixed. The stricter limit applies. | Yes |
+| L1–L3 | Fixed. | Yes |
+| L4 | Fixed. The trigger takes 0.04 s instead of 3.0 s. | Yes |
+| L5 | Documented in the README. | Not needed |
+| L6 | Fixed. CI sets `ZSTD_RS_REQUIRE_ZSTD`, which makes the tests fail without `zstd`. | Checked by hand |
+| L7 | Fixed. The timing assertion is gone. | Not needed |
+| L8, L9 | Fixed, along with the README claims in section 3. | Not needed |
+| L10 | Partly done. `lzw.py` is removed. See open items. | Not needed |
+
+**Verified after merging the fixes:**
+
+- The original `nci` and `webster` command-line cases work at levels 19 and 22.
+- Streaming 12 Silesia files (first 10 MB of each) at levels 13–22 gives no corrupt output.
+- Tests pass in debug, release and `no_std` builds. Miri passes with and without `std`.
+- Six fuzzing runs of 60 s each, three of them with `-O`, found nothing.
+- Compression ratios are unchanged. Speeds are within noise on a machine with background load.
+
+### Open items
+
+- **Crate name:** `zstd_rs` can't be published on crates.io. The owner needs to choose a name.
+- **Personal email address (L10):** it is still in the history of five commits.
+- **Research logs (L10):** `results.tsv`, `campaigns.tsv` and `docs/autoresearch-prompts.md` stay, because scripts use them.
+- **Long-distance matching with workers (M2):** inputs up to the window size (128 MiB by default) now use one
+  thread. Larger inputs still miss matches that cross a job boundary. Streaming ignores `workers`.
+- **Levels 20–22 (L5)** still use the level 19 settings.
+- **Windows CI (L6):** the new step that installs `zstd` has not been run.
+- **Internal modules (H2)** are still `#[doc(hidden)] pub`, so outside code can call them.
+- **Not audited:** see "Not covered" in section 4.
 
 ## 1. Verdict
 

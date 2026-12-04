@@ -4,7 +4,7 @@ Pure-Rust [Zstandard](https://facebook.github.io/zstd/) compression library
 (`src/`, crate `zstd_rs`). Public API in `src/lib.rs`:
 
 ```rust
-compress(data: &[u8], level: i32) -> Result<Vec<u8>>   // level 1-22 (reuses thread-local buffers)
+compress(data: &[u8], level: i32) -> Result<Vec<u8>>   // level -5..=-1, 1..=22 (reuses thread-local buffers)
 decompress(data: &[u8])            -> Result<Vec<u8>>
 compress_bound(data_len: usize)    -> usize              // worst-case output size
 Compressor::new()                                        // reusable compression context
@@ -30,6 +30,9 @@ cargo test --features profiling       # verify profiling build path
 cargo bench --features profiling --no-run  # compile Criterion + pprof
 ```
 
+Run the tests in **both** debug and `--release`. Only debug builds check the encoder's own output, and
+only release builds run the code users get.
+
 **Never run more than one benchmark at a time.** Concurrent benchmarks cause
 CPU contention and unreliable numbers.
 
@@ -38,14 +41,11 @@ squash, signal, profiling workflow, env vars).
 
 ### Acceptance tests
 
-`tests/acceptance.rs` checks interop with the system `zstd` binary:
+`tests/acceptance.rs` checks interop with the system `zstd` binary in both directions: edge cases,
+level sweeps, multi-frame input, long-distance matching, workers, streaming and dictionaries.
 
-- **Our compress -> `zstd -d`**: 10 tests (empty, single byte, all-zeros,
-  repetitive text, sequential bytes, pseudo-random, multi-block, level sweep
-  1-19, all-256-byte-values).
-- **`zstd` compress -> our decompress**: 10 tests at levels 1, 3, 9, 19.
-
-Requires `zstd` CLI (v1.4+) in `PATH`. Tests skip gracefully if absent.
+Requires `zstd` CLI (v1.4+) in `PATH`. Tests are skipped if it is
+absent, unless `ZSTD_RS_REQUIRE_ZSTD` is set (as in CI), which makes them fail.
 
 ```bash
 sudo apt-get install zstd   # Debian/Ubuntu
@@ -60,18 +60,19 @@ Tests must pass before committing. Zero warnings policy -- do not introduce new 
 
 ```
 src/
-  lib.rs                 Public API (compress / decompress / compress_bound)
-  main.rs                CLI binary
+  lib.rs                 Public API and re-exports
+  main.rs                CLI binary (`cli` feature)
   profiling.rs           Optional pprof session wrapper for CLI/tests
   error.rs               ZstdError enum — all error variants live here
-  xxhash.rs              XXHash-32 content checksum
-  frame.rs               Frame encoder + decoder (outermost layer)
+  xxhash.rs              XXH64 (frames store its low 32 bits as the checksum)
+  frame.rs               One-shot Compressor / Decompressor, workers, skippable frames
+  stream.rs              StreamEncoder / StreamDecoder, io adapters, option builders
+  dict.rs                Raw and formatted dictionaries
   fse.rs                 Finite State Entropy tables + bit I/O
   huffman.rs             Canonical Huffman coding for literals
   encoder/
-    mod.rs               re-exports MatchConfig
     block.rs             Compressed block encoder (Huffman literals + FSE sequences)
-    lz77.rs              Hash-chain LZ77 parser / match finder
+    lz77.rs              Match finders and parsers for every level, long-distance matching
   decoder/
     mod.rs               decode_block() dispatcher
     literals.rs          Literal section decoder (raw / RLE / Huffman)
@@ -79,10 +80,17 @@ src/
   tables/
     sequences.rs         Predefined FSE norms; LL/ML/offset extra-bits tables
 tests/
-  integration.rs         23 end-to-end round-trip and error-case tests
+  integration.rs         End-to-end round trips, options and error cases
+  acceptance.rs          Interop with the system `zstd`
+  conformance.rs         RFC 8878 golden and malformed frames
+  proptest_fuzz.rs       Property-based tests
+  *_regressions.rs       Tests for bugs found in the pre-release audit
+fuzz/                    cargo-fuzz targets (see fuzz/README.md)
 benches/
   compression.rs         Criterion speed benchmarks + ratio summary
   squash.rs              Squash-style multi-corpus benchmark (8 data categories)
+  weighted.rs            Weighted composite benchmark
+  c_zstd_compare/        In-process comparison with C libzstd (separate crate)
 examples/
   basic.rs               Simple compress/decompress demo
   silesia_bench.rs       Silesia corpus benchmark vs system zstd + SVG/JSON/MD

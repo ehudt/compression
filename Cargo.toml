@@ -21,7 +21,6 @@ exclude = [
     "docs/",
     "fuzz/",
     "ideas.md",
-    "lzw.py",
     "results.tsv",
     "results_progress_tp_vs_ratio.svg",
     "scripts/",

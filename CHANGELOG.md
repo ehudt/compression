@@ -25,12 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Root-level re-exports (`ZstdError` with `#[non_exhaustive]`, `Result`, `Compressor`, `Decompressor`, `Dictionary`, `StreamEncoder`, `StreamDecoder`, `Encoder`, `Decoder`, options) with internal low-level modules marked `#[doc(hidden)]`.
   - Reusable contexts (`Compressor`, `Decompressor`) with zero-reallocation `*_into` helpers.
   - Low-level bounded-memory streaming codecs (`StreamEncoder`, `StreamDecoder`) with sliding-window compaction (available in `no_std` + `alloc`).
-  - `std::io` adapters (`Encoder`, `AutoFinishEncoder`, `Decoder`, gated on `std`), optional CLI binary (`--features cli`), and builder options (`CompressOptions`, `DecompressOptions`).
+  - `std::io` adapters (`Encoder`, `AutoFinishEncoder`, `Decoder`, gated on `std`; `Encoder::try_finish` can be retried after a writer error), optional CLI binary (`--features cli`), and builder options (`CompressOptions`, `DecompressOptions`).
   - Dual-licensed under `MIT OR Apache-2.0`.
 - **Untrusted-input hardening, Miri & fuzzing:**
   - Configurable `max_window_log` (default 27 / 128 MiB, up to 31 / 2 GiB) and `max_output_size` / `decompress_with_limit` OOM and zip-bomb protections.
   - Capped upfront pre-allocation on untrusted `Frame_Content_Size` headers and explicit `// SAFETY:` invariants on all `unsafe` blocks.
-  - Verified clean under `cargo +nightly miri test --lib` (`std` and `no_std`) and 15.6M+ ASan-instrumented `cargo-fuzz` executions across 5 targets (`fuzz_decompress`, `fuzz_roundtrip`, `fuzz_diff_zstd`, `fuzz_stream`, `fuzz_dict`), plus `proptest` and two-way `zstd 1.5.7` acceptance tests.
+  - Verified clean under `cargo +nightly miri test --lib` (`std` and `no_std`), with ASan-instrumented `cargo-fuzz` targets (`fuzz_decompress`, `fuzz_roundtrip`, `fuzz_diff_zstd`, `fuzz_stream`, `fuzz_dict`), plus `proptest` and two-way `zstd 1.5.7` acceptance tests.
 - **Benchmarks & cross-platform CI:**
   - Standalone in-process C `libzstd` benchmark comparison crate (`benches/c_zstd_compare/`, excluded from published crate dependencies).
   - GitHub Actions CI covering Linux (`x86_64`), macOS (`aarch64`), Windows (`x86_64`), `no_std` + `alloc`, `wasm32-unknown-unknown`, MSRV 1.88, `rustfmt`, `clippy`, `rustdoc`, and Unix profiling builds.

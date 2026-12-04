@@ -112,7 +112,9 @@ Reference `zstd 1.5.7` baseline captured on the same machine and corpus.
   dynamic `OptPrices` adaptation, and faster SLC-bound `bt_get_all_matches` traversal.
 
 ### Cross-cutting: Decompression (all levels)
-- **State:** `1090-1299 MB/s` vs reference `798-959 MB/s` (`124-144%` of C `zstd` across all levels!).
+- **State:** `1090-1299 MB/s` vs reference `798-959 MB/s`. That reference, like the decompression
+  percentages above, was measured through the `zstd` CLI. Against in-process `libzstd`, decompression
+  is about `92-103%` of C at levels 1-13 (see `README.md`).
 - **Policy:** **Hold** — target surpassed across every level (`+44%` to `+66%` vs prior baseline)
   via 16B unconditional literal/match wildcopy, exact `content_size+32` pre-reservation (zero
   last-block `Vec` reallocation), adaptive 2-symbol `4X2` + left-aligned branchless `4X1` Huffman,

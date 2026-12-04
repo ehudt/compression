@@ -8,7 +8,7 @@ production-ready, drop-in pure-Rust Zstandard library.
 Verified on Silesia (12 files / 202.1 MiB, Apple Silicon) vs `zstd 1.5.7`:
 
 - **Compression ratio:** `98.1%–99.8%` of `zstd 1.5.7` across levels 1–16.
-- **Decompression speed:** `1,090–1,299 MB/s` (`124%–144%` of `zstd 1.5.7` baseline).
+- **Decompression speed:** `1,090–1,299 MB/s` (`124%–144%` of the `zstd 1.5.7` CLI; about `92%–103%` of in-process `libzstd`).
 - **Compression speed:** `317–478 MB/s` on L1–L3 (`62%–79%` of C `zstd`), `6.4 MB/s` on L16 (`90%` of C `zstd`).
 - **Correctness:** 109+ unit/integration/acceptance tests and two-way `zstd 1.5.7` Silesia interop passing with zero warnings.
 

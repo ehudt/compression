@@ -21,6 +21,14 @@ cargo +nightly fuzz run fuzz_stream -- -max_len=65536
 cargo +nightly fuzz run fuzz_dict -- -max_len=65536
 ```
 
+`cargo fuzz` turns debug assertions on by default. Also run the encoder targets with `-O`, which
+builds the same code users get:
+
+```bash
+cargo +nightly fuzz run -O fuzz_roundtrip -- -max_len=65536
+cargo +nightly fuzz run -O fuzz_stream -- -max_len=65536
+```
+
 ## Running with AddressSanitizer or Miri
 
 ```bash

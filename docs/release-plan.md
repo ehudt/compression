@@ -12,7 +12,7 @@ Actionable end-to-end checklist to review, finalize, publish, and evolve this pu
 - [x] **Negative fast levels (`-5..=-1`), LDM (`--long`), and multi-threading (`88e20dc`):** Ultra-fast negative levels, 64-byte rolling-hash LDM up to 128 MiB window, bounded-memory `std::thread::scope` parallel compression (`CompressOptions::workers`), two-way `zstd 1.5.7` interop & speedup tests.
 - [x] **`miri` & `cargo-fuzz` burn-in (`518315b`):**
   - `cargo +nightly miri test --lib` (`std` 60/60 + `no_std`) — **0 UB**.
-  - 5-target ASan + libFuzzer burn-in (`fuzz_decompress`, `fuzz_roundtrip`, `fuzz_diff_zstd`, `fuzz_stream`, `fuzz_dict`) — **15.6M+ executions, 0 crashes/panics/OOMs/UB**.
+  - 5-target ASan + libFuzzer burn-in (`fuzz_decompress`, `fuzz_roundtrip`, `fuzz_diff_zstd`, `fuzz_stream`, `fuzz_dict`) — no log was kept, and debug assertions hid encoder bugs during that run (see `docs/pre-release-audit.md`, H1).
 - [x] **In-process C `libzstd` benchmark comparison (`5310bfc`):** Standalone `benches/c_zstd_compare/` crate (`zstd-safe 7.4.2` / C `libzstd 1.6.0`), excluded from `cargo package --list`, verified on Silesia (Apple M1 Max, levels `-3, -1, 1, 2, 3, 5, 9, 13, 16` + 10-worker MT), `README.md` & `docs/level-subsystem-baselines.md` updated.
 - [x] **MSRV 1.88 & release metadata:** Verified `cargo +1.88.0 check` across `--lib`, `--no-default-features --lib`, and `--all-targets`; added MSRV CI job, `[package.metadata.docs.rs]`, and updated `CHANGELOG.md`.
 
