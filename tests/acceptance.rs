@@ -926,3 +926,72 @@ fn interop_ldm_and_multithreaded_to_zstd() {
     let mt_streamed = enc.finish().unwrap();
     assert_eq!(zstd_decompress_bytes(&mt_streamed, None), mt_data);
 }
+
+/// Worker output is one frame whose jobs reach into each other's data, with and without
+/// long-distance matching and a dictionary; `zstd -d` decodes all of it.
+#[test]
+fn interop_workers_single_frame_across_jobs() {
+    if let Some(msg) = require_zstd() {
+        eprintln!("SKIP: {msg}");
+        return;
+    }
+    // Text-like records with a random field, repeated in blocks so jobs find matches before them.
+    let noise = pseudo_random_bytes(1 << 20);
+    let mut data = Vec::new();
+    let mut i = 0;
+    while data.len() < 6_000_000 {
+        let field = noise[i % noise.len()];
+        data.extend_from_slice(format!("record {i:07} value {field:03} status ok\n").as_bytes());
+        i = (i * 7 + 13) % 300_000;
+    }
+    let (dict_file, dict) = train_zstd_dict("workers-v1", 8192);
+
+    for level in [-1, 1, 3, 7, 12, 16, 19] {
+        let options = CompressOptions::new().level(level).workers(4);
+        let one_shot = zstd_rs::Compressor::new()
+            .compress_with_options(&data, &options)
+            .unwrap();
+        assert_eq!(
+            zstd_decompress_bytes(&one_shot, None),
+            data,
+            "level {level}"
+        );
+
+        let with_dict = options.clone().dictionary(dict.clone());
+        let one_shot = zstd_rs::Compressor::new()
+            .compress_with_options(&data, &with_dict)
+            .unwrap();
+        assert_eq!(
+            zstd_decompress_bytes(&one_shot, Some(dict_file.path())),
+            data,
+            "level {level} with dictionary"
+        );
+        let mut enc = Encoder::with_options(Vec::new(), with_dict).unwrap();
+        for chunk in data.chunks(1_234_567) {
+            enc.write_all(chunk).unwrap();
+            enc.flush().unwrap();
+        }
+        assert_eq!(
+            zstd_decompress_bytes(&enc.finish().unwrap(), Some(dict_file.path())),
+            data,
+            "level {level} streamed with dictionary"
+        );
+    }
+
+    // A repeat whose source is in the job before, found only by long-distance matching.
+    let half = pseudo_random_bytes(6 << 20);
+    let mut ldm_data = half.clone();
+    ldm_data.extend_from_slice(&half);
+    let ldm = zstd_rs::Compressor::new()
+        .compress_with_options(
+            &ldm_data,
+            &CompressOptions::new()
+                .level(3)
+                .window_log(23)
+                .long_distance_matching(true)
+                .workers(4),
+        )
+        .unwrap();
+    assert!(ldm.len() < half.len() + half.len() / 16);
+    assert_eq!(zstd_decompress_bytes(&ldm, None), ldm_data);
+}

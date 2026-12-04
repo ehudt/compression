@@ -54,6 +54,192 @@ fn long_distance_matches_survive_multiple_workers() {
     );
 }
 
+/// Long-distance matches reach into the job before, so a repeat across a job boundary is found.
+#[test]
+fn long_distance_matches_cross_job_boundaries() {
+    // Jobs are a window (8 MiB) long, so the repeat starts in the second job and its source lies
+    // in the first, beyond the history its regular match finder loads.
+    const HALF: usize = 6 * 1024 * 1024;
+    let mut data = random_bytes(HALF);
+    data.extend_from_within(..);
+    let options = CompressOptions::new()
+        .level(1)
+        .window_log(23)
+        .long_distance_matching(true)
+        .workers(4);
+    let compressed = Compressor::new()
+        .compress_with_options(&data, &options)
+        .unwrap();
+    assert!(decompress(&compressed).unwrap() == data);
+    assert_eq!(
+        single_frame_content_size(&compressed),
+        Some(data.len() as u64)
+    );
+    assert!(
+        compressed.len() < HALF + HALF / 16,
+        "repeat across jobs not found: {} bytes",
+        compressed.len()
+    );
+}
+
+// ── M1: workers write one frame ──────────────────────────────────────────────
+
+/// Check that `data` is exactly one zstd frame, and return the content size its header gives.
+fn single_frame_content_size(data: &[u8]) -> Option<u64> {
+    assert_eq!(data[..4], 0xFD2F_B528u32.to_le_bytes(), "not a zstd frame");
+    let fhd = data[4];
+    let single_segment = fhd & 0x20 != 0;
+    let mut pos = 5 + usize::from(!single_segment) + [0, 1, 2, 4][usize::from(fhd & 3)];
+    let fcs_len = match fhd >> 6 {
+        0 => usize::from(single_segment),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let mut fcs = [0u8; 8];
+    fcs[..fcs_len].copy_from_slice(&data[pos..pos + fcs_len]);
+    let content_size = match fcs_len {
+        0 => None,
+        2 => Some(u64::from_le_bytes(fcs) + 256),
+        _ => Some(u64::from_le_bytes(fcs)),
+    };
+    pos += fcs_len;
+    loop {
+        let header = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], 0]);
+        pos += 3;
+        let size = (header >> 3) as usize;
+        pos += if (header >> 1) & 3 == 1 { 1 } else { size };
+        if header & 1 == 1 {
+            break;
+        }
+    }
+    if fhd & 4 != 0 {
+        pos += 4;
+    }
+    assert_eq!(pos, data.len(), "data holds more than one frame");
+    content_size
+}
+
+/// Text-like data that is not periodic, so every job has its own work to do.
+fn varied_text(len: usize) -> Vec<u8> {
+    let words: Vec<&[u8]> = [
+        "alpha ", "beta ", "gamma ", "delta ", "zstd ", "frame ", "block ", "window ", "match ",
+        "offset ", "literal ", "\n",
+    ]
+    .iter()
+    .map(|w| w.as_bytes())
+    .collect();
+    let noise = random_bytes(3 * len + 3);
+    let mut out = Vec::with_capacity(len + 16);
+    let mut i = 0;
+    while out.len() < len {
+        out.extend_from_slice(words[usize::from(noise[i]) % words.len()]);
+        if noise[i + 1] < 16 {
+            out.extend_from_slice(format!("{} ", noise[i + 2]).as_bytes());
+        }
+        i += 3;
+    }
+    out.truncate(len);
+    out
+}
+
+/// With workers, one-shot and streaming compression still write a single frame, so a decoder that
+/// sizes its buffer from the frame header (C's `ZSTD_getFrameContentSize`) gets all the data.
+#[test]
+fn workers_write_a_single_frame() {
+    let data = varied_text(8_000_000);
+    let dict = Dictionary::from_raw(&data[..64 * 1024]);
+    for level in [-1, 1, 3, 6, 12, 16, 19] {
+        for with_dict in [false, true] {
+            let mut options = CompressOptions::new().level(level).workers(4);
+            if with_dict {
+                options = options.dictionary(dict.clone());
+            }
+            let check = |frame: &[u8], content_size: Option<u64>, how: &str| {
+                let label = format!("level {level}, dictionary {with_dict}, {how}");
+                assert_eq!(single_frame_content_size(frame), content_size, "{label}");
+                let decoded = if with_dict {
+                    decompress_with_dict(frame, &dict).unwrap()
+                } else {
+                    decompress(frame).unwrap()
+                };
+                assert!(decoded == data, "{label}");
+            };
+
+            let one_shot = Compressor::new()
+                .compress_with_options(&data, &options)
+                .unwrap();
+            check(&one_shot, Some(data.len() as u64), "one-shot");
+
+            let mut encoder = Encoder::with_options(Vec::new(), options.clone()).unwrap();
+            for chunk in data.chunks(777_777) {
+                encoder.write_all(chunk).unwrap();
+            }
+            check(&encoder.finish().unwrap(), None, "streamed");
+
+            let pledged = options.clone().pledged_src_size(data.len() as u64);
+            let mut encoder = Encoder::with_options(Vec::new(), pledged).unwrap();
+            encoder.write_all(&data).unwrap();
+            check(
+                &encoder.finish().unwrap(),
+                Some(data.len() as u64),
+                "streamed with pledged size",
+            );
+        }
+    }
+}
+
+/// Each job loads the input before it as history, so a repeat across a job boundary is found
+/// without long-distance matching too: workers compress about as well as one thread.
+#[test]
+fn matches_cross_job_boundaries() {
+    const PERIOD: usize = 100_000;
+    let data = random_bytes(PERIOD).repeat(40);
+    // Independent jobs would cost at least `PERIOD` bytes each, 800 KB in all.
+    for level in [3, 9, 19] {
+        let single = Compressor::new()
+            .compress_with_options(&data, &CompressOptions::new().level(level))
+            .unwrap();
+        let options = CompressOptions::new().level(level).workers(4);
+        let one_shot = Compressor::new()
+            .compress_with_options(&data, &options)
+            .unwrap();
+        let mut encoder = Encoder::with_options(Vec::new(), options).unwrap();
+        encoder.write_all(&data).unwrap();
+        let streamed = encoder.finish().unwrap();
+        for (frame, how) in [(one_shot, "one-shot"), (streamed, "streamed")] {
+            assert!(decompress(&frame).unwrap() == data, "level {level} {how}");
+            assert!(
+                frame.len() < single.len() + 1000,
+                "level {level} {how}: {} bytes, against {} from one thread",
+                frame.len(),
+                single.len()
+            );
+        }
+    }
+}
+
+/// Empty input and input shorter than one job still give one valid frame with workers.
+#[test]
+fn workers_handle_empty_and_short_input() {
+    for len in [0usize, 1, 1000, 300_000] {
+        let data = varied_text(len);
+        let options = CompressOptions::new().level(3).workers(4);
+        let one_shot = Compressor::new()
+            .compress_with_options(&data, &options)
+            .unwrap();
+        assert_eq!(single_frame_content_size(&one_shot), Some(len as u64));
+        assert!(decompress(&one_shot).unwrap() == data);
+
+        let mut encoder = Encoder::with_options(Vec::new(), options).unwrap();
+        encoder.write_all(&data).unwrap();
+        encoder.flush().unwrap();
+        let streamed = encoder.finish().unwrap();
+        assert_eq!(single_frame_content_size(&streamed), None);
+        assert!(decompress(&streamed).unwrap() == data, "{len} bytes");
+    }
+}
+
 // ── M3: Encoder must not lose or duplicate output when the writer fails ─────
 
 /// Accepts at most `max_write` bytes per call and fails every `fail_every`-th call.
@@ -286,6 +472,66 @@ fn finish_reports_an_error_deferred_by_delivered_output() {
     assert_eq!(stream.finish(), Err(ZstdError::InvalidMagic(0)));
     assert!(stream.finish().is_err());
     assert!(stream.decompress_chunk(&[], &mut buf).is_err());
+}
+
+/// Calling `finish` while decoded output is still buffered must not discard it.
+#[test]
+fn finish_with_pending_output_keeps_the_output() {
+    let data: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
+    let wire = compress(&data, 3).unwrap();
+    let mut stream = StreamDecoder::new();
+    let mut buf = [0u8; 100];
+    let progress = stream.decompress_chunk(&wire, &mut buf).unwrap();
+    assert_eq!(progress.bytes_written, 100);
+    assert_eq!(stream.pending_output_len(), 1900);
+
+    let err = stream.finish().unwrap_err();
+    assert!(matches!(err, ZstdError::InvalidParameter(_)), "{err:?}");
+    assert_eq!(io::Error::from(err).kind(), ErrorKind::InvalidInput);
+
+    let mut out = buf.to_vec();
+    let mut in_pos = progress.bytes_read;
+    loop {
+        let progress = stream.decompress_chunk(&wire[in_pos..], &mut buf).unwrap();
+        in_pos += progress.bytes_read;
+        out.extend_from_slice(&buf[..progress.bytes_written]);
+        if progress.bytes_written == 0 {
+            break;
+        }
+    }
+    assert_eq!(in_pos, wire.len());
+    assert_eq!(out, data);
+    assert_eq!(stream.finish(), Ok(()));
+}
+
+/// The same holds when the input was truncated: draining first, then `finish` reports the EOF.
+#[test]
+fn finish_with_pending_output_of_a_truncated_frame_reports_eof_after_drain() {
+    let data = random_bytes(300_000);
+    let mut wire = compress(&data, 1).unwrap();
+    wire.truncate(wire.len() - 10);
+    let mut stream = StreamDecoder::new();
+    let mut buf = [0u8; 100];
+    let progress = stream.decompress_chunk(&wire, &mut buf).unwrap();
+    assert!(stream.pending_output_len() > 0);
+    assert!(matches!(
+        stream.finish(),
+        Err(ZstdError::InvalidParameter(_))
+    ));
+    let mut out = buf[..progress.bytes_written].to_vec();
+    let mut in_pos = progress.bytes_read;
+    loop {
+        let progress = stream.decompress_chunk(&wire[in_pos..], &mut buf).unwrap();
+        in_pos += progress.bytes_read;
+        out.extend_from_slice(&buf[..progress.bytes_written]);
+        if progress.bytes_written == 0 {
+            break;
+        }
+    }
+    assert_eq!(in_pos, wire.len());
+    assert!(!out.is_empty() && out.len() < data.len());
+    assert_eq!(out[..], data[..out.len()]);
+    assert_eq!(stream.finish(), Err(ZstdError::UnexpectedEof));
 }
 
 // ── L2: use from a thread-local destructor ──────────────────────────────────

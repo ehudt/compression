@@ -46,6 +46,8 @@ level sweeps, multi-frame input, long-distance matching, workers, streaming and 
 
 Requires `zstd` CLI (v1.4+) in `PATH`. Tests are skipped if it is
 absent, unless `ZSTD_RS_REQUIRE_ZSTD` is set (as in CI), which makes them fail.
+`tests/conformance.rs` also uses it. A few of its malformed-frame checks need v1.5.6+, because
+older versions accept those frames; with an older `zstd` only those checks are skipped.
 
 ```bash
 sudo apt-get install zstd   # Debian/Ubuntu

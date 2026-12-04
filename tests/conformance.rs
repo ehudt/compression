@@ -132,6 +132,34 @@ fn zstd_cli_available() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Whether the system `zstd` is at least `major.minor.patch`. False if it is absent or its
+/// version cannot be read.
+fn zstd_cli_at_least(major: u32, minor: u32, patch: u32) -> bool {
+    let Ok(out) = Command::new("zstd").arg("--version").output() else {
+        return false;
+    };
+    // e.g. "*** Zstandard CLI (64-bit) v1.5.5, by Yann Collet ***"
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(version) = text
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix('v'))
+        .map(|v| v.trim_end_matches(','))
+    else {
+        return false;
+    };
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Some(a)), Some(Some(b)), Some(Some(c))) => (a, b, c) >= (major, minor, patch),
+        _ => false,
+    }
+}
+
+/// zstd before 1.5.6 accepts some frames that RFC 8878 forbids (1.5.5 accepts them; 1.5.6, 1.5.7
+/// and 1.6.0 reject them). Cross-check those only with a CLI that is strict about them.
+fn zstd_cli_is_strict() -> bool {
+    zstd_cli_at_least(1, 5, 6)
+}
+
 fn zstd_cli_decompress(data: &[u8]) -> Option<Result<Vec<u8>, String>> {
     if !zstd_cli_available() {
         return None;
@@ -663,7 +691,8 @@ fn conformance_malformed_frame_and_block_headers() {
     let mut f = frame_header(1 << 5, None, &[], &[10]);
     push_block_header(&mut f, true, 2, blk12.len());
     f.extend_from_slice(&blk12);
-    assert_malformed("comp_block_size_exceeds_ss_fcs", &f, true);
+    // Block_Maximum_Size is min(Window_Size, 128 KiB); older reference CLIs only check 128 KiB.
+    assert_malformed("comp_block_size_exceeds_ss_fcs", &f, zstd_cli_is_strict());
 
     // 0-byte compressed block (RFC 8878 §3.1.1.3 requires Literals + Sequences sections;
     // reference zstd CLI leniently short-circuits cBlockSize == 0, so check strict rejection here)
@@ -911,7 +940,9 @@ fn conformance_malformed_sequences_and_offsets() {
         f.extend_from_slice(b"AAAA");
         push_block_header(&mut f, true, 2, blk.len());
         f.extend_from_slice(&blk);
-        assert_malformed(&format!("seq_bitstream_{name}"), &f, true);
+        // Older reference CLIs accept the truncated stream.
+        let verify_with_cli = name != "truncated_extra_bits" || zstd_cli_is_strict();
+        assert_malformed(&format!("seq_bitstream_{name}"), &f, verify_with_cli);
     }
 
     // 6. Offset == 0 via `rep0 == 1, ll == 0, raw_offset == 3` (`rep0 - 1 == 0`)
@@ -921,7 +952,8 @@ fn conformance_malformed_sequences_and_offsets() {
     f.extend_from_slice(b"ABCD");
     push_block_header(&mut f, true, 2, blk_zero_off.len());
     f.extend_from_slice(&blk_zero_off);
-    assert_malformed("seq_rep0_minus_1_zero_offset", &f, true);
+    // Older reference CLIs accept the zero offset.
+    assert_malformed("seq_rep0_minus_1_zero_offset", &f, zstd_cli_is_strict());
 
     // 7. Offset exceeding available history (frame has 4 bytes, offset = 5 -> raw_offset = 8 = base 8 + 0)
     // OF=3 (base 8, 3 extra bits = 0 -> raw_offset=8 -> offset=5): stream = 0b1000 = 0x08

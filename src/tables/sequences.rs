@@ -124,9 +124,57 @@ pub const MATCH_LENGTH_EXTRA: [(u32, u8); 53] = [
     (65539, 16),
 ];
 
-/// Offset codes: offset_value = (1 << code) + extra_bits_value.
-/// The actual offset = (1 << offset_code) + read(offset_code bits).
-/// Special: offset codes 0,1,2 are repeat offsets.
-pub const OFFSET_EXTRA_BITS: [u8; 32] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
+// Offset codes need no table: code `n` has base `1 << n` and `n` extra bits (RFC 8878 §3.1.1.3.2.1.1).
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A normalized distribution covers exactly `1 << accuracy_log` table cells, and a
+    /// "less than 1" probability (`-1`) takes one cell.
+    fn cells(norm: &[i16]) -> i32 {
+        norm.iter()
+            .map(|&p| if p == -1 { 1 } else { p as i32 })
+            .sum()
+    }
+
+    #[test]
+    fn default_distributions_fill_their_tables() {
+        assert_eq!(
+            cells(&LITERALS_LENGTH_DEFAULT_NORM),
+            1 << LITERALS_LENGTH_DEFAULT_ACCURACY
+        );
+        assert_eq!(
+            cells(&MATCH_LENGTH_DEFAULT_NORM),
+            1 << MATCH_LENGTH_DEFAULT_ACCURACY
+        );
+        assert_eq!(cells(&OFFSET_DEFAULT_NORM), 1 << OFFSET_DEFAULT_ACCURACY);
+        for norm in [
+            &LITERALS_LENGTH_DEFAULT_NORM[..],
+            &MATCH_LENGTH_DEFAULT_NORM[..],
+            &OFFSET_DEFAULT_NORM[..],
+        ] {
+            assert!(norm.iter().all(|&p| p == -1 || p > 0));
+        }
+    }
+
+    /// Each code's range ends where the next one starts, so every length has exactly one code.
+    fn assert_contiguous(table: &[(u32, u8)], first: u32, last_end: u32) {
+        assert_eq!(table[0].0, first);
+        for pair in table.windows(2) {
+            let (base, bits) = pair[0];
+            assert_eq!(base + (1 << bits), pair[1].0, "after base {base}");
+        }
+        let (base, bits) = table[table.len() - 1];
+        assert_eq!(base + (1 << bits), last_end);
+    }
+
+    #[test]
+    fn length_codes_cover_every_length_once() {
+        // RFC 8878 §3.1.1.3.2.1.1: literal lengths start at 0, match lengths at 3.
+        assert_contiguous(&LITERALS_LENGTH_EXTRA, 0, 131_072);
+        assert_contiguous(&MATCH_LENGTH_EXTRA, 3, 131_075);
+        assert_eq!(LITERALS_LENGTH_EXTRA[25], (64, 6));
+        assert_eq!(MATCH_LENGTH_EXTRA[43], (131, 7));
+    }
+}

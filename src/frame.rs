@@ -15,7 +15,7 @@ use crate::encoder::MatchConfig;
 use crate::encoder::block::{BlockScratch, EncoderFseTables, encode_block_with_scratch};
 use crate::encoder::lz77::{MatchFinder, validate_level};
 use crate::error::{Result, ZstdError};
-use crate::huffman::HuffmanDecodeTable;
+use crate::huffman::{HuffmanDecodeTable, HuffmanTable};
 use crate::stream::{CompressOptions, DecompressOptions};
 use crate::xxhash::xxhash32;
 use alloc::vec::Vec;
@@ -37,7 +37,7 @@ pub const SKIPPABLE_MAGIC_END: u32 = 0x184D_2A5F;
 /// to emit.
 pub fn write_skippable_frame(user_data: &[u8], variant: u8, out: &mut Vec<u8>) -> Result<()> {
     if variant > 15 {
-        return Err(ZstdError::CorruptData(
+        return Err(ZstdError::InvalidParameter(
             "skippable frame variant must be in 0..=15",
         ));
     }
@@ -179,7 +179,7 @@ impl Compressor {
         if let Some(pledged) = options.get_pledged_src_size()
             && pledged != input.len() as u64
         {
-            return Err(ZstdError::CorruptData(
+            return Err(ZstdError::InvalidParameter(
                 "input size does not match pledged source size",
             ));
         }
@@ -191,24 +191,11 @@ impl Compressor {
         {
             let workers = options.resolve_workers();
             if workers > 1 {
-                // Each job is an independent frame, so long-distance matches cannot cross jobs:
-                // give every job at least a full window of input.
-                let min_job = if ldm {
-                    (1usize << cfg.window_log).max(8 * 1024 * 1024)
-                } else {
-                    256 * 1024
-                };
-                let max_job = (1usize << cfg.window_log.min(22))
-                    .clamp(512 * 1024, 2 * 1024 * 1024)
-                    .max(min_job);
-                let job_size = input
-                    .len()
-                    .div_ceil(workers.saturating_mul(2))
-                    .clamp(min_job, max_job);
-                if input.len() > job_size {
-                    return compress_chunks_parallel(
+                let plan = JobPlan::new(&cfg, ldm, Some(input.len()), workers);
+                if input.len() > plan.job_size {
+                    return compress_parallel(
                         input,
-                        job_size,
+                        plan,
                         workers,
                         &cfg,
                         options.has_content_checksum(),
@@ -263,134 +250,111 @@ impl Compressor {
         out: &mut Vec<u8>,
     ) -> Result<()> {
         out.reserve(input.len() / 2 + 64);
+        let frame = FrameSetup::new(cfg, dict, explicit_window_log);
+        write_frame_header(
+            out,
+            Some(input.len() as u64),
+            content_checksum,
+            frame.dict_id,
+            frame.cfg.window_log,
+        );
 
-        let dict_id = dict.map_or(0, Dictionary::id);
-        let dict_content = dict.map_or(&[][..], Dictionary::content);
-
-        // Ensure window_log covers dictionary prefix content (up to DEFAULT_MAX_WINDOW_LOG)
-        // when window_log was not explicitly overridden by the caller.
-        let mut effective_cfg = cfg.clone();
-        if !explicit_window_log
-            && !dict_content.is_empty()
-            && dict_content.len() > (1usize << effective_cfg.window_log)
-        {
-            let needed = dict_content.len().saturating_sub(1).ilog2() as usize + 1;
-            effective_cfg.window_log = needed
-                .max(effective_cfg.window_log)
-                .min(DEFAULT_MAX_WINDOW_LOG as usize);
-        }
-        let window_size = 1usize << effective_cfg.window_log;
-        let block_max_size = window_size.min(MAX_BLOCK_SIZE);
-        let dict_prefix = if dict_content.len() > window_size {
-            &dict_content[dict_content.len() - window_size..]
-        } else {
-            dict_content
-        };
-
-        // Magic
-        out.extend_from_slice(&MAGIC.to_le_bytes());
-
-        // Frame Header Descriptor (FHD)
-        let content_size = input.len() as u64;
-        let fcs_flag: u8 = if content_size <= u32::MAX as u64 {
-            2
-        } else {
-            3
-        };
-        let checksum_flag: u8 = if content_checksum { 1 } else { 0 };
-        let dict_id_flag: u8 = if dict_id == 0 {
-            0
-        } else if dict_id <= u8::MAX as u32 {
-            1
-        } else if dict_id <= u16::MAX as u32 {
-            2
-        } else {
-            3
-        };
-        let fhd: u8 = (fcs_flag << 6) | (checksum_flag << 2) | dict_id_flag;
-        out.push(fhd);
-
-        // Window descriptor
-        let window_byte = ((effective_cfg.window_log - 10) as u8) << 3;
-        out.push(window_byte);
-
-        // Dictionary_ID (RFC 8878 §3.1.1.1.3)
-        match dict_id_flag {
-            0 => {}
-            1 => out.push(dict_id as u8),
-            2 => out.extend_from_slice(&(dict_id as u16).to_le_bytes()),
-            3 => out.extend_from_slice(&dict_id.to_le_bytes()),
-            _ => unreachable!(),
-        }
-
-        // Content size (4 bytes for FCS_flag=2, 8 bytes for FCS_flag=3)
-        if fcs_flag == 2 {
-            out.extend_from_slice(&(content_size as u32).to_le_bytes());
-        } else {
-            out.extend_from_slice(&content_size.to_le_bytes());
-        }
-
-        // Handle empty input: emit a single empty last block
-        if input.is_empty() {
-            let header_val: u32 = 1; // last=1, type=0, size=0
-            out.extend_from_slice(&header_val.to_le_bytes()[..3]);
-            if content_checksum {
-                let checksum = xxhash32(input, 0);
-                out.extend_from_slice(&checksum.to_le_bytes());
-            }
-            return Ok(());
-        }
-
-        let (mut repeat_offsets, mut prev_fse, mut prev_huff) =
-            if let Some(ent) = dict.and_then(Dictionary::entropy) {
-                (
-                    ent.repeat_offsets,
-                    ent.fse_encode.clone(),
-                    Some(ent.huff_encode.clone()),
-                )
-            } else {
-                ([1usize, 4, 8], EncoderFseTables::default(), None)
-            };
-
-        let (mut full_data, data_start): (&[u8], usize) = if dict_prefix.is_empty() {
+        // `encode_blocks` borrows `self` mutably, so take the reusable join buffer out meanwhile.
+        let mut joined = core::mem::take(&mut self.dict_buf);
+        let (full_data, data_start): (&[u8], usize) = if frame.dict_prefix.is_empty() {
             (input, 0)
         } else {
-            self.dict_buf.clear();
-            let total_len = dict_prefix
+            joined.clear();
+            let total_len = frame
+                .dict_prefix
                 .len()
                 .checked_add(input.len())
                 .ok_or(ZstdError::SizeLimit(u64::MAX))?;
-            self.dict_buf.reserve(total_len);
-            self.dict_buf.extend_from_slice(dict_prefix);
-            self.dict_buf.extend_from_slice(input);
-            (&self.dict_buf, dict_prefix.len())
+            joined.reserve(total_len);
+            joined.extend_from_slice(frame.dict_prefix);
+            joined.extend_from_slice(input);
+            (&joined, frame.dict_prefix.len())
         };
+
+        let mut state = BlockState::initial(dict);
+        let result = self.encode_blocks(
+            full_data,
+            data_start,
+            &frame.cfg,
+            ldm,
+            usize::MAX,
+            &mut state,
+            true,
+            out,
+        );
+        self.dict_buf = joined;
+        result?;
+
+        // Content checksum (always computed over original input, never dictionary bytes)
+        if content_checksum {
+            out.extend_from_slice(&xxhash32(input, 0).to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// Append `full_data[data_start..]` to `out` as zstd blocks of a frame whose header is
+    /// already written. `full_data[..data_start]` is earlier frame content (or dictionary) that
+    /// the decoder holds, at most a window of it.
+    ///
+    /// Up to `match_history` bytes of that history go into the regular match tables, and the
+    /// whole window into the long-distance table. `state` is the decoder's state before the
+    /// first block, or a safe stand-in for it (see [`BlockState::unknown`]), and is left as it is
+    /// after the last block. With `last`, the last block is marked as the end of the frame, and
+    /// empty input gives one empty last block.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_blocks(
+        &mut self,
+        full_data: &[u8],
+        data_start: usize,
+        cfg: &MatchConfig,
+        ldm: bool,
+        match_history: usize,
+        state: &mut BlockState,
+        last: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if full_data[data_start..].starts_with(tests::PANIC_MARKER) {
+            panic!("injected encoder panic");
+        }
+        if data_start == full_data.len() {
+            if last {
+                // last=1, type=0 (raw), size=0
+                out.extend_from_slice(&1u32.to_le_bytes()[..3]);
+            }
+            return Ok(());
+        }
+        let window_size = 1usize << cfg.window_log;
+        let block_max_size = window_size.min(MAX_BLOCK_SIZE);
 
         // Reuse or allocate frame-scoped MatchFinder (clamping table sizes for small inputs).
         let finder = match &mut self.finder {
             Some(f) => {
-                f.reset_for_size(&effective_cfg, full_data.len());
+                f.reset_for_size(cfg, full_data.len());
                 f
             }
             None => {
-                let f = MatchFinder::new_for_size(&effective_cfg, full_data.len());
+                let f = MatchFinder::new_for_size(cfg, full_data.len());
                 self.finder.insert(f)
             }
         };
         if ldm {
             finder.set_ldm(true, full_data.len());
         }
-
         if data_start > 0 {
-            finder.load_dict_prefix(full_data, data_start);
+            finder.load_prefix(full_data, data_start, match_history);
         }
 
-        let use_repeat_offsets = true;
         // Rebase slice & shift match-finder u32 positions well before u32::MAX (4 GiB)
         // so single-shot compression on >= 4 GiB slices never wraps u32 table indices.
         const REBASE_THRESHOLD: usize = (1usize << 31) + (1usize << 28);
 
-        // Encode blocks
+        let mut full_data = full_data;
         let mut pos = data_start;
         while pos < full_data.len() {
             if pos >= REBASE_THRESHOLD {
@@ -404,7 +368,7 @@ impl Compressor {
             }
             let block_end = (pos + block_max_size).min(full_data.len());
             let block_data = &full_data[pos..block_end];
-            let is_last = block_end == full_data.len();
+            let is_last = last && block_end == full_data.len();
 
             let repeated_byte = repeated_byte(block_data);
             let meta = if repeated_byte.is_none() {
@@ -413,10 +377,10 @@ impl Compressor {
                     pos,
                     block_end,
                     finder,
-                    repeat_offsets,
-                    use_repeat_offsets,
-                    &prev_fse,
-                    prev_huff.as_ref(),
+                    state.repeat_offsets,
+                    true,
+                    &state.fse,
+                    state.huff.as_ref(),
                     &mut self.scratch,
                 )?)
             } else {
@@ -433,9 +397,7 @@ impl Compressor {
             } else {
                 0
             };
-            let block_size = if use_rle {
-                block_data.len()
-            } else if use_compressed {
+            let block_size = if use_compressed {
                 self.scratch.payload().len()
             } else {
                 block_data.len()
@@ -448,12 +410,12 @@ impl Compressor {
             } else if use_compressed {
                 let meta = meta.unwrap();
                 out.extend_from_slice(self.scratch.payload());
-                repeat_offsets = meta.repeat_offsets;
+                state.repeat_offsets = meta.repeat_offsets;
                 if let Some(next_fse) = meta.fse_tables {
-                    prev_fse = next_fse;
+                    state.fse = next_fse;
                 }
                 if let Some(new_huff) = meta.huff_table {
-                    prev_huff = Some(new_huff);
+                    state.huff = Some(new_huff);
                 }
             } else {
                 out.extend_from_slice(block_data);
@@ -461,14 +423,120 @@ impl Compressor {
 
             pos = block_end;
         }
-
-        // Content checksum (always computed over original input, never dictionary bytes)
-        if content_checksum {
-            let checksum = xxhash32(input, 0);
-            out.extend_from_slice(&checksum.to_le_bytes());
-        }
-
         Ok(())
+    }
+}
+
+/// Encoder state carried from one block of a frame to the next.
+#[derive(Clone)]
+pub(crate) struct BlockState {
+    /// Repeat offsets; `usize::MAX` marks one the encoder does not know.
+    pub(crate) repeat_offsets: [usize; 3],
+    pub(crate) fse: EncoderFseTables,
+    pub(crate) huff: Option<HuffmanTable>,
+}
+
+impl BlockState {
+    /// The decoder's state at the start of a frame, taken from the dictionary if it has one.
+    pub(crate) fn initial(dict: Option<&Dictionary>) -> Self {
+        match dict.and_then(Dictionary::entropy) {
+            Some(ent) => Self {
+                repeat_offsets: ent.repeat_offsets,
+                fse: ent.fse_encode.clone(),
+                huff: Some(ent.huff_encode.clone()),
+            },
+            None => Self {
+                repeat_offsets: [1, 4, 8],
+                fse: EncoderFseTables::default(),
+                huff: None,
+            },
+        }
+    }
+
+    /// A state for blocks encoded without the blocks before them, as parallel jobs are.
+    ///
+    /// The encoder then uses no repeat offset and no entropy table from earlier blocks. Each
+    /// repeat offset it tracks stays either equal to the decoder's or unknown, so the offsets
+    /// it does use always mean the same to the decoder.
+    #[cfg(feature = "std")]
+    pub(crate) fn unknown() -> Self {
+        Self {
+            repeat_offsets: [usize::MAX; 3],
+            fse: EncoderFseTables::default(),
+            huff: None,
+        }
+    }
+}
+
+/// Frame parameters that depend on the dictionary.
+struct FrameSetup<'a> {
+    cfg: MatchConfig,
+    dict_id: u32,
+    /// The dictionary content within the window, which every frame starts with as history.
+    dict_prefix: &'a [u8],
+}
+
+impl<'a> FrameSetup<'a> {
+    fn new(cfg: &MatchConfig, dict: Option<&'a Dictionary>, explicit_window_log: bool) -> Self {
+        let dict_content = dict.map_or(&[][..], Dictionary::content);
+        // Ensure window_log covers dictionary prefix content (up to DEFAULT_MAX_WINDOW_LOG)
+        // when window_log was not explicitly overridden by the caller.
+        let mut cfg = cfg.clone();
+        if !explicit_window_log
+            && !dict_content.is_empty()
+            && dict_content.len() > (1usize << cfg.window_log)
+        {
+            let needed = dict_content.len().saturating_sub(1).ilog2() as usize + 1;
+            cfg.window_log = needed
+                .max(cfg.window_log)
+                .min(DEFAULT_MAX_WINDOW_LOG as usize);
+        }
+        let window_size = 1usize << cfg.window_log;
+        let dict_prefix = &dict_content[dict_content.len().saturating_sub(window_size)..];
+        Self {
+            cfg,
+            dict_id: dict.map_or(0, Dictionary::id),
+            dict_prefix,
+        }
+    }
+}
+
+/// Append a frame header (RFC 8878 §3.1.1.1). Frames are never single-segment, so the window
+/// descriptor is always present.
+pub(crate) fn write_frame_header(
+    out: &mut Vec<u8>,
+    content_size: Option<u64>,
+    content_checksum: bool,
+    dict_id: u32,
+    window_log: usize,
+) {
+    out.extend_from_slice(&MAGIC.to_le_bytes());
+    let fcs_flag: u8 = match content_size {
+        None => 0,
+        Some(size) if size <= u32::MAX as u64 => 2,
+        Some(_) => 3,
+    };
+    let dict_id_flag: u8 = if dict_id == 0 {
+        0
+    } else if dict_id <= u8::MAX as u32 {
+        1
+    } else if dict_id <= u16::MAX as u32 {
+        2
+    } else {
+        3
+    };
+    out.push((fcs_flag << 6) | (u8::from(content_checksum) << 2) | dict_id_flag);
+    out.push(((window_log - 10) as u8) << 3);
+    match dict_id_flag {
+        0 => {}
+        1 => out.push(dict_id as u8),
+        2 => out.extend_from_slice(&(dict_id as u16).to_le_bytes()),
+        _ => out.extend_from_slice(&dict_id.to_le_bytes()),
+    }
+    match content_size {
+        Some(size) if fcs_flag == 2 => out.extend_from_slice(&(size as u32).to_le_bytes()),
+        Some(size) => out.extend_from_slice(&size.to_le_bytes()),
+        None => {}
     }
 }
 
@@ -705,60 +773,118 @@ fn with_decompressor<R>(f: impl FnOnce(&mut Decompressor) -> R) -> R {
     }
 }
 
-/// Compress `input` into concatenated RFC 8878 zstd frames in parallel using `std::thread::scope`
-/// and bounded-memory waves (`O(workers * (sizeof(Compressor) + job_size))`).
+/// How input is split into jobs that compress in parallel as blocks of one frame.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JobPlan {
+    /// Input bytes per job.
+    pub(crate) job_size: usize,
+    /// History before each job's start loaded into its regular match tables. Long-distance
+    /// matching always loads the whole window.
+    pub(crate) overlap: usize,
+}
+
+#[cfg(feature = "std")]
+impl JobPlan {
+    /// Plan jobs for `input_len` bytes, or for a stream when `input_len` is `None`.
+    pub(crate) fn new(
+        cfg: &MatchConfig,
+        ldm: bool,
+        input_len: Option<usize>,
+        workers: usize,
+    ) -> Self {
+        use crate::encoder::lz77::Strategy;
+        let window = 1usize << cfg.window_log;
+        // As in the C library (`ZSTDMT_overlapLog_default`): stronger strategies gain more from
+        // history and cost more per byte, so they get more of the window.
+        let overlap_shift = match cfg.strategy {
+            Strategy::BtUltra2 => 0,
+            Strategy::BtUltra | Strategy::BtOpt => 1,
+            Strategy::BtLazy2 | Strategy::Lazy2 => 2,
+            _ => 3,
+        };
+        let overlap = window >> overlap_shift;
+        // Loading history costs about as much as compressing it, so jobs are at least four
+        // times as long as the history they load, which keeps the cost under a quarter. At the
+        // strongest levels that gives the C library's default of four windows per job.
+        // Long-distance matching loads a whole window per job.
+        let min_job = if ldm {
+            window.max(8 * 1024 * 1024)
+        } else {
+            overlap.saturating_mul(4).max(256 * 1024)
+        };
+        let max_job = (1usize << cfg.window_log.min(22))
+            .clamp(512 * 1024, 2 * 1024 * 1024)
+            .max(min_job);
+        let job_size = match input_len {
+            Some(len) => len
+                .div_ceil(workers.saturating_mul(2))
+                .clamp(min_job, max_job),
+            None => max_job.min(min_job.max(1024 * 1024)),
+        };
+        Self { job_size, overlap }
+    }
+}
+
+/// Encode `data[start..]` as blocks of a frame whose header is already written, in parallel
+/// jobs of `plan.job_size` bytes, appending them to `out` in order.
+///
+/// The decoder's history is `dict_prefix` followed by `data[..start]`. The first job continues
+/// from `state`; later jobs start from [`BlockState::unknown`] and with fresh entropy tables, and
+/// get the history before them as a prefix, so matches cross job boundaries. On return `state`
+/// is the last job's, which is again safe to continue from. With `last`, the final block ends the
+/// frame.
+///
+/// Jobs run in bounded waves, so memory is `O(workers * (sizeof(Compressor) + job_size))` on top
+/// of the input.
 #[cfg(feature = "std")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compress_chunks_parallel(
-    input: &[u8],
-    job_size: usize,
+pub(crate) fn encode_blocks_parallel(
+    dict_prefix: &[u8],
+    data: &[u8],
+    start: usize,
+    plan: JobPlan,
     workers: usize,
     cfg: &MatchConfig,
-    content_checksum: bool,
-    dict: Option<&Dictionary>,
-    explicit_window_log: bool,
     ldm: bool,
+    state: &mut BlockState,
+    last: bool,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    if input.is_empty() {
+    let window = 1usize << cfg.window_log;
+    let job_size = plan.job_size.max(1);
+    let jobs: Vec<(usize, usize)> = (start..data.len())
+        .step_by(job_size)
+        .map(|a| (a, data.len().min(a + job_size)))
+        .collect();
+    if jobs.len() <= 1 || workers <= 1 {
         let mut comp = Compressor::new();
-        return comp.compress_with_config_and_dict_inner(
-            input,
+        return encode_job(
+            &mut comp,
+            dict_prefix,
+            data,
+            (start, data.len()),
+            window,
             cfg,
-            content_checksum,
-            dict,
-            explicit_window_log,
             ldm,
+            state,
+            last,
             out,
         );
     }
 
-    let chunks: Vec<&[u8]> = input.chunks(job_size.max(1)).collect();
-    if chunks.len() <= 1 || workers <= 1 {
-        let mut comp = Compressor::new();
-        return comp.compress_with_config_and_dict_inner(
-            input,
-            cfg,
-            content_checksum,
-            dict,
-            explicit_window_log,
-            ldm,
-            out,
-        );
-    }
-
-    let num_threads = workers
-        .clamp(1, crate::stream::MAX_WORKERS)
-        .min(chunks.len());
-    // Process in bounded waves so intermediate compressed frames never exceed O(workers * job_size).
+    let num_threads = workers.clamp(1, crate::stream::MAX_WORKERS).min(jobs.len());
+    // Bounded waves keep at most O(workers * job_size) of compressed output in flight.
     let wave_size = num_threads.saturating_mul(2).max(2);
+    let first_state = core::mem::replace(state, BlockState::unknown());
 
-    for wave in chunks.chunks(wave_size) {
+    for (wave_index, wave) in jobs.chunks(wave_size).enumerate() {
+        let wave_start = wave_index * wave_size;
         let next_idx = AtomicUsize::new(0);
         let thread_count = num_threads.min(wave.len());
-        type JobBatch = Vec<(usize, Vec<u8>)>;
+        type JobBatch = Vec<(usize, Vec<u8>, BlockState)>;
 
         let run_worker = || -> Result<JobBatch> {
             let mut comp = Compressor::new();
@@ -768,18 +894,28 @@ pub(crate) fn compress_chunks_parallel(
                 if idx >= wave.len() {
                     break;
                 }
-                let chunk = wave[idx];
-                let mut frame_buf = Vec::with_capacity(chunk.len() / 2 + 64);
-                comp.compress_with_config_and_dict_inner(
-                    chunk,
+                let job = wave_start + idx;
+                let range = wave[idx];
+                let mut job_state = if job == 0 {
+                    first_state.clone()
+                } else {
+                    BlockState::unknown()
+                };
+                let history = if job == 0 { window } else { plan.overlap };
+                let mut buf = Vec::with_capacity((range.1 - range.0) / 2 + 64);
+                encode_job(
+                    &mut comp,
+                    dict_prefix,
+                    data,
+                    range,
+                    history,
                     cfg,
-                    content_checksum,
-                    dict,
-                    explicit_window_log,
                     ldm,
-                    &mut frame_buf,
+                    &mut job_state,
+                    last && job + 1 == jobs.len(),
+                    &mut buf,
                 )?;
-                local.push((idx, frame_buf));
+                local.push((idx, buf, job_state));
             }
             Ok(local)
         };
@@ -795,22 +931,112 @@ pub(crate) fn compress_chunks_parallel(
             let mut results = Vec::with_capacity(handles.len() + 1);
             results.push(run_worker());
             for h in handles {
-                results.push(h.join().expect("compression worker thread panicked"));
+                // An encoder panic is a bug. Re-raise it unchanged, as single-threaded
+                // compression would, instead of replacing its message.
+                results.push(
+                    h.join()
+                        .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+                );
             }
             results
         });
 
-        let mut ordered: Vec<Option<Vec<u8>>> = (0..wave.len()).map(|_| None).collect();
+        let mut ordered: Vec<Option<(Vec<u8>, BlockState)>> =
+            (0..wave.len()).map(|_| None).collect();
         for res in wave_results {
-            for (idx, buf) in res? {
-                ordered[idx] = Some(buf);
+            for (idx, buf, job_state) in res? {
+                ordered[idx] = Some((buf, job_state));
             }
         }
-        for buf in ordered.into_iter().flatten() {
+        for (buf, job_state) in ordered.into_iter().flatten() {
             out.extend_from_slice(&buf);
+            *state = job_state;
         }
     }
 
+    Ok(())
+}
+
+/// Encode `data[range.0..range.1]` with up to `history` bytes before it as match history,
+/// taken from `dict_prefix` followed by `data`. Long-distance matching gets a whole window.
+#[cfg(feature = "std")]
+#[allow(clippy::too_many_arguments)]
+fn encode_job(
+    comp: &mut Compressor,
+    dict_prefix: &[u8],
+    data: &[u8],
+    range: (usize, usize),
+    history: usize,
+    cfg: &MatchConfig,
+    ldm: bool,
+    state: &mut BlockState,
+    last: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let window = 1usize << cfg.window_log;
+    let (a, b) = range;
+    let wanted = if ldm { window } else { history.min(window) };
+    let available = dict_prefix.len() + a;
+    let prefix = wanted.min(available);
+    if prefix <= a {
+        return comp.encode_blocks(
+            &data[a - prefix..b],
+            prefix,
+            cfg,
+            ldm,
+            history,
+            state,
+            last,
+            out,
+        );
+    }
+    // The history reaches into the dictionary: join the two.
+    let from_dict = prefix - a;
+    let mut joined = Vec::with_capacity(from_dict + b);
+    joined.extend_from_slice(&dict_prefix[dict_prefix.len() - from_dict..]);
+    joined.extend_from_slice(&data[..b]);
+    comp.encode_blocks(&joined, prefix, cfg, ldm, history, state, last, out)
+}
+
+/// Compress `input` as one zstd frame whose blocks are encoded by `workers` threads in parallel.
+#[cfg(feature = "std")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compress_parallel(
+    input: &[u8],
+    plan: JobPlan,
+    workers: usize,
+    cfg: &MatchConfig,
+    content_checksum: bool,
+    dict: Option<&Dictionary>,
+    explicit_window_log: bool,
+    ldm: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    out.reserve(input.len() / 2 + 64);
+    let frame = FrameSetup::new(cfg, dict, explicit_window_log);
+    write_frame_header(
+        out,
+        Some(input.len() as u64),
+        content_checksum,
+        frame.dict_id,
+        frame.cfg.window_log,
+    );
+    let mut state = BlockState::initial(dict);
+    encode_blocks_parallel(
+        frame.dict_prefix,
+        input,
+        0,
+        plan,
+        workers,
+        &frame.cfg,
+        ldm,
+        &mut state,
+        true,
+        out,
+    )?;
+    if content_checksum {
+        out.extend_from_slice(&xxhash32(input, 0).to_le_bytes());
+    }
     Ok(())
 }
 
@@ -1264,6 +1490,171 @@ fn decode_single_frame_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Input starting with this makes the encoder panic in test builds, standing in for a bug.
+    pub(super) const PANIC_MARKER: &[u8] = b"\0zstd_rs test: panic here\0";
+
+    #[cfg(feature = "std")]
+    fn panic_message(payload: &(dyn std::any::Any + Send)) -> Option<&str> {
+        payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+    }
+
+    /// A panic in any worker reaches the caller with its own message, whichever job it is in.
+    #[cfg(feature = "std")]
+    #[test]
+    fn worker_panics_propagate_unchanged() {
+        const JOB: usize = 64 * 1024;
+        let data: Vec<u8> = (0..8 * JOB as u32).map(|i| (i % 251) as u8).collect();
+        let cfg = MatchConfig::for_level(3);
+        let plan = JobPlan {
+            job_size: JOB,
+            overlap: JOB,
+        };
+        for job in [0, 1, 4, 7] {
+            let mut input = data.clone();
+            input[job * JOB..job * JOB + PANIC_MARKER.len()].copy_from_slice(PANIC_MARKER);
+            let result = std::panic::catch_unwind(|| {
+                let mut out = Vec::new();
+                compress_parallel(&input, plan, 4, &cfg, true, None, false, false, &mut out)
+            });
+            let payload = result.expect_err("the injected panic must reach the caller");
+            assert_eq!(
+                panic_message(&*payload),
+                Some("injected encoder panic"),
+                "job {job}"
+            );
+        }
+        // Without the marker the same call succeeds.
+        let mut out = Vec::new();
+        compress_parallel(&data, plan, 4, &cfg, true, None, false, false, &mut out).unwrap();
+        assert_eq!(decompress(&out).unwrap(), data);
+    }
+
+    /// Data with matches at every distance: random runs, copies from earlier, and byte runs.
+    #[cfg(feature = "std")]
+    fn mixed_data(rng: &mut u64, len: usize) -> Vec<u8> {
+        let mut next = move || {
+            *rng ^= *rng << 13;
+            *rng ^= *rng >> 7;
+            *rng ^= *rng << 17;
+            *rng
+        };
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let r = next();
+            let run = 1 + (r >> 40) as usize % 3000;
+            match r % 4 {
+                0 | 1 if out.len() > 8 => {
+                    let distance = 1 + (r >> 20) as usize % out.len();
+                    let from = out.len() - distance;
+                    for i in 0..run {
+                        out.push(out[from + i]);
+                    }
+                }
+                2 => out.resize(out.len() + run, r as u8),
+                _ => out.extend((0..run).map(|_| next() as u8)),
+            }
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// Any split into jobs, any history length, and any batching decodes to the input: jobs may
+    /// only use history, repeat offsets and tables that the decoder has too.
+    #[cfg(feature = "std")]
+    #[test]
+    fn parallel_jobs_round_trip_for_any_split() {
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let cases = if cfg!(debug_assertions) { 120 } else { 600 };
+        for case in 0..cases {
+            let mut seed = next();
+            let len = (next() % 150_000) as usize;
+            let data = mixed_data(&mut seed, len);
+            let level = [-3, 1, 2, 3, 5, 7, 12, 16, 19][(next() % 9) as usize];
+            let mut cfg = MatchConfig::for_level(level);
+            cfg.window_log = cfg.window_log.min(10 + (next() % 8) as usize);
+            let ldm = next() % 4 == 0;
+            let plan = JobPlan {
+                job_size: 1 + (next() % 20_000) as usize,
+                overlap: (next() % 40_000) as usize,
+            };
+            let workers = 1 + (next() % 5) as usize;
+            let dict = (next() % 3 == 0).then(|| {
+                let dict_len = (next() % 50_000) as usize;
+                Dictionary::from_raw(&mixed_data(&mut seed, dict_len))
+            });
+            let dict_prefix = dict.as_ref().map_or(&[][..], |d| {
+                let content = d.content();
+                &content[content.len().saturating_sub(1 << cfg.window_log)..]
+            });
+            let label = format!(
+                "case {case}: {len} bytes, level {level}, window_log {}, ldm {ldm}, {plan:?}, \
+                 {workers} workers, dictionary {}",
+                cfg.window_log,
+                dict_prefix.len()
+            );
+
+            // Batches, as streaming compression sends them; one batch is one-shot compression.
+            let batches = 1 + (next() % 4) as usize;
+            let mut splits: Vec<usize> = (1..batches)
+                .map(|_| (next() as usize) % (len + 1))
+                .collect();
+            splits.push(len);
+            splits.sort_unstable();
+            let mut out = Vec::new();
+            write_frame_header(&mut out, Some(len as u64), true, 0, cfg.window_log);
+            let mut state = BlockState::initial(dict.as_ref());
+            let mut start = 0;
+            for (i, &end) in splits.iter().enumerate() {
+                encode_blocks_parallel(
+                    dict_prefix,
+                    &data[..end],
+                    start,
+                    plan,
+                    workers,
+                    &cfg,
+                    ldm,
+                    &mut state,
+                    i + 1 == splits.len(),
+                    &mut out,
+                )
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+                start = end;
+            }
+            out.extend_from_slice(&xxhash32(&data, 0).to_le_bytes());
+
+            let decoded = match &dict {
+                Some(d) => decompress_with_dict(&out, d),
+                None => decompress(&out),
+            };
+            assert!(decoded.as_deref() == Ok(&data[..]), "{label}");
+        }
+    }
+
+    /// The thread-local context stays usable after a panic, and gives the same bytes as a new one.
+    #[cfg(feature = "std")]
+    #[test]
+    fn thread_local_compressor_survives_a_panic() {
+        let data: Vec<u8> = (0..100_000u32)
+            .map(|i| (i % 13) as u8 ^ (i >> 9) as u8)
+            .collect();
+        let mut marked = PANIC_MARKER.to_vec();
+        marked.extend_from_slice(&data);
+        for level in [1, 3, 7, 13, 19] {
+            assert!(std::panic::catch_unwind(|| compress(&marked, level)).is_err());
+            let expected = Compressor::new().compress(&data, level).unwrap();
+            assert!(compress(&data, level).unwrap() == expected, "level {level}");
+        }
+    }
 
     #[test]
     fn test_compress_decompress_empty() {

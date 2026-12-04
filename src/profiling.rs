@@ -75,13 +75,13 @@ impl ProfileSession {
 impl Drop for ProfileSession {
     fn drop(&mut self) {
         #[cfg(feature = "profiling")]
-        if let Inner::Active(active) = &self.inner {
-            if let Err(err) = write_profile_outputs(active) {
-                eprintln!(
-                    "failed to write profile to {}: {err}",
-                    active.output_path.display()
-                );
-            }
+        if let Inner::Active(active) = &self.inner
+            && let Err(err) = write_profile_outputs(active)
+        {
+            eprintln!(
+                "failed to write profile to {}: {err}",
+                active.output_path.display()
+            );
         }
     }
 }
@@ -342,5 +342,51 @@ fn sanitize_label(label: &str) -> String {
         "profile".to_string()
     } else {
         sanitized.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_become_safe_file_names() {
+        assert_eq!(sanitize_label("roundtrip_level_3"), "roundtrip_level_3");
+        assert_eq!(sanitize_label("a::b c/d"), "a__b_c_d");
+        assert_eq!(sanitize_label("::x::"), "x");
+        assert_eq!(sanitize_label(""), "profile");
+        assert_eq!(sanitize_label("é/;"), "profile");
+    }
+
+    #[cfg(not(feature = "profiling"))]
+    #[test]
+    fn sessions_need_the_profiling_feature() {
+        let err = ProfileSession::from_output_path("out.svg", DEFAULT_PROFILE_FREQUENCY_HZ)
+            .err()
+            .unwrap();
+        assert!(err.contains("--features profiling"), "{err}");
+        drop(ProfileSession::disabled());
+    }
+
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn artifact_paths_share_a_base_name() {
+        let svg = profile_artifacts(Path::new("dir/run.SVG"));
+        assert_eq!(svg.svg_path, Path::new("dir/run.SVG"));
+        assert_eq!(svg.folded_path, Path::new("dir/run.folded"));
+        assert_eq!(svg.summary_path, Path::new("dir/run.summary.txt"));
+        let other = profile_artifacts(Path::new("dir/run"));
+        assert_eq!(other.svg_path, Path::new("dir/run.svg"));
+        assert_eq!(other.summary_path, Path::new("dir/run.summary.txt"));
+    }
+
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn sparse_profiles_warn_and_stack_components_are_escaped() {
+        assert!(sparse_profile_warning(MIN_USEFUL_SAMPLE_COUNT - 1, 1000).is_some());
+        assert!(sparse_profile_warning(MIN_USEFUL_SAMPLE_COUNT, 1000).is_none());
+        assert_eq!(sanitize_stack_component("a;b\nc\td"), "a_b_c_d");
+        assert_eq!(format_summary_line("f", 1, 0), "         1   0.00% f\n");
+        assert_eq!(format_summary_line("f", 1, 4), "         1  25.00% f\n");
     }
 }

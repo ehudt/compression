@@ -10,7 +10,7 @@ pub enum ZstdError {
     #[error("Invalid magic number: expected 0xFD2FB528, got {0:#010x}")]
     InvalidMagic(u32),
 
-    /// Input bitstream or caller state violated RFC 8878 constraints.
+    /// Input bitstream violated RFC 8878 constraints, or a stream codec was used after failing.
     #[error("Corrupt data: {0}")]
     CorruptData(&'static str),
 
@@ -67,6 +67,11 @@ pub enum ZstdError {
     /// Formatted RFC 8878 §5 dictionary failed parsing or validation.
     #[error("Invalid dictionary: {0}")]
     InvalidDictionary(&'static str),
+
+    /// A caller-supplied argument or call sequence was invalid (for example an out-of-range
+    /// option, or input that did not match a pledged size). Nothing about the data is implied.
+    #[error("Invalid parameter: {0}")]
+    InvalidParameter(&'static str),
 }
 
 /// Convenience `Result` alias using [`ZstdError`].
@@ -77,9 +82,47 @@ impl From<ZstdError> for std::io::Error {
     fn from(err: ZstdError) -> Self {
         let kind = match err {
             ZstdError::UnexpectedEof => std::io::ErrorKind::UnexpectedEof,
-            ZstdError::InvalidLevel(_) => std::io::ErrorKind::InvalidInput,
+            ZstdError::InvalidLevel(_) | ZstdError::InvalidParameter(_) => {
+                std::io::ErrorKind::InvalidInput
+            }
             _ => std::io::ErrorKind::InvalidData,
         };
         std::io::Error::new(kind, err)
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::ZstdError;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn io_error_kinds_separate_caller_mistakes_from_bad_data() {
+        let kind = |e: ZstdError| std::io::Error::from(e).kind();
+        assert_eq!(kind(ZstdError::UnexpectedEof), ErrorKind::UnexpectedEof);
+        assert_eq!(kind(ZstdError::InvalidLevel(0)), ErrorKind::InvalidInput);
+        assert_eq!(
+            kind(ZstdError::InvalidParameter("x")),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(kind(ZstdError::CorruptData("x")), ErrorKind::InvalidData);
+        assert_eq!(kind(ZstdError::InvalidMagic(0)), ErrorKind::InvalidData);
+        assert_eq!(kind(ZstdError::SizeLimit(1)), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn io_errors_keep_the_original_error() {
+        let io = std::io::Error::from(ZstdError::InvalidParameter(
+            "window_log must be at least 10",
+        ));
+        let inner = io.get_ref().unwrap().downcast_ref::<ZstdError>().unwrap();
+        assert_eq!(
+            inner,
+            &ZstdError::InvalidParameter("window_log must be at least 10")
+        );
+        assert_eq!(
+            io.to_string(),
+            "Invalid parameter: window_log must be at least 10"
+        );
     }
 }

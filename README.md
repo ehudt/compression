@@ -181,6 +181,9 @@ compression ratio, **`75.8%–98.1%`** of its single-threaded compression throug
 
 ### Multi-Threaded (`workers = 10`, Apple M1 Max)
 
+These figures predate single-frame worker output, which raised the multi-threaded ratio. They have
+not been re-measured on this machine since: see the note under "Methodology & Reproducing".
+
 | Level | `zstd_rs` ratio | C `libzstd` ratio | Ratio % | `zstd_rs` comp | C `libzstd` comp | Comp % | `zstd_rs` decomp | C `libzstd` decomp | Decomp % |
 | ----- | --------------: | ----------------: | ------: | -------------: | ---------------: | -----: | ---------------: | -----------------: | -------: |
 | `1` (`-T10`) | `2.814` | `2.892` | `97.3%` | `2631.0 MB/s` | `2577.3 MB/s` | `102.1%` | `1151.7 MB/s` | `1322.7 MB/s` | `87.1%` |
@@ -198,9 +201,10 @@ Both codecs run strictly **in-process on pre-loaded memory buffers** using reusa
 (`Compressor`/`Decompressor` vs. `CCtx`/`DCtx`), with XXHash-64/32 content checksums enabled on
 both sides, zero CLI subprocess or disk I/O overhead, sequential level-by-level execution
 (`--min-ms 500` after warmup + byte-for-byte verification), and decimal `MB/s` (`10^6 bytes/s`).
-In multi-threaded mode, `zstd_rs` splits inputs into adaptive independent RFC 8878 frames
-(`256 KiB..=2 MiB` jobs), so even 5–10 MiB Silesia files are split across threads
-(trading ~3–4% ratio relative to C `libzstd`'s default `4 × window_size` overlapped jobs).
+In multi-threaded mode, `zstd_rs` writes one frame from jobs of `256 KiB..=2 MiB` (larger at the
+strongest levels), so even 5–10 MiB Silesia files are split across threads. Each job loads the
+same share of the window before it as C `libzstd` does (1/8 at the fastest levels up to all of it
+at levels 19–22), but C's default jobs are `4 × window_size`, so they start over less often.
 
 To reproduce using the standalone benchmark crate (kept outside `zstd_rs`'s published dependencies):
 

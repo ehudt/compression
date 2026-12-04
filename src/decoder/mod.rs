@@ -227,3 +227,102 @@ fn decode_compressed_block(
         output,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits(block_max_size: usize, max_output_size: Option<u64>) -> DecodeLimits {
+        DecodeLimits {
+            window_size: usize::MAX,
+            block_max_size,
+            max_output_size,
+        }
+    }
+
+    fn run(
+        data: &[u8],
+        block_type: u8,
+        block_size: usize,
+        limits: DecodeLimits,
+    ) -> Result<Vec<u8>> {
+        let mut output = b"prefix".to_vec();
+        decode_block_with_limits(
+            data,
+            block_type,
+            block_size,
+            &mut [1, 4, 8],
+            &mut DecoderFseTables::default(),
+            &mut None,
+            &mut Vec::new(),
+            limits,
+            &mut output,
+        )?;
+        Ok(output)
+    }
+
+    #[test]
+    fn raw_and_rle_blocks_append_to_the_output() {
+        let mut output = b"prefix".to_vec();
+        decode_block(b"raw", 0, 3, &mut [1, 4, 8], &mut output).unwrap();
+        decode_block(b"z", 1, 4, &mut [1, 4, 8], &mut output).unwrap();
+        decode_block(b"", 0, 0, &mut [1, 4, 8], &mut output).unwrap();
+        assert_eq!(output, b"prefixrawzzzz");
+    }
+
+    #[test]
+    fn compressed_block_with_raw_literals_and_no_sequences() {
+        // Raw literals header (5-bit size 4), the literals, then a sequence count of 0.
+        let block = [4 << 3, b'w', b'x', b'y', b'z', 0];
+        assert_eq!(
+            run(&block, 2, 0, DecodeLimits::default()).unwrap(),
+            b"prefixwxyz"
+        );
+    }
+
+    #[test]
+    fn reserved_block_type_is_rejected() {
+        for block_type in [3, 4, 255] {
+            assert_eq!(
+                run(b"x", block_type, 1, DecodeLimits::default()),
+                Err(ZstdError::InvalidBlockType(block_type))
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_over_the_size_limits_are_rejected() {
+        assert!(matches!(
+            run(&[0; 11], 0, 11, limits(10, None)),
+            Err(ZstdError::CorruptData(_))
+        ));
+        assert!(matches!(
+            run(b"r", 1, 11, limits(10, None)),
+            Err(ZstdError::CorruptData(_))
+        ));
+        assert_eq!(run(&[0; 10], 0, 10, limits(10, None)).unwrap().len(), 16);
+        assert_eq!(run(b"r", 1, 10, limits(10, None)).unwrap().len(), 16);
+        // The output limit counts what is already in the buffer (6 bytes of prefix).
+        assert_eq!(
+            run(&[0; 5], 0, 5, limits(10, Some(10))),
+            Err(ZstdError::SizeLimit(11))
+        );
+        assert_eq!(
+            run(b"r", 1, 5, limits(10, Some(10))),
+            Err(ZstdError::SizeLimit(11))
+        );
+        assert!(run(b"r", 1, 4, limits(10, Some(10))).is_ok());
+    }
+
+    #[test]
+    fn truncated_blocks_are_rejected() {
+        assert_eq!(
+            run(b"", 1, 4, DecodeLimits::default()),
+            Err(ZstdError::UnexpectedEof)
+        );
+        assert_eq!(
+            run(b"", 2, 0, DecodeLimits::default()),
+            Err(ZstdError::UnexpectedEof)
+        );
+    }
+}

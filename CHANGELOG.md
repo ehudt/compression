@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Row-based SIMD/SWAR Greedy, Lazy, and Lazy2 matchers (levels 5–12) with ARM64 NEON, `x86_64` SSE2, and portable SWAR tag matching.
   - Deferred binary-tree (`BtLazy2`, levels 13–15) and dynamic-entropy-priced Optimal BT DP parsers (levels 16–22).
   - Optional rolling-hash long-distance matching (`CompressOptions::long_distance_matching(true)`, automatically raising default `window_log` to `27` / 128 MiB).
-  - Bounded-memory multi-threaded compression (`CompressOptions::workers(usize)` via `std::thread::scope`, zero extra runtime dependencies, gated on `std`).
+  - Bounded-memory multi-threaded compression (`CompressOptions::workers(usize)` via `std::thread::scope`, zero extra runtime dependencies, gated on `std`). One-shot and streaming output is a single frame: jobs load the window before them as match history, so matches, including long-distance ones, cross job boundaries.
   - Canonical Huffman literal coding (single-stream, 4-stream interleaved, treeless reuse, and adaptive 4X2/4X1 decoding).
   - Finite State Entropy (FSE/tANS) sequence coding (predefined, RLE, custom compressed, and cross-block repeat mode) with repeat offsets and XXHash-64/32 content checksums.
 - **RFC 8878 completeness & conformance:**
@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Reusable contexts (`Compressor`, `Decompressor`) with zero-reallocation `*_into` helpers.
   - Low-level bounded-memory streaming codecs (`StreamEncoder`, `StreamDecoder`) with sliding-window compaction (available in `no_std` + `alloc`).
   - `std::io` adapters (`Encoder`, `AutoFinishEncoder`, `Decoder`, gated on `std`; `Encoder::try_finish` can be retried after a writer error), optional CLI binary (`--features cli`), and builder options (`CompressOptions`, `DecompressOptions`).
+  - `ZstdError::InvalidParameter` for mistakes in the caller's own arguments (out-of-range options, a pledged size that does not match the input, `finish` while decoded output is pending), mapped to `io::ErrorKind::InvalidInput`.
   - Dual-licensed under `MIT OR Apache-2.0`.
 - **Untrusted-input hardening, Miri & fuzzing:**
   - Configurable `max_window_log` (default 27 / 128 MiB, up to 31 / 2 GiB) and `max_output_size` / `decompress_with_limit` OOM and zip-bomb protections.
