@@ -3,6 +3,9 @@
 A pure-Rust implementation of the [Zstandard (RFC 8878)](https://datatracker.ietf.org/doc/html/rfc8878)
 compression algorithm, written from scratch with zero C/FFI dependencies.
 
+> [!NOTE]
+> **Status:** Experimental, AI-assisted pet project and engineering showcase — **not actively maintained** for production use. For supported production workloads, use [`zstd`](https://crates.io/crates/zstd) (C `libzstd` / `libzstd-rs-sys`) or [`ruzstd`](https://crates.io/crates/ruzstd). Dual-licensed MIT / Apache-2.0; forks and reuse are welcome.
+
 ## Features
 
 - **Pure Rust, `no_std` + `alloc` capable** — no C compiler, `libzstd`, or FFI bindings required (default build depends only on `thiserror`); disable default `std` feature (`default-features = false`) for `no_std` + `alloc` targets with pointer-width atomics (`wasm32-unknown-unknown`, kernels, embedded). Compiles cleanly on `x86_64`, `aarch64`, Windows, macOS, Linux, and WASM.

@@ -6,7 +6,7 @@
 
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process;
 use std::time::{Duration, Instant};
@@ -121,7 +121,7 @@ enum Output {
     /// Written in place: devices, pipes, or a directory where no temporary file can be created.
     Direct(BufWriter<File>),
     Staged {
-        file: BufWriter<File>,
+        file: Option<BufWriter<File>>,
         temp: PathBuf,
         dest: PathBuf,
     },
@@ -145,7 +145,7 @@ impl Output {
             let temp = dest.with_file_name(name);
             if let Ok(file) = File::create_new(&temp) {
                 let output = Self::Staged {
-                    file: BufWriter::new(file),
+                    file: Some(BufWriter::new(file)),
                     temp,
                     dest,
                 };
@@ -161,29 +161,43 @@ impl Output {
     fn writer(&mut self) -> &mut dyn io::Write {
         match self {
             Self::Stdout(stdout) => stdout,
-            Self::Direct(file) | Self::Staged { file, .. } => file,
+            Self::Direct(file) => file,
+            Self::Staged { file, .. } => file.as_mut().expect("staged output already committed"),
         }
     }
 
     fn commit(mut self) -> io::Result<()> {
-        self.writer().flush()?;
-        if let Self::Staged { temp, dest, .. } = &self {
-            fs::rename(temp, dest)?;
+        match &mut self {
+            Self::Stdout(stdout) => stdout.flush(),
+            Self::Direct(file) => file.flush(),
+            Self::Staged { file, temp, dest } => {
+                if let Some(mut f) = file.take() {
+                    f.flush()?;
+                    // Close the temporary file handle before renaming (avoids sharing conflicts on Windows).
+                    drop(f);
+                }
+                fs::rename(&*temp, &*dest)
+            }
         }
-        Ok(())
     }
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
         // After a successful commit the temporary file no longer exists.
-        if let Self::Staged { temp, .. } = self {
+        if let Self::Staged { file, temp, .. } = self {
+            // Close the handle before unlinking on platforms that restrict deleting open files.
+            file.take();
             let _ = fs::remove_file(temp);
         }
     }
 }
 
 fn stream_compress(level: i32, in_path: &str, out_path: &str) -> io::Result<()> {
+    // Validate level before touching the destination file (even on the direct-write fallback).
+    if !((-5..=-1).contains(&level) || (1..=22).contains(&level)) {
+        return Err(zstd_rs::ZstdError::InvalidLevel(level).into());
+    }
     let mut reader: Box<dyn io::Read> = if in_path == "-" {
         Box::new(io::stdin().lock())
     } else {
